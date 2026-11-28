@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+The binary ships `raxol_payments`, for `raxol run` scripts. It is loaded and
+never started: no command starts it, `raxol mcp` lists no new tool, and no
+agent the binary can start gains an action. Its two NIFs, `ex_keccak` and
+`ex_secp256k1`, are compiled from source for the Linux builds, whose runtime
+runs on musl, and stay precompiled on macOS and Windows.
+
 `raxol run <script.exs> [args...]` evaluates one Elixir script inside the
 binary, like `mix run --no-start`: the arguments after the path are the
 script's `System.argv/0`, stdout and stdin are its own, and it exits with the

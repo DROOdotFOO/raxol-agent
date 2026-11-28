@@ -5,10 +5,12 @@ defmodule Raxol.CLI.Application do
   Started as the OTP `mod:` callback outside `:test`. The release boot starts
   only kernel, stdlib, elixir, compiler, logger and this application; every
   other application in the release is loaded, not started (`mix.exs`). Before
-  any command but `raxol run`, this starts the applications `raxol_cli` lists
-  as optional (main raxol, raxol_agent, the ACP package, the HTTP stack), so
-  those commands see the same running system as before. `raxol run` starts
-  nothing: its script starts what it needs, as under `mix run --no-start`.
+  any command but `raxol run`, this starts the command applications
+  (`:command_apps` in `mix.exs`: main raxol, raxol_agent, the ACP package, the
+  HTTP stack), so those commands see the same running system as before.
+  raxol_payments is shipped and loaded, and no command starts it. `raxol run`
+  starts nothing: its script starts what it needs, as under
+  `mix run --no-start`.
 
   The command runs here, synchronously, and the VM halts with its exit code.
   """
@@ -39,7 +41,7 @@ defmodule Raxol.CLI.Application do
   # Public so a test can pin which argv starts the command applications.
   @spec command_apps(argv :: [String.t()]) :: [atom()]
   def command_apps(["run" | _]), do: []
-  def command_apps(_argv), do: Application.spec(:raxol_cli, :optional_applications) || []
+  def command_apps(_argv), do: Application.fetch_env!(:raxol_cli, :command_apps)
 
   # :permanent, as the boot started them before: one stopping stops the VM.
   defp start_command_apps(argv) do

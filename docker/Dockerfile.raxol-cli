@@ -19,6 +19,7 @@
 # Default only: CI passes the elixir pin from mise.toml as this build arg.
 ARG ELIXIR_IMAGE=elixir:1.20.2-otp-29
 ARG ZIG_VERSION=0.16.0
+ARG RUST_VERSION=1.100.0
 
 FROM ${ELIXIR_IMAGE} AS builder
 ARG ZIG_VERSION
@@ -31,17 +32,59 @@ RUN apt-get update -y && \
       build-essential git ca-certificates xz-utils curl && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
-# Zig (the exact version Burrito requires), matching the build arch.
+# Zig (the exact version Burrito requires), matching the build arch. It also
+# links raxol_payments' Rust NIFs (docker/zigcc-musl). SHA-256 from
+# https://ziglang.org/download/index.json ("0.16.0" > "<arch>-linux" >
+# "shasum"); change with ZIG_VERSION.
 RUN set -eux; \
     case "$(uname -m)" in \
-      x86_64)  zarch=x86_64 ;; \
-      aarch64) zarch=aarch64 ;; \
+      x86_64)  zarch=x86_64; zsha=70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00 ;; \
+      aarch64) zarch=aarch64; zsha=ea4b09bfb22ec6f6c6ceac57ab63efb6b46e17ab08d21f69f3a48b38e1534f17 ;; \
       *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${zarch}-linux-${ZIG_VERSION}.tar.xz" \
-      | tar -xJ -C /opt; \
+    curl -fsSL -o /tmp/zig.tar.xz \
+      "https://ziglang.org/download/${ZIG_VERSION}/zig-${zarch}-linux-${ZIG_VERSION}.tar.xz"; \
+    echo "${zsha}  /tmp/zig.tar.xz" | sha256sum -c -; \
+    tar -xJf /tmp/zig.tar.xz -C /opt; \
+    rm /tmp/zig.tar.xz; \
     ln -s "/opt/zig-${zarch}-linux-${ZIG_VERSION}/zig" /usr/local/bin/zig; \
     zig version
+
+# Rust, for raxol_payments' two NIFs (ex_keccak, ex_secp256k1). Their
+# precompiled Linux builds are glibc builds, and Burrito's Linux ERTS runs on
+# musl, so they are compiled here for <arch>-unknown-linux-musl instead. The
+# standalone installers, not rustup, so the toolchain is exactly these bytes.
+# SHA-256 from https://static.rust-lang.org/dist/<file>.sha256 (1.100.0,
+# released 2026-11-12); change with RUST_VERSION.
+ARG RUST_VERSION
+RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64)  rarch=x86_64; \
+               rsha=98ee6bec240e1cfe944f17e7092412dc5ef6e008484bb668c6936d35a7d15acd; \
+               ssha=9d5211bc7b40195f9700a6f9133831832a32f50d0e2a2c0ae8af801e7656de5c ;; \
+      aarch64) rarch=aarch64; \
+               rsha=a21f6a21818df07c1e2e7addb570af5444b3fa9dd61e3a207f4fb1c5a5e665c9; \
+               ssha=30eceb11cecdb0f4374c6c6e9b193a195949e7ae2687840ffdd3daa637c06db2 ;; \
+    esac; \
+    mkdir /tmp/rust /tmp/rust/toolchain /tmp/rust/std; \
+    cd /tmp/rust; \
+    curl -fsSL -o toolchain.tar.xz \
+      "https://static.rust-lang.org/dist/rust-${RUST_VERSION}-${rarch}-unknown-linux-gnu.tar.xz"; \
+    echo "${rsha}  toolchain.tar.xz" | sha256sum -c -; \
+    curl -fsSL -o std.tar.xz \
+      "https://static.rust-lang.org/dist/rust-std-${RUST_VERSION}-${rarch}-unknown-linux-musl.tar.xz"; \
+    echo "${ssha}  std.tar.xz" | sha256sum -c -; \
+    tar -xJf toolchain.tar.xz -C toolchain --strip-components=1; \
+    tar -xJf std.tar.xz -C std --strip-components=1; \
+    toolchain/install.sh --prefix=/opt/rust \
+      --components="rustc,cargo,rust-std-${rarch}-unknown-linux-gnu"; \
+    std/install.sh --prefix=/opt/rust; \
+    cd /; \
+    rm -r /tmp/rust; \
+    /opt/rust/bin/rustc --version; \
+    /opt/rust/bin/cargo --version
+ENV PATH=/opt/rust/bin:$PATH
+COPY docker/zigcc-musl docker/check-musl-nifs.sh /usr/local/bin/
 
 ENV MIX_ENV=prod
 RUN mix local.hex --force && mix local.rebar --force
@@ -52,13 +95,33 @@ COPY . .
 WORKDIR /app/packages/raxol_cli
 RUN mix deps.get --only prod
 
+# Fetch the NIF crates' dependencies exactly as their own Cargo.lock pins
+# them (crates.io archives are checked against its checksums), so the build
+# below runs offline and cannot resolve anything else.
+RUN set -eux; \
+    for crate in deps/ex_keccak/native/exkeccak deps/ex_secp256k1/native/ex_secp256k1; do \
+      cargo fetch --locked --manifest-path "$crate/Cargo.toml"; \
+    done
+
 # Build the Burrito target matching this container's arch (native, no cross).
+# RUSTLER_BUILD=1 compiles both NIFs from source, for the musl target
+# config/config.exs takes from RAXOL_NIF_TARGET, linked by zigcc-musl; the
+# crates' own .cargo/config.toml turns crt-static off for musl, which a NIF
+# needs. Symbols are stripped: the VM needs only the dynamic exports. The
+# release lib is then checked before the binary leaves this stage.
 RUN set -eux; \
     case "$(uname -m)" in \
-      x86_64)  target=linux ;; \
-      aarch64) target=linux_arm ;; \
+      x86_64)  target=linux; rtarget=x86_64-unknown-linux-musl; ztarget=x86_64-linux-musl ;; \
+      aarch64) target=linux_arm; rtarget=aarch64-unknown-linux-musl; ztarget=aarch64-linux-musl ;; \
     esac; \
-    BURRITO_TARGET="$target" mix release raxol_cli --overwrite
+    linker_var="CARGO_TARGET_$(echo "$rtarget" | tr 'a-z-' 'A-Z_')_LINKER"; \
+    export "$linker_var=zigcc-musl"; \
+    export RUSTLER_BUILD=1 RAXOL_NIF_TARGET="$rtarget" ZIG_TARGET="$ztarget"; \
+    export CARGO_NET_OFFLINE=true CARGO_PROFILE_RELEASE_STRIP=symbols; \
+    export RAXOL_ERRATUM_LOG=/tmp/erratum.log; \
+    BURRITO_TARGET="$target" mix release raxol_cli --overwrite; \
+    if [ -f /tmp/erratum.log ]; then cat /tmp/erratum.log; fi; \
+    check-musl-nifs.sh _build/prod/rel/raxol_cli/lib
 
 # Export stage: the single built binary, selected by `--output type=local`.
 FROM scratch AS export

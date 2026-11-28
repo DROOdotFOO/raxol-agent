@@ -30,6 +30,10 @@ project. The script runs with your permissions.
   and logger. It starts what it needs with `Application.ensure_all_started/1`,
   so configuration it sets first (`Application.put_env/3`, `System.put_env/1`)
   applies.
+- `raxol_payments` ships in the binary, loaded and never started. A script
+  that needs its processes starts it, as under `mix run --no-start`: one that
+  uses `Raxol.Payments.Checkpoint.ContextStore` calls
+  `Application.ensure_all_started(:raxol_payments)` first.
 - The arguments after the script path are its `System.argv/0`, and
   `__ENV__.file` is its absolute path. stdin and stdout are its own; logs go
   to stderr. `--` before the path ends the options.
