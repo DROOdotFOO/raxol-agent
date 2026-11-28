@@ -43,6 +43,13 @@ defmodule Raxol.CLI.MCP do
   handler still writes to standard_io (nothing logs there in practice, and
   vm.args cannot carry the handler map that would move it).
 
+  ## Launcher killed
+
+  Burrito's launcher forwards no signal, so a client that kills only the
+  launcher (`Popen.terminate()`) would leave this VM serving a closed
+  client. `Raxol.Agent.ClientProtocol.ParentWatch`, as under `raxol acp`,
+  stops the VM with `System.stop(0)` once its parent changes.
+
   ## End of input
 
   The transport cancels every request still running and stops once nothing
@@ -52,6 +59,7 @@ defmodule Raxol.CLI.MCP do
   returns 0, which the release turns into `System.halt(0)`.
   """
 
+  alias Raxol.Agent.ClientProtocol.ParentWatch
   alias Raxol.Agent.Journal.FileStore.Writer
   alias Raxol.MCP.Transport.Stdio
 
@@ -206,10 +214,20 @@ defmodule Raxol.CLI.MCP do
     # The transport is linked; trapping turns its crash into the DOWN below
     # and an exit code, instead of a crash of the release's start.
     Process.flag(:trap_exit, true)
+    :ok = watch_parent()
 
     case Stdio.start_link(server: Raxol.MCP.Server, io_device: :user, output_device: :user) do
       {:ok, transport} -> await(transport, opts)
       {:error, reason} -> refuse(1, "the stdio transport did not start: #{inspect(reason)}")
+    end
+  end
+
+  # :ignore when the parent cannot be read; already started under a test.
+  defp watch_parent do
+    case ParentWatch.start_link([]) do
+      {:ok, _pid} -> :ok
+      :ignore -> :ok
+      {:error, {:already_started, _pid}} -> :ok
     end
   end
 
