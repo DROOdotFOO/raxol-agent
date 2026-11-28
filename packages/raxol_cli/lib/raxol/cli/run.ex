@@ -26,6 +26,8 @@ defmodule Raxol.CLI.Run do
 
   alias Raxol.Agent.ClientProtocol.ParentWatch
 
+  require Logger
+
   @help_flags ~w(-h --help)
 
   @doc """
@@ -64,6 +66,8 @@ defmodule Raxol.CLI.Run do
       {:ok, _pid} -> :ok
       :ignore -> :ok
       {:error, {:already_started, _pid}} -> :ok
+      # A watchdog must not stop the command: carry on without it.
+      {:error, reason} -> Logger.debug("raxol run: no parent watch: #{inspect(reason)}")
     end
   end
 

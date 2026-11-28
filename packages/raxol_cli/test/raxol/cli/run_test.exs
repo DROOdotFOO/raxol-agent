@@ -33,13 +33,13 @@ defmodule Raxol.CLI.RunTest do
 
   # As the release calls it: from a process that traps exits, which is what
   # `raxol_cli`'s application master is.
-  defp run_trapping(argv) do
+  defp run_trapping(argv, opts \\ @no_watch) do
     capture(fn ->
       caller = self()
 
       spawn(fn ->
         Process.flag(:trap_exit, true)
-        send(caller, {:trapping_code, Run.run(argv, @no_watch)})
+        send(caller, {:trapping_code, Run.run(argv, opts)})
       end)
 
       receive do
@@ -172,6 +172,16 @@ defmodule Raxol.CLI.RunTest do
   end
 
   describe "the parent watch" do
+    test "a watch that fails to start does not stop the script", %{tmp_dir: dir} do
+      path = script!(dir, "unwatched.exs", ~S|IO.write("ran")|)
+      broken = [parent_watch: [ppid_fun: fn -> raise "no ppid" end]]
+
+      {code, out, _err} = run_trapping([path], broken)
+
+      assert code == 0
+      assert out == "ran"
+    end
+
     test "stops the VM with 0 once the launcher is gone", %{tmp_dir: dir} do
       test = self()
       # The first read is the launcher; every later one sees the VM reparented.

@@ -13,6 +13,12 @@ binary, like `mix run --no-start`: the arguments after the path are the
 script's `System.argv/0`, stdout and stdin are its own, and it exits with the
 script's status (0 when it finishes, 1 when it fails, 64 for a usage error).
 
+`raxol mcp`, like `raxol acp`, now stops within about five seconds when
+its launcher is killed on its own (Python's `Popen.terminate()`, or any
+client that signals a pid rather than a process group). Burrito's launcher
+forwards no signal, and the VM used to keep running, reparented to pid 1.
+`raxol run` scripts stop the same way.
+
 The release boot now starts only kernel, stdlib, elixir, compiler, logger and
 `raxol_cli`; the rest of the release is loaded. Every command but `raxol run`
 starts the same applications as before, so they behave as they did. A script

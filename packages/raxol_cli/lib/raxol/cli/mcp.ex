@@ -63,6 +63,8 @@ defmodule Raxol.CLI.MCP do
   alias Raxol.Agent.Journal.FileStore.Writer
   alias Raxol.MCP.Transport.Stdio
 
+  require Logger
+
   @switches [expect_version: :string, no_derived: :boolean, bench_dump: :string]
 
   @listing_methods ~w(tools/list resources/list prompts/list)
@@ -228,6 +230,8 @@ defmodule Raxol.CLI.MCP do
       {:ok, _pid} -> :ok
       :ignore -> :ok
       {:error, {:already_started, _pid}} -> :ok
+      # A watchdog must not stop the command: carry on without it.
+      {:error, reason} -> Logger.debug("raxol mcp: no parent watch: #{inspect(reason)}")
     end
   end
 
