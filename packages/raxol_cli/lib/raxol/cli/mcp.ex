@@ -21,8 +21,9 @@ defmodule Raxol.CLI.MCP do
 
   ## Boot
 
-  The release starts every application before `Raxol.CLI.main/1` runs, so
-  how `raxol mcp` boots is decided earlier, by the one predicate in
+  Every application starts before `Raxol.CLI.main/1` runs
+  (`Raxol.CLI.Application`), so how `raxol mcp` boots is decided earlier,
+  by the one predicate in
   `config/runtime.exs` (`RAXOL_MODE=mcp`, or the Burrito binary run as
   `raxol mcp`). It starts `:raxol` in `:mcp` mode with the two authorizers
   below, reports this binary's
@@ -42,6 +43,13 @@ defmodule Raxol.CLI.MCP do
   handler still writes to standard_io (nothing logs there in practice, and
   vm.args cannot carry the handler map that would move it).
 
+  ## Launcher killed
+
+  Burrito's launcher forwards no signal, so a client that kills only the
+  launcher (`Popen.terminate()`) would leave this VM serving a closed
+  client. `Raxol.Agent.ClientProtocol.ParentWatch`, as under `raxol acp`,
+  stops the VM with `System.stop(0)` once its parent changes.
+
   ## End of input
 
   The transport cancels every request still running and stops once nothing
@@ -51,8 +59,11 @@ defmodule Raxol.CLI.MCP do
   returns 0, which the release turns into `System.halt(0)`.
   """
 
+  alias Raxol.Agent.ClientProtocol.ParentWatch
   alias Raxol.Agent.Journal.FileStore.Writer
   alias Raxol.MCP.Transport.Stdio
+
+  require Logger
 
   @switches [expect_version: :string, no_derived: :boolean, bench_dump: :string]
 
@@ -205,10 +216,22 @@ defmodule Raxol.CLI.MCP do
     # The transport is linked; trapping turns its crash into the DOWN below
     # and an exit code, instead of a crash of the release's start.
     Process.flag(:trap_exit, true)
+    :ok = watch_parent()
 
     case Stdio.start_link(server: Raxol.MCP.Server, io_device: :user, output_device: :user) do
       {:ok, transport} -> await(transport, opts)
       {:error, reason} -> refuse(1, "the stdio transport did not start: #{inspect(reason)}")
+    end
+  end
+
+  # :ignore when the parent cannot be read; already started under a test.
+  defp watch_parent do
+    case ParentWatch.start_link([]) do
+      {:ok, _pid} -> :ok
+      :ignore -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      # A watchdog must not stop the command: carry on without it.
+      {:error, reason} -> Logger.debug("raxol mcp: no parent watch: #{inspect(reason)}")
     end
   end
 

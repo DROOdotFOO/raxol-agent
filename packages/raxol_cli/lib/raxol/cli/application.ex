@@ -2,12 +2,17 @@ defmodule Raxol.CLI.Application do
   @moduledoc """
   Release entrypoint for the `raxol` command.
 
-  Started as the OTP `mod:` callback outside `:test`. All dependency apps (main
-  raxol, raxol_agent) are already started by the time this runs -- raxol_cli sits
-  at the top of the dependency graph -- so the CLI can use the terminal runtime
-  and the agent immediately. The command runs in a supervised task (so the
-  application controller is never blocked by the interactive loop) and halts the
-  VM with the command's exit code when it returns.
+  Started as the OTP `mod:` callback outside `:test`. The release boot starts
+  only kernel, stdlib, elixir, compiler, logger and this application; every
+  other application in the release is loaded, not started (`mix.exs`). Before
+  any command but `raxol run`, this starts the command applications
+  (`:command_apps` in `mix.exs`: main raxol, raxol_agent, the ACP package, the
+  HTTP stack), so those commands see the same running system as before.
+  raxol_payments is shipped and loaded, and no command starts it. `raxol run`
+  starts nothing: its script starts what it needs, as under
+  `mix run --no-start`.
+
+  The command runs here, synchronously, and the VM halts with its exit code.
   """
 
   use Application
@@ -18,10 +23,37 @@ defmodule Raxol.CLI.Application do
     # release boot: Burrito's launcher appends `-s elixir start_cli`, which runs
     # AFTER boot completes and would treat our argv as script filenames
     # ("No file named <arg>"). Blocking boot until we halt means it never runs.
-    System.halt(Raxol.CLI.main(argv()))
+    argv = argv()
+    System.halt(run(argv))
 
     # Unreachable (System.halt does not return); start/2 must still return a spec.
     {:ok, self()}
+  end
+
+  defp run(argv) do
+    case start_command_apps(argv) do
+      :ok -> Raxol.CLI.main(argv)
+      {:error, reason} -> refuse_start(reason)
+    end
+  end
+
+  @doc false
+  # Public so a test can pin which argv starts the command applications.
+  @spec command_apps(argv :: [String.t()]) :: [atom()]
+  def command_apps(["run" | _]), do: []
+  def command_apps(_argv), do: Application.fetch_env!(:raxol_cli, :command_apps)
+
+  # :permanent, as the boot started them before: one stopping stops the VM.
+  defp start_command_apps(argv) do
+    case Application.ensure_all_started(command_apps(argv), :permanent) do
+      {:ok, _started} -> :ok
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp refuse_start(reason) do
+    IO.puts(:stderr, "raxol: could not start #{inspect(reason)}")
+    1
   end
 
   # The npm launcher invokes the binary as `--no-halt -- <subcommand>`; Elixir's

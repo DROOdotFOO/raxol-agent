@@ -53,6 +53,7 @@ jobs:
       windows: true
       doctor-smoke: true
       mcp-smoke: true
+      run-smoke: true
 
   package:
     name: assemble npm package

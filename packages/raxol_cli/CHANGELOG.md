@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+The binary ships `raxol_payments`, for `raxol run` scripts. It is loaded and
+never started: no command starts it, `raxol mcp` lists no new tool, and no
+agent the binary can start gains an action. Its two NIFs, `ex_keccak` and
+`ex_secp256k1`, are compiled from source for the Linux builds, whose runtime
+runs on musl, and stay precompiled on macOS and Windows.
+
+`raxol run <script.exs> [args...]` evaluates one Elixir script inside the
+binary, like `mix run --no-start`: the arguments after the path are the
+script's `System.argv/0`, stdout and stdin are its own, and it exits with the
+script's status (0 when it finishes, 1 when it fails, 64 for a usage error).
+
+`raxol mcp`, like `raxol acp`, now stops within about five seconds when
+its launcher is killed on its own (Python's `Popen.terminate()`, or any
+client that signals a pid rather than a process group). Burrito's launcher
+forwards no signal, and the VM used to keep running, reparented to pid 1.
+`raxol run` scripts stop the same way.
+
+The release boot now starts only kernel, stdlib, elixir, compiler, logger and
+`raxol_cli`; the rest of the release is loaded. Every command but `raxol run`
+starts the same applications as before, so they behave as they did. A script
+under `raxol run` starts what it needs, so settings it makes first (such as
+`:raxol` `:startup_mode`) take effect.
+
 `raxol update` behaves as before. The `Raxol.CLI.Updater` library API changed:
 
 - The updater no longer runs processes. `Raxol.CLI.Updater` and

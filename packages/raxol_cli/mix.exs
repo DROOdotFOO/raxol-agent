@@ -10,6 +10,8 @@ defmodule RaxolCli.MixProject do
       version: @version,
       elixir: "~> 1.17 or ~> 1.18 or ~> 1.19 or ~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
+      # test/smoke holds scripts the release smoke runs through `raxol run`.
+      test_ignore_filters: [&String.starts_with?(&1, "test/smoke/")],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       releases: releases(),
@@ -20,11 +22,41 @@ defmodule RaxolCli.MixProject do
     ]
   end
 
+  # Started by the release boot, before any command runs: what
+  # `mix run --no-start` has started too (with kernel, stdlib, elixir and
+  # compiler, which Mix adds).
+  @boot_apps [:logger]
+
+  # Loaded by the release boot, not started. `Raxol.CLI.Application` starts
+  # them for every command except `raxol run`, whose script starts what it
+  # needs. Listed explicitly, and optional, so `raxol_cli` itself can start
+  # without them; a new runtime dependency belongs here too. `raxol update`
+  # fetches releases with :httpc over :ssl and verifies their Sigstore
+  # provenance with :public_key and :crypto, and a release only bundles
+  # applications reachable from its own: no dependency pulls :inets in.
+  @command_apps [
+    :sasl,
+    :inets,
+    :ssl,
+    :public_key,
+    :crypto,
+    :burrito,
+    :req,
+    :castore,
+    :raxol,
+    :raxol_agent,
+    :raxol_agent_client_protocol
+  ]
+
+  # Shipped and loaded, never started by a command: a script under
+  # `raxol run` starts it when it needs it (`Raxol.Payments.Checkpoint`).
+  @library_apps [:raxol_payments]
+
   def application do
-    # `raxol update` fetches releases with :httpc over :ssl and verifies their
-    # Sigstore provenance with :public_key and :crypto. A release only bundles
-    # applications reachable from its own, and no dependency pulls :inets in.
-    app = [extra_applications: [:logger, :inets, :ssl, :public_key, :crypto]]
+    app = [
+      applications: @boot_apps ++ Enum.map(@command_apps ++ @library_apps, &{&1, :optional}),
+      env: [command_apps: @command_apps]
+    ]
 
     # Self-run the CLI outside :test only; in :test the modules are a passive
     # dependency and the suite drives the dispatcher directly.
@@ -42,6 +74,12 @@ defmodule RaxolCli.MixProject do
     [
       raxol_cli: [
         include_executables_for: [:unix, :windows],
+        # Boot starts kernel, stdlib, elixir, compiler, logger and raxol_cli.
+        # Everything else is loaded only (sasl too, which Mix would start);
+        # `Raxol.CLI.Application` starts the command apps. Mix refuses a
+        # :permanent app over a :load one unless told.
+        applications: Enum.map(@command_apps ++ @library_apps, &{&1, :load}),
+        skip_mode_validation_for: [:raxol_cli],
         steps: [:assemble, &patch_burrito_launcher/1, &Burrito.wrap/1],
         burrito: [targets: burrito_targets()]
       ]
@@ -160,6 +198,13 @@ defmodule RaxolCli.MixProject do
       # the direct dep documents the CLI's reliance on Raxol.start_link/Playground.
       runtime_dep(:raxol, "~> 2.8", "."),
       raxol_dep(:raxol_agent, "~> 3.0", "../raxol_agent"),
+      # Payments for `raxol run` scripts: loaded, not started (@library_apps).
+      # Its two NIFs, ex_keccak and ex_secp256k1, come precompiled on macOS
+      # and Windows; the Linux builds compile them from source for Burrito's
+      # musl runtime (docker/Dockerfile.raxol-cli, config/config.exs).
+      raxol_dep(:raxol_payments, "~> 0.4", "../raxol_payments"),
+      # Builds those two NIFs from source when RUSTLER_BUILD=1. Build-only.
+      {:rustler, "~> 0.36", runtime: false},
 
       # Packaging + argv access. Runtime (not build-only) here: the CLI reads the
       # wrapped argv via `Burrito.Util.Args` at startup, so the module must ship

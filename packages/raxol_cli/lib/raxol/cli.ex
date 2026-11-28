@@ -7,7 +7,7 @@ defmodule Raxol.CLI do
   and calls `main/1`, which returns the process exit code.
   """
 
-  @commands ~w(acp mcp doctor update playground new help)
+  @commands ~w(acp mcp doctor update playground new run help)
 
   @doc """
   Dispatch `argv`, returning an exit code.
@@ -36,6 +36,8 @@ defmodule Raxol.CLI do
   defp dispatch(["update" | rest]), do: Raxol.CLI.Update.run(rest)
   defp dispatch(["playground" | _rest]), do: run_playground()
   defp dispatch(["new" | rest]), do: Raxol.CLI.New.run(rest)
+  # Evaluate a script with nothing started for it (`Raxol.CLI.Application`).
+  defp dispatch(["run" | rest]), do: Raxol.CLI.Run.run(rest)
 
   defp dispatch(["--version"]) do
     IO.puts("raxol #{version()}")
@@ -121,6 +123,7 @@ defmodule Raxol.CLI do
       update        Update the installed binary from GitHub Releases
       playground    Browse the interactive component catalog
       new [name]    Scaffold an Elixir/Mix Raxol application
+      run <script>  Run an Elixir script in the binary, nothing started for it
       help          Show this help
 
     Options:

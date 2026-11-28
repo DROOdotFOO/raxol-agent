@@ -118,12 +118,14 @@ defmodule Raxol.CLI.MCPTest do
     test "a VM booted for MCP runs no other command" do
       Application.put_env(:raxol_cli, :mcp_boot, true)
 
-      err =
-        capture_io(:stderr, fn ->
-          assert capture_io(fn -> assert Raxol.CLI.main(["--version"]) == 1 end) == ""
-        end)
+      for argv <- [["--version"], ["run", "script.exs"], ["run", "--help"]] do
+        err =
+          capture_io(:stderr, fn ->
+            assert capture_io(fn -> assert Raxol.CLI.main(argv) == 1 end) == ""
+          end)
 
-      assert err =~ "booted for `raxol mcp`"
+        assert err =~ "booted for `raxol mcp`", "#{inspect(argv)} was not refused"
+      end
     end
   end
 end

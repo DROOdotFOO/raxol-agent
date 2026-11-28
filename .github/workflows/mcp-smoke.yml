@@ -16,7 +16,10 @@ on:
       - 'packages/raxol_agent/**'
       - 'packages/raxol_agent_client_protocol/**'
       - 'packages/raxol_web3/**'
+      - 'packages/raxol_payments/**'
       - 'docker/Dockerfile.raxol-cli'
+      - 'docker/zigcc-musl'
+      - 'docker/check-musl-nifs.sh'
       # The toolchain pin the Docker build reads.
       - 'mise.toml'
       - '.github/workflows/mcp-smoke.yml'
@@ -45,4 +48,5 @@ jobs:
       linux-arches: '["amd64"]'
       macos: false
       mcp-smoke: true
+      run-smoke: true
       upload: false
