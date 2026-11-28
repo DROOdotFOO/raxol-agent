@@ -24,7 +24,7 @@ package (`npm/`), so `npm i -g @raxol/cli` puts `raxol` on your PATH.
 Evaluates one Elixir script inside the binary, like `mix run --no-start` in a
 project. The script runs with your permissions.
 
-    raxol run <script.exs> [args...]
+    raxol run [--] <script.exs> [args...]
 
 - Nothing is started for the script beyond kernel, stdlib, elixir, compiler
   and logger. It starts what it needs with `Application.ensure_all_started/1`,
@@ -32,10 +32,14 @@ project. The script runs with your permissions.
   applies.
 - The arguments after the script path are its `System.argv/0`, and
   `__ENV__.file` is its absolute path. stdin and stdout are its own; logs go
-  to stderr.
+  to stderr. `--` before the path ends the options.
+- The script runs in a process that does not trap exits, as under `elixir`:
+  a linked process that crashes stops it, with exit status 1.
+- A client that kills only the launcher's pid stops the VM too, within about
+  five seconds, as under `raxol acp` and `raxol mcp`.
 - Exit status: the script's own if it halts, 0 when it finishes, 1 with the
-  error on stderr when it cannot be read, does not compile or raises, and 64
-  for a usage error.
+  error on stderr when it cannot be read, does not compile, raises or is
+  stopped by a linked crash, and 64 for a usage error.
 - A VM booted for `raxol mcp` refuses it. Nothing `raxol mcp` or `raxol acp`
   serves can run a script.
 

@@ -20,13 +20,42 @@ defmodule Raxol.CLI.RunTest do
     path
   end
 
+  # No parent watch unless a test asks for one: an unreadable parent makes
+  # `ParentWatch` return :ignore.
+  @no_watch [parent_watch: [ppid_fun: &__MODULE__.unreadable_ppid/0]]
+
+  def unreadable_ppid, do: :error
+
   # {exit code, stdout, stderr}
-  defp run(argv) do
+  defp run(argv, opts \\ @no_watch) do
+    capture(fn -> Run.run(argv, opts) end)
+  end
+
+  # As the release calls it: from a process that traps exits, which is what
+  # `raxol_cli`'s application master is.
+  defp run_trapping(argv) do
+    capture(fn ->
+      caller = self()
+
+      spawn(fn ->
+        Process.flag(:trap_exit, true)
+        send(caller, {:trapping_code, Run.run(argv, @no_watch)})
+      end)
+
+      receive do
+        {:trapping_code, code} -> code
+      after
+        10_000 -> flunk("raxol run did not return")
+      end
+    end)
+  end
+
+  defp capture(fun) do
     parent = self()
 
     stderr =
       capture_io(:stderr, fn ->
-        stdout = capture_io(fn -> send(parent, {:code, Run.run(argv)}) end)
+        stdout = capture_io(fn -> send(parent, {:code, fun.()}) end)
         send(parent, {:stdout, stdout})
       end)
 
@@ -109,10 +138,72 @@ defmodule Raxol.CLI.RunTest do
     end
   end
 
+  describe "the script's process" do
+    test "does not trap exits, though its caller does", %{tmp_dir: dir} do
+      path = script!(dir, "trap.exs", ~S|IO.write(inspect(Process.info(self(), :trap_exit)))|)
+
+      assert {0, "{:trap_exit, false}", ""} = run_trapping([path])
+    end
+
+    test "is taken down by a linked crash: exit 1, the exit on stderr", %{tmp_dir: dir} do
+      path =
+        script!(dir, "linked_crash.exs", ~S"""
+        spawn_link(fn -> raise "boom" end)
+        Process.sleep(2_000)
+        IO.puts("unreachable")
+        """)
+
+      {code, out, err} = run_trapping([path])
+
+      assert code == 1
+      assert out == ""
+      assert err =~ "** (EXIT from #PID<"
+      assert err =~ "boom"
+    end
+
+    test "a raise inside an awaited Task exits 1", %{tmp_dir: dir} do
+      path = script!(dir, "task.exs", ~S[Task.async(fn -> raise "in task" end) |> Task.await()])
+
+      {code, "", err} = run_trapping([path])
+
+      assert code == 1
+      assert err =~ "in task"
+    end
+  end
+
+  describe "the parent watch" do
+    test "stops the VM with 0 once the launcher is gone", %{tmp_dir: dir} do
+      test = self()
+      # The first read is the launcher; every later one sees the VM reparented.
+      reads = :counters.new(1, [])
+
+      ppid = fn ->
+        :counters.add(reads, 1, 1)
+        if :counters.get(reads, 1) == 1, do: {:ok, 100}, else: {:ok, 1}
+      end
+
+      stop = fn status -> send(test, {:stopped, status}) end
+      watch = [parent_watch: [ppid_fun: ppid, stop: stop, interval_ms: 10]]
+
+      path =
+        script!(dir, "waits.exs", ~S"""
+        receive do
+        after
+          3_000 -> :ok
+        end
+        """)
+
+      task = Task.async(fn -> run([path], watch) end)
+
+      assert_receive {:stopped, 0}, 2_500
+      assert {0, "", _} = Task.await(task)
+    end
+  end
+
   describe "usage" do
     test "no script is a usage error: 64, one line on stderr" do
       assert {64, "", err} = run([])
-      assert err =~ "raxol run: no script given; usage: raxol run <script.exs>"
+      assert err =~ "raxol run: no script given; usage: raxol run [--] <script.exs>"
     end
 
     test "an option before the script is a usage error" do
@@ -126,10 +217,22 @@ defmodule Raxol.CLI.RunTest do
 
         assert code == 0
         assert err == ""
-        assert out =~ "Usage: raxol run <script.exs> [args...]"
+        assert out =~ "Usage: raxol run [--] <script.exs> [args...]"
         assert out =~ "Nothing is started for it"
         assert out =~ "runs with your permissions"
       end
+    end
+
+    test "-- ends the options, for a path that starts with -", %{tmp_dir: dir} do
+      script!(dir, "-dash.exs", ~S|IO.write(inspect(System.argv()))|)
+      plain = script!(dir, "plain.exs", ~S|IO.write(inspect(System.argv()))|)
+
+      File.cd!(dir, fn ->
+        assert {0, ~s(["-x"]), ""} = run(["--", "-dash.exs", "-x"])
+      end)
+
+      assert {0, ~s(["-x"]), ""} = run(["--", plain, "-x"])
+      assert {64, "", _} = run(["--"])
     end
 
     test "--help after the script path belongs to the script", %{tmp_dir: dir} do
