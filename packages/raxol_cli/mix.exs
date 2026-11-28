@@ -10,6 +10,8 @@ defmodule RaxolCli.MixProject do
       version: @version,
       elixir: "~> 1.17 or ~> 1.18 or ~> 1.19 or ~> 1.20",
       elixirc_paths: elixirc_paths(Mix.env()),
+      # test/smoke holds scripts the release smoke runs through `raxol run`.
+      test_ignore_filters: [&String.starts_with?(&1, "test/smoke/")],
       start_permanent: Mix.env() == :prod,
       deps: deps(),
       releases: releases(),

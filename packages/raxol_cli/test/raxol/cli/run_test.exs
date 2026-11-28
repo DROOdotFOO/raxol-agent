@@ -9,6 +9,15 @@ defmodule Raxol.CLI.RunTest do
 
   @moduletag :tmp_dir
 
+  # The linked-crash scripts make the VM log a crash report, and the console
+  # handler can print it after that test's stderr capture has ended, into the
+  # next test's. Nothing here asserts on logs, so drop them for this module.
+  setup_all do
+    %{level: level} = :logger.get_primary_config()
+    :ok = :logger.set_primary_config(:level, :none)
+    on_exit(fn -> :logger.set_primary_config(:level, level) end)
+  end
+
   setup do
     argv = System.argv()
     on_exit(fn -> System.argv(argv) end)
