@@ -65,8 +65,10 @@ defmodule Raxol.Earn.TelemetryRegistryTest do
 
   defp emitted_events, do: Invariants.scan_lib!(@lib_root)
 
+  # Not `List.starts_with?/2`, which is Elixir 1.18; the floor is 1.17.
   defp covered?(event) do
-    event in @static_events or Enum.any?(@families, &List.starts_with?(event, &1))
+    event in @static_events or
+      Enum.any?(@families, &(Enum.take(event, length(&1)) == &1))
   end
 
   # Matches the family prefix at the head of an event-name expression, so it hits

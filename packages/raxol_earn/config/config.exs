@@ -1,5 +1,7 @@
 import Config
 
+import_config "../../../scripts/otp_floor.exs"
+
 # Compile-time base config for the raxol_earn sidecar release. The accounting
 # deployment contract is read at boot from the environment in runtime.exs; this
 # file only sets defaults that must exist before boot.

@@ -84,7 +84,8 @@ defmodule Raxol.Payments.ExamplesTest do
 
   defp suffix?(module, ref) do
     parts = module |> Module.split() |> Enum.map(&String.to_atom/1)
-    ref != [] and Enum.all?(ref, &is_atom/1) and List.ends_with?(parts, ref)
+    # Not `List.ends_with?/2`, which is Elixir 1.18; the floor is 1.17.
+    ref != [] and Enum.all?(ref, &is_atom/1) and Enum.take(parts, -length(ref)) == ref
   end
 
   # The one script that takes a user's key, run without one and with no
