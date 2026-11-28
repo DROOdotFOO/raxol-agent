@@ -606,12 +606,9 @@ defmodule Raxol.Web3.Backend.Tron do
          arguments = Map.merge(base, Map.put(params, "limit", @page_limit)),
          {:ok, body} <- call(state, tool, arguments, :list),
          {:ok, rows} <- Normalize.rows(body, :page),
-         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint) do
-      {:ok,
-       %{
-         items: items,
-         next: Paging.next_cursor(next_fingerprint(body), scope(state), endpoint)
-       }}
+         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint),
+         {:ok, next} <- Paging.next_cursor(next_fingerprint(body), scope(state), endpoint) do
+      {:ok, %{items: items, next: next}}
     end
   end
 
@@ -627,12 +624,9 @@ defmodule Raxol.Web3.Backend.Tron do
          arguments = Map.merge(base, %{"start" => start, "limit" => @page_limit}),
          {:ok, body} <- call(state, tool, arguments, :list),
          {:ok, rows} <- Normalize.rows(body, :page),
-         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint) do
-      {:ok,
-       %{
-         items: items,
-         next: Paging.next_cursor(next_offset(body, start), scope(state), endpoint)
-       }}
+         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint),
+         {:ok, next} <- Paging.next_cursor(next_offset(body, start), scope(state), endpoint) do
+      {:ok, %{items: items, next: next}}
     end
   end
 

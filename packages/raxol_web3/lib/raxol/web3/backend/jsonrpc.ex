@@ -57,6 +57,7 @@ defmodule Raxol.Web3.Backend.JSONRPC do
 
   alias Raxol.Web3.Backend
   alias Raxol.Web3.Backend.Cache
+  alias Raxol.Web3.Backend.Paging
   alias Raxol.Web3.Cursor
   alias Raxol.Web3.Origin
   alias Raxol.Web3.RPC
@@ -251,8 +252,9 @@ defmodule Raxol.Web3.Backend.JSONRPC do
   def get_logs(%__MODULE__{} = state, account_ref, opts \\ []) do
     with {:ok, address} <- evm_address(account_ref),
          {:ok, window} <- window(state, Keyword.get(opts, :cursor)),
-         {:ok, items} <- log_rows(state, address, window) do
-      {:ok, %{items: items, next: next_cursor(state, window)}}
+         {:ok, items} <- log_rows(state, address, window),
+         {:ok, next} <- next_cursor(state, window) do
+      {:ok, %{items: items, next: next}}
     end
   end
 
@@ -408,10 +410,10 @@ defmodule Raxol.Web3.Backend.JSONRPC do
 
   defp scope(state), do: Scope.of(state.url, state.http_opts)
 
-  defp next_cursor(_state, %{to: to, walk_to: walk_to}) when to >= walk_to, do: nil
+  defp next_cursor(_state, %{to: to, walk_to: walk_to}) when to >= walk_to, do: {:ok, nil}
 
   defp next_cursor(state, %{to: to, walk_to: walk_to}) do
-    Cursor.encode(
+    Paging.next_cursor(
       %{"from_block" => to + 1, "to_block" => walk_to},
       scope(state),
       :rpc_logs

@@ -75,7 +75,9 @@ defmodule Raxol.Web3.Cursor do
   # the longest TronGrid fingerprint recorded in the fixtures (237 characters,
   # an opaque base58 token no code bounds), 481; everything else is under 400.
   # 4096 is 6.7x the largest, and leaves a fingerprint room to grow to about
-  # 2900 characters, 12x the longest measured.
+  # 2900 characters, 12x the longest measured. The same bound holds where
+  # cursors are minted (`Raxol.Web3.Backend.Paging.next_cursor/3`, the only mint
+  # path), so every cursor handed out is one this module accepts.
   @max_bytes 4096
 
   # Measured from live responses on 2026-09-13, minus `items_count`. An

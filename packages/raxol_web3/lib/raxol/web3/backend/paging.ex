@@ -10,13 +10,31 @@ defmodule Raxol.Web3.Backend.Paging do
 
   alias Raxol.Web3.Cursor
 
-  @doc "Mint the next page's cursor, or `nil` when `params` is not a map (the last page)."
-  @spec next_cursor(term(), Raxol.Web3.Scope.t(), Cursor.endpoint()) :: Cursor.t() | nil
+  @doc """
+  Mint the next page's cursor: `{:ok, nil}` when `params` is not a map (the
+  last page).
+
+  The one place a backend mints a cursor, so the bound `Cursor.decode/3`
+  enforces on the way back in is enforced here on the way out: every cursor
+  handed to a caller is one page two will accept. Some keyset values are the
+  upstream's own (a Blockscout `next_page_params` value, a TronGrid
+  fingerprint, a Canton page token) and nothing bounds their length, so a
+  source can hand back a token too long to carry. That read fails now, as
+  `{:decode_failed, :paging_token}`, rather than handing out a cursor page two
+  refuses, or ending the walk with `next: nil`, which would tell the caller it
+  has every page.
+  """
+  @spec next_cursor(term(), Raxol.Web3.Scope.t(), Cursor.endpoint()) ::
+          {:ok, Cursor.t() | nil} | {:error, {:decode_failed, :paging_token}}
   def next_cursor(params, scope, endpoint) when is_map(params) do
-    Cursor.encode(params, scope, endpoint)
+    cursor = Cursor.encode(params, scope, endpoint)
+
+    if byte_size(cursor) <= Cursor.max_bytes(),
+      do: {:ok, cursor},
+      else: {:error, {:decode_failed, :paging_token}}
   end
 
-  def next_cursor(_absent, _scope, _endpoint), do: nil
+  def next_cursor(_absent, _scope, _endpoint), do: {:ok, nil}
 
   @doc """
   The parameters a held cursor carries. No cursor is page one, `{:ok, %{}}`;

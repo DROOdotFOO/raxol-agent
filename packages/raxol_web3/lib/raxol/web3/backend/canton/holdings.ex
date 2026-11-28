@@ -78,18 +78,19 @@ defmodule Raxol.Web3.Backend.Canton.Holdings do
           {:ok, Backend.page(Backend.token_balance())} | {:error, Backend.error()}
   def page(state, request, body, symbol) do
     with {:ok, rows} <- page_rows(body["created_events"]),
-         {:ok, items} <- Backend.map_rows(rows, &token_balance(&1, symbol), :token_balance_row) do
-      {:ok, %{items: items, next: next_cursor(state, request, body["next_page_token"])}}
+         {:ok, items} <- Backend.map_rows(rows, &token_balance(&1, symbol), :token_balance_row),
+         {:ok, next} <- next_cursor(state, request, body["next_page_token"]) do
+      {:ok, %{items: items, next: next}}
     end
   end
 
-  defp next_cursor(_state, _request, nil), do: nil
+  defp next_cursor(_state, _request, nil), do: {:ok, nil}
 
   defp next_cursor(state, request, token) do
     request
     |> Map.take(["migration_id", "record_time"])
     |> Map.put("after", token)
-    |> Cursor.encode(Scan.scope(state), :canton_holdings_state)
+    |> Paging.next_cursor(Scan.scope(state), :canton_holdings_state)
   end
 
   # The asset catalog, `:catalog` class: the amulet's name and acronym are an

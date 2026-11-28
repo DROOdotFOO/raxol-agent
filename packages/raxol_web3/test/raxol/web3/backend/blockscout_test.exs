@@ -390,6 +390,38 @@ defmodule Raxol.Web3.Backend.BlockscoutTest do
       assert [] == requested_paths()
     end
 
+    test "a paging token too long to carry fails the read, as a fault of the source" do
+      # An upstream chooses its own `next_page_params` values. One too long to
+      # fit a cursor page two would accept fails here, rather than handing out
+      # a cursor that page two refuses, or ending the walk as if complete.
+      path = "/api/v2/addresses/#{elem(@vitalik, 1)}/transactions"
+      long = String.duplicate("f", 5_000)
+
+      body =
+        fixture("address_transactions")
+        |> Jason.decode!()
+        |> put_in(["next_page_params", "hash"], long)
+        |> Jason.encode!()
+
+      handle = handle(%{path => body})
+
+      assert {:error, {:decode_failed, :paging_token}} =
+               Backend.call(handle, :list_transactions, [@vitalik, []])
+
+      tool =
+        Enum.find(
+          Raxol.Web3.MCP.Tools.tool_defs(Raxol.Web3.Router.new([handle])),
+          &(&1.name == "web3_list_transactions")
+        )
+
+      assert {:error, %Raxol.Web3.MCP.Error{code: "decode_failed", detail: :paging_token} = error} =
+               tool.callback.(%{"chain" => "eip155:1", "account" => elem(@vitalik, 1)})
+
+      assert error.hint =~ "paging token too long"
+      refute error.hint =~ "Check the arguments"
+      assert Raxol.Web3.MCP.Tools.fault?(error)
+    end
+
     test "the last page has no cursor" do
       path = "/api/v2/addresses/#{elem(@vitalik, 1)}/tokens"
       handle = handle(%{path => ~s({"items":[],"next_page_params":null})})

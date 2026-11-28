@@ -50,6 +50,17 @@ defmodule Raxol.Web3.MCP.ErrorTest do
     end
   end
 
+  test "a paging token too long to carry is the source's fault, and a fault to the breaker" do
+    error = Error.new({:decode_failed, :paging_token})
+
+    assert error.hint ==
+             "The source returned a paging token too long to carry in a cursor, so the next " <>
+               "page cannot be offered. The source is at fault, not the arguments; a retry may " <>
+               "get a shorter one."
+
+    assert Tools.fault?(error)
+  end
+
   test "a URL that does not parse is a misconfiguration, not an outbound policy" do
     assert Error.new({:blocked, :invalid_url}).hint ==
              "A source for this chain is misconfigured (its base URL does not parse). " <>
