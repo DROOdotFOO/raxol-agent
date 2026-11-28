@@ -7,6 +7,8 @@ name: Nightly
 #     when the guarded production line moves;
 #   - raxol_earn's anvil-fork suites (`:live_chain`, `:live_bundler`), which
 #     fork Base mainnet through its public RPC and move no real funds.
+#   - the toolchain floor (Elixir 1.17 on OTP 27) that README.md states, for
+#     the two packages most others build on.
 # Secret-gated suites (`:live_parity`, `:live_property`, `:live_acp_dev`,
 # `:live_longcat`) and fund-moving ones stay with scripts/run_live_gates.sh.
 
@@ -146,3 +148,69 @@ jobs:
         run: |
           if [[ -n "$FORK_URL" ]]; then export RAXOL_ACP_FORK_URL="$FORK_URL"; fi
           mix test --only live_chain --only live_bundler
+
+  # The floor README.md states, not the mise.toml pin: the oldest Elixir every
+  # mix.exs accepts, on the oldest OTP that compiles ranch and cowlib. Not a
+  # later 27.x by accident: 27.1.3 to 27.2.1 reject builds.hex.pm's Let's
+  # Encrypt chain (key_usage_mismatch), so `mix local.hex` fails there. No
+  # dependency cache, so nothing compiled here mixes with the pinned toolchain's.
+  floor:
+    name: Toolchain floor (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [raxol_agent, raxol_payments]
+    defaults:
+      run:
+        working-directory: packages/${{ matrix.package }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          elixir-version: '1.17.3'
+          otp-version: '27.0'
+          version-type: strict
+
+      - name: Set up Node
+        if: matrix.package == 'raxol_payments'
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Fetch and verify pinned @xochi/spec
+        if: matrix.package == 'raxol_payments'
+        working-directory: .
+        run: |
+          package_root="$(
+            scripts/fetch_xochi_spec.sh \
+              "$RUNNER_TEMP/xochi-spec-cache" \
+              "$RUNNER_TEMP/xochi-spec/package"
+          )"
+          echo "XOCHI_SPEC_DIR=$package_root" >> "$GITHUB_ENV"
+
+      - name: Fetch and compile
+        run: |
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get --check-locked
+          mix compile --warnings-as-errors
+
+      # ci.yml's exclusions, so this runs what every pull request runs.
+      - name: Run package tests
+        run: |
+          mix test \
+            --exclude live_xochi \
+            --exclude live_xochi_order \
+            --exclude live_xochi_order_preflight \
+            --exclude live_relay \
+            --exclude live_property \
+            --exclude live_parity \
+            --exclude live_solver_fee \
+            --exclude live_chain \
+            --exclude live_bundler \
+            --exclude live_acp_dev \
+            --exclude cli_signer

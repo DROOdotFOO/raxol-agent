@@ -155,6 +155,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `IntentStatus`; `Relay.Schemas.QuoteRequest`, `QuoteResponse`,
   `ExecuteRequest` and `StatusResponse`; `Pxe.Schemas.HealthStatus`. `mix docs`
   builds without warnings.
+- `Xochi.Schemas.Intent.t()` types `:status` as `IntentStatus.status()`
+  rather than the hidden `Schemas.Status.t()`, which made `mix docs` warn
+  twice. CI now builds the docs with `--warnings-as-errors`.
 
 ## [0.3.0] - 2026-11-14
 

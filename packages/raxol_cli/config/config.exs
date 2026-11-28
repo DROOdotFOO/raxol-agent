@@ -1,5 +1,7 @@
 import Config
 
+import_config "../../../scripts/otp_floor.exs"
+
 # The CLI's stdout is the user interface (command output, TUI). Keep framework
 # info/debug logs off it; surface warnings and errors only.
 config :logger, level: :warning
