@@ -50,3 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `blocked` on every read: the next source answers, the operator is warned at
   most once an hour per source, and a client that does see it gets a hint
   that names a misconfiguration rather than an outbound policy.
+- **Visible to MCP clients: a `cursor` longer than 4096 bytes is refused as
+  `invalid_cursor` / `malformed` before it is parsed.** The longest cursor any
+  source mints is about 610 bytes.
