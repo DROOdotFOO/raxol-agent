@@ -13,10 +13,31 @@ package (`npm/`), so `npm i -g @raxol/cli` puts `raxol` on your PATH.
     raxol acp        # serve a Raxol agent to ACP editors on stdio
     raxol doctor     # what this install is: build, runtime, ACP surface, providers
     raxol update     # replace this binary with the latest verified release
+    raxol run <script.exs> [args...] # run an Elixir script in the binary
     raxol help
 
 `raxol acp --agent <app>[:<id>]` is described in
 [Editor ACP](../../docs/features/EDITOR_ACP.md#serving-a-raxol-agent).
+
+## `raxol run`
+
+Evaluates one Elixir script inside the binary, like `mix run --no-start` in a
+project. The script runs with your permissions.
+
+    raxol run <script.exs> [args...]
+
+- Nothing is started for the script beyond kernel, stdlib, elixir, compiler
+  and logger. It starts what it needs with `Application.ensure_all_started/1`,
+  so configuration it sets first (`Application.put_env/3`, `System.put_env/1`)
+  applies.
+- The arguments after the script path are its `System.argv/0`, and
+  `__ENV__.file` is its absolute path. stdin and stdout are its own; logs go
+  to stderr.
+- Exit status: the script's own if it halts, 0 when it finishes, 1 with the
+  error on stderr when it cannot be read, does not compile or raises, and 64
+  for a usage error.
+- A VM booted for `raxol mcp` refuses it. Nothing `raxol mcp` or `raxol acp`
+  serves can run a script.
 
 ## `raxol mcp`
 

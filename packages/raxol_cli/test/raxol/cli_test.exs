@@ -36,7 +36,7 @@ defmodule Raxol.CLITest do
     end
 
     test "every command in the help text is also a declared command" do
-      for command <- ~w(acp mcp doctor update playground new help) do
+      for command <- ~w(acp mcp doctor update playground new run help) do
         assert command in CLI.commands(), "#{command} missing from commands/0"
       end
     end

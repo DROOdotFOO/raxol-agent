@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+`raxol run <script.exs> [args...]` evaluates one Elixir script inside the
+binary, like `mix run --no-start`: the arguments after the path are the
+script's `System.argv/0`, stdout and stdin are its own, and it exits with the
+script's status (0 when it finishes, 1 when it fails, 64 for a usage error).
+
+The release boot now starts only kernel, stdlib, elixir, compiler, logger and
+`raxol_cli`; the rest of the release is loaded. Every command but `raxol run`
+starts the same applications as before, so they behave as they did. A script
+under `raxol run` starts what it needs, so settings it makes first (such as
+`:raxol` `:startup_mode`) take effect.
+
 `raxol update` behaves as before. The `Raxol.CLI.Updater` library API changed:
 
 - The updater no longer runs processes. `Raxol.CLI.Updater` and
