@@ -145,6 +145,7 @@ defmodule Raxol.Earn.Onchain.Permit2ApproverTest do
         Raxol.Earn.ProviderAdapter.JSONRPC.new(
           chains: %{8453 => rpc},
           private_key: account.private_key,
+          nonce_server: Raxol.Earn.Test.AnvilHarness.nonce_server!(),
           fee_overrides: %{
             8453 => %{max_priority_fee_per_gas: 1_000_000_000, max_fee_per_gas: 2_000_000_000}
           }

@@ -39,7 +39,7 @@ defmodule Raxol.Earn.Xochi.FeePathForkTest do
   """
   use ExUnit.Case, async: false
 
-  alias Raxol.Earn.HookClient
+  alias Raxol.Earn.{ABI, HookClient, ProviderAdapter}
   alias Raxol.Earn.ProviderAdapter.JSONRPC
   alias Raxol.Earn.Test.AnvilHarness
 
@@ -113,7 +113,7 @@ defmodule Raxol.Earn.Xochi.FeePathForkTest do
 
     # Approve(core, fee) + fund(jobId, fee, "") -- the BUYER. A successful fund
     #    proves budget == fee (the contract reverts BudgetMismatch otherwise).
-    approve_usdc(rpc, buyer, @acp_core, @fee)
+    approve_usdc(a.buyer, @acp_core, @fee)
     {:ok, fund_tx} = HookClient.fund(a.buyer, @chain_id, @acp_core, job_id, @fee)
     AnvilHarness.assert_tx_success!(rpc, fund_tx)
 
@@ -155,6 +155,7 @@ defmodule Raxol.Earn.Xochi.FeePathForkTest do
     JSONRPC.new(
       chains: %{@chain_id => rpc},
       private_key: pk,
+      nonce_server: AnvilHarness.nonce_server!(),
       fee_overrides: %{
         @chain_id => %{
           max_priority_fee_per_gas: 1_000_000_000,
@@ -164,20 +165,18 @@ defmodule Raxol.Earn.Xochi.FeePathForkTest do
     )
   end
 
-  defp approve_usdc(rpc, %{private_key: pk}, spender, amount) do
-    {_out, 0} =
-      AnvilHarness.cast([
-        "send",
-        @usdc,
-        "approve(address,uint256)",
-        spender,
-        "#{amount}",
-        "--private-key",
-        "0x" <> Base.encode16(pk, case: :lower),
-        "--rpc-url",
-        rpc
-      ])
+  # Through the buyer's adapter, not `cast send`: a transaction signed outside
+  # the adapter takes a nonce its NonceServer does not see, so the buyer's next
+  # adapter call (`fund`) would reuse it and fail with "nonce too low".
+  defp approve_usdc(buyer_adapter, spender, amount) do
+    call = %{
+      to: @usdc,
+      data:
+        ABI.encode_call("approve(address,uint256)", [{"address", spender}, {"uint256", amount}]),
+      value: 0
+    }
 
+    {:ok, [_hash]} = ProviderAdapter.send_calls(buyer_adapter, @chain_id, [call])
     :ok
   end
 
