@@ -58,6 +58,8 @@ Agent Client Protocol (an editor talking to an agent).
 The toolchain is pinned in `mise.toml`. The floor is Elixir 1.17 on
 Erlang/OTP 27: ranch and cowlib use `maybe` expressions, which OTP 26 cannot
 compile, so on an older OTP the build stops before compiling dependencies.
+On OTP 27.1.3 to 27.2.1, `mix local.hex` fails because their `ssl` rejects
+builds.hex.pm's certificate chain; use 27.2.2 or later, or 27.0.
 Each package is its own Mix project:
 
 ```bash
