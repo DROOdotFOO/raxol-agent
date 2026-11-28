@@ -20,11 +20,34 @@ defmodule RaxolCli.MixProject do
     ]
   end
 
+  # Started by the release boot, before any command runs: what
+  # `mix run --no-start` has started too (with kernel, stdlib, elixir and
+  # compiler, which Mix adds).
+  @boot_apps [:logger]
+
+  # Loaded by the release boot, not started. `Raxol.CLI.Application` starts
+  # them for every command except `raxol run`, whose script starts what it
+  # needs. Listed explicitly, and optional, so `raxol_cli` itself can start
+  # without them; a new runtime dependency belongs here too. `raxol update`
+  # fetches releases with :httpc over :ssl and verifies their Sigstore
+  # provenance with :public_key and :crypto, and a release only bundles
+  # applications reachable from its own: no dependency pulls :inets in.
+  @command_apps [
+    :sasl,
+    :inets,
+    :ssl,
+    :public_key,
+    :crypto,
+    :burrito,
+    :req,
+    :castore,
+    :raxol,
+    :raxol_agent,
+    :raxol_agent_client_protocol
+  ]
+
   def application do
-    # `raxol update` fetches releases with :httpc over :ssl and verifies their
-    # Sigstore provenance with :public_key and :crypto. A release only bundles
-    # applications reachable from its own, and no dependency pulls :inets in.
-    app = [extra_applications: [:logger, :inets, :ssl, :public_key, :crypto]]
+    app = [applications: @boot_apps ++ Enum.map(@command_apps, &{&1, :optional})]
 
     # Self-run the CLI outside :test only; in :test the modules are a passive
     # dependency and the suite drives the dispatcher directly.
@@ -42,6 +65,12 @@ defmodule RaxolCli.MixProject do
     [
       raxol_cli: [
         include_executables_for: [:unix, :windows],
+        # Boot starts kernel, stdlib, elixir, compiler, logger and raxol_cli.
+        # Everything else is loaded only (sasl too, which Mix would start);
+        # `Raxol.CLI.Application` starts the command apps. Mix refuses a
+        # :permanent app over a :load one unless told.
+        applications: Enum.map(@command_apps, &{&1, :load}),
+        skip_mode_validation_for: [:raxol_cli],
         steps: [:assemble, &patch_burrito_launcher/1, &Burrito.wrap/1],
         burrito: [targets: burrito_targets()]
       ]

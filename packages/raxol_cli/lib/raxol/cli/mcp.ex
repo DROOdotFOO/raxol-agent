@@ -21,8 +21,9 @@ defmodule Raxol.CLI.MCP do
 
   ## Boot
 
-  The release starts every application before `Raxol.CLI.main/1` runs, so
-  how `raxol mcp` boots is decided earlier, by the one predicate in
+  Every application starts before `Raxol.CLI.main/1` runs
+  (`Raxol.CLI.Application`), so how `raxol mcp` boots is decided earlier,
+  by the one predicate in
   `config/runtime.exs` (`RAXOL_MODE=mcp`, or the Burrito binary run as
   `raxol mcp`). It starts `:raxol` in `:mcp` mode with the two authorizers
   below, reports this binary's
