@@ -2,6 +2,16 @@
 
 ## 0.4.0 - 2026-11-28
 
+The binary runs only its own payload. It used to unpack its payload once per
+version and run whatever it found there afterwards, so a rebuilt binary with
+an unchanged version ran an earlier build's code, and a file changed or
+removed after unpacking ran as found or crashed. The unpack directory is now
+named after a digest of the payload, so each build unpacks its own, and
+before every start the binary checks each unpacked file's SHA-256 and size
+against the manifest it carries. A mismatch is reported on stderr and the
+payload is unpacked again. The check adds about 0.15 s to a start on an
+Apple-silicon Mac.
+
 The binary ships `raxol_payments`, for `raxol run` scripts. It is loaded and
 never started: no command starts it, `raxol mcp` lists no new tool, and no
 agent the binary can start gains an action. Its two NIFs, `ex_keccak` and

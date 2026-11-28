@@ -71,6 +71,10 @@ defmodule RaxolCli.MixProject do
   # executable per target; the `@raxol/cli` npm package (npm/) ships those binaries.
   # Build one target with `BURRITO_TARGET=<name> MIX_ENV=prod mix release`.
   defp releases do
+    # The Hex package ships no rel/, and a consumer never builds this release.
+    payload_manifest = Path.join(__DIR__, "rel/burrito_payload_manifest.exs")
+    if File.exists?(payload_manifest), do: Code.require_file(payload_manifest)
+
     [
       raxol_cli: [
         include_executables_for: [:unix, :windows],
@@ -81,7 +85,11 @@ defmodule RaxolCli.MixProject do
         applications: Enum.map(@command_apps ++ @library_apps, &{&1, :load}),
         skip_mode_validation_for: [:raxol_cli],
         steps: [:assemble, &patch_burrito_launcher/1, &Burrito.wrap/1],
-        burrito: [targets: burrito_targets()]
+        burrito: [
+          targets: burrito_targets(),
+          # Embeds the payload manifest the patched wrapper checks.
+          extra_steps: [build: [pre: [RaxolCli.BurritoPayloadManifest]]]
+        ]
       ]
     ]
   end
@@ -122,32 +130,59 @@ defmodule RaxolCli.MixProject do
      "    const term = if (copy_thread != null)\n"}
   ]
 
+  # A rebuilt binary with an unchanged version used to run whatever payload an
+  # earlier build had unpacked: Burrito names the unpack directory after the
+  # release, ERTS and app versions only, and runs what it finds there. And a
+  # payload file changed or removed after unpacking ran as found, or crashed.
+  #
+  # `RaxolCli.BurritoPayloadManifest` (rel/burrito_payload_manifest.exs), a
+  # Burrito build step, embeds a manifest of every payload file's SHA-256 and
+  # size, and the manifest's digest (rel/burrito/raxol_payload.zig). These
+  # patches make the wrapper name the unpack directory after that digest, so
+  # each build unpacks its own payload, and check the unpacked files against
+  # the manifest before every start. A mismatch is reported on stderr and the
+  # payload is unpacked again; if it still does not match, the binary exits 1.
+  @burrito_wrapper_patches [
+    {"const MetaStruct = metadata.MetaStruct;\n",
+     "const MetaStruct = metadata.MetaStruct;\n\n" <>
+       "// raxol: the payload manifest (packages/raxol_cli/rel/burrito/raxol_payload.zig).\n" <>
+       "const raxol_payload = @import(\"raxol_payload.zig\");\n"},
+    {"        \"{s}_erts-{s}_{s}\",\n" <>
+       "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version },\n",
+     "        \"{s}_erts-{s}_{s}-{s}\",\n" <>
+       "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version, raxol_payload.DIR_TAG },\n"},
+    {"    // Clean up older versions\n",
+     "    // raxol: run only a payload that matches this binary's manifest.\n" <>
+       "    if (try raxol_payload.verify(io, arena, install_dir)) |mismatch| {\n" <>
+       "        logger.log_stderr(\"raxol: {s} does not match this binary ({s}: {s}); unpacking it again\", .{ install_dir, mismatch.path, mismatch.reason });\n" <>
+       "        try Io.Dir.cwd().deleteTree(io, install_dir);\n" <>
+       "        try Io.Dir.cwd().createDirPath(io, install_dir);\n" <>
+       "        try do_payload_install(io, arena, install_dir, metadata_path);\n" <>
+       "        if (try raxol_payload.verify(io, arena, install_dir)) |still| {\n" <>
+       "            logger.log_stderr(\"raxol: the payload unpacked again still does not match ({s}: {s}); not starting\", .{ still.path, still.reason });\n" <>
+       "            std.process.exit(1);\n" <>
+       "        }\n" <>
+       "    }\n\n" <>
+       "    // Clean up older versions\n"}
+  ]
+
   @doc false
-  # Public only so the patch can be exercised without a full release build.
+  # Public only so the patches can be exercised without a full release build.
   def patch_burrito_launcher(release) do
-    path =
-      Path.join([
-        Mix.Project.deps_path(),
-        "burrito",
-        "src",
-        "erlang_launcher.zig"
-      ])
-
-    original = File.read!(path)
-
-    patched =
-      Enum.reduce(
-        @burrito_patches,
-        original,
-        &apply_burrito_patch(&1, &2, path)
-      )
-
-    if patched != original, do: File.write!(path, patched)
-
+    patch_burrito_source("erlang_launcher.zig", @burrito_patches, &burrito_patch_error/1)
+    patch_burrito_source("wrapper.zig", @burrito_wrapper_patches, &burrito_wrapper_patch_error/1)
     release
   end
 
-  defp apply_burrito_patch({from, to}, source, path) do
+  defp patch_burrito_source(file, patches, error) do
+    path = Path.join([Mix.Project.deps_path(), "burrito", "src", file])
+    original = File.read!(path)
+    patched = Enum.reduce(patches, original, &apply_burrito_patch(&1, &2, path, error))
+
+    if patched != original, do: File.write!(path, patched)
+  end
+
+  defp apply_burrito_patch({from, to}, source, path, error) do
     cond do
       String.contains?(source, to) ->
         source
@@ -156,7 +191,7 @@ defmodule RaxolCli.MixProject do
         String.replace(source, from, to, global: false)
 
       true ->
-        Mix.raise(burrito_patch_error(path))
+        Mix.raise(error.(path))
     end
   end
 
@@ -170,6 +205,19 @@ defmodule RaxolCli.MixProject do
     against the new source before releasing: without it the packaged `raxol
     playground` refuses to start, and lifting only that veto
     leaves a TUI that renders and ignores the keyboard.
+    """
+  end
+
+  # Fail the build rather than ship a binary that runs a stale payload.
+  defp burrito_wrapper_patch_error(path) do
+    """
+    Could not apply the payload check to #{path}.
+
+    Neither the original source nor the patched form was found, so burrito's
+    wrapper has changed and this patch no longer describes it. Re-derive it
+    against the new source before releasing: without it a rebuilt binary of an
+    unchanged version runs the payload an earlier build unpacked, and a changed
+    unpacked payload runs unnoticed.
     """
   end
 
