@@ -10,7 +10,7 @@ defmodule Raxol.Payments.Xochi.Schemas.Intent do
 
   import Raxol.Payments.Xochi.Schemas, only: [pick: 2]
 
-  alias Raxol.Payments.Xochi.Schemas.Status
+  alias Raxol.Payments.Xochi.Schemas.{IntentStatus, Status}
 
   @enforce_keys [:intent_id, :status]
   defstruct [
@@ -30,7 +30,7 @@ defmodule Raxol.Payments.Xochi.Schemas.Intent do
 
   @type t :: %__MODULE__{
           intent_id: String.t(),
-          status: Status.t(),
+          status: IntentStatus.status(),
           from_chain_id: pos_integer() | nil,
           to_chain_id: pos_integer() | nil,
           from_token: String.t() | nil,

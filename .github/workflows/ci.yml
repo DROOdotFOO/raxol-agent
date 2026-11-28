@@ -167,6 +167,16 @@ jobs:
           POSTGRES_DB: raxol_agent_test
         run: mix test --include integration test/raxol/agent/thread_log/postgrex_test.exs
 
+      # The changelog promises a warning-free `mix docs`; a doc reference to a
+      # hidden module only warns, so nothing else would catch it. ex_doc is a
+      # :dev dependency, hence the dev build alongside the test one.
+      - name: Build docs
+        if: matrix.package == 'raxol_payments'
+        working-directory: packages/raxol_payments
+        env:
+          MIX_ENV: dev
+        run: mix docs --warnings-as-errors
+
       # `raxol mcp` as an OS process.
       - name: Run raxol mcp subprocess tests
         if: matrix.package == 'raxol_cli'
