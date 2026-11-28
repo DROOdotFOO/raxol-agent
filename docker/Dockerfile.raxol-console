@@ -16,8 +16,14 @@
 # a runtime host with an equal-or-newer glibc runs it. Bump the base down if an
 # older target is required.
 
-# Default only: CI passes the elixir pin from mise.toml as this build arg.
-ARG ELIXIR_IMAGE=elixir:1.20.2-otp-29
+# The builder image, pinned by its multi-arch index digest so every arch and
+# every rebuild gets the same bytes (a tag moves: this one moved OTP to 29.0.5
+# without a commit here). It carries OTP 29.0.5 and Elixir 1.20.2 on Debian
+# trixie; Burrito ships an ERTS of the builder's OTP version. Pinned
+# 2026-11-28. The tag must stay `elixir:<mise.toml elixir>`, which the release
+# workflows check. A new digest for the tag:
+#   docker buildx imagetools inspect elixir:1.20.2-otp-29 --format '{{.Manifest.Digest}}'
+ARG ELIXIR_IMAGE=elixir:1.20.2-otp-29@sha256:c915d900894e1d664cd8ed72fd2c38fce72b612cc1757d57f86a0cc62e62dd79
 ARG ZIG_VERSION=0.16.0
 
 FROM ${ELIXIR_IMAGE} AS builder
