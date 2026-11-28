@@ -5,13 +5,16 @@ defmodule RaxolCli.BurritoPayloadManifest do
   # sees exactly the files the payload carries.
   #
   # It writes into Burrito's Zig sources, for `rel/burrito/raxol_payload.zig`
-  # to embed: `raxol_payload_manifest.txt`, one `<sha256> <size> <path>` line
+  # to embed: `raxol_payload_manifest.txt`, one `<xxh3-64> <size> <path>` line
   # per file, sorted by path, and `raxol_payload_digest.txt`, the manifest's
-  # own SHA-256. The patched wrapper names the unpack directory after that
-  # digest and checks the unpacked files against the manifest before it runs
-  # them.
+  # SHA-256. The file hashes come from `rel/burrito/payload_hash.zig`, run
+  # with the Zig Burrito already needs, through the same code the wrapper
+  # checks them with (raxol_payload_hash.zig). The patched wrapper names the
+  # unpack directory after the digest and checks the unpacked files against
+  # the manifest before it runs them.
 
-  @zig_module Path.expand("burrito/raxol_payload.zig", __DIR__)
+  @zig_dir Path.expand("burrito", __DIR__)
+  @zig_sources ~w(raxol_payload.zig raxol_payload_hash.zig)
 
   def execute(context) do
     src = Path.join(context.self_dir, "src")
@@ -20,7 +23,7 @@ defmodule RaxolCli.BurritoPayloadManifest do
 
     File.write!(Path.join(src, "raxol_payload_manifest.txt"), manifest)
     File.write!(Path.join(src, "raxol_payload_digest.txt"), digest)
-    File.cp!(@zig_module, Path.join(src, "raxol_payload.zig"))
+    for file <- @zig_sources, do: File.cp!(Path.join(@zig_dir, file), Path.join(src, file))
 
     Burrito.Builder.Log.info(
       :step,
@@ -30,29 +33,59 @@ defmodule RaxolCli.BurritoPayloadManifest do
     context
   end
 
-  defp manifest(root) do
-    root
-    |> Path.join("**")
-    |> Path.wildcard(match_dot: true)
-    |> Enum.filter(&File.regular?/1)
-    |> Enum.map(&Path.relative_to(&1, root))
-    |> Enum.sort()
-    |> Enum.map_join(&line(root, &1))
+  @doc false
+  # The manifest text for the files under `root`. Public for its test.
+  def manifest(root) do
+    relative =
+      root
+      |> Path.join("**")
+      |> Path.wildcard(match_dot: true)
+      |> Enum.filter(&File.regular?/1)
+      |> Enum.map(&Path.relative_to(&1, root))
+      |> Enum.sort()
+
+    if Enum.any?(relative, &String.contains?(&1, ["\n", "\r"])),
+      do: raise("a payload path holds a line break; the manifest cannot list it")
+
+    hashes = hash_files(Enum.map(relative, &Path.join(root, &1)))
+
+    relative
+    |> Enum.zip(hashes)
+    |> Enum.map_join(fn {path, {hash, size}} ->
+      ^size = File.stat!(Path.join(root, path)).size
+      "#{hash} #{size} #{path}\n"
+    end)
   end
 
-  defp line(root, relative) do
-    path = Path.join(root, relative)
+  # `[{xxh3_hex, size}]`, one per path, from `zig run payload_hash.zig`.
+  defp hash_files(paths) do
+    zig = System.find_executable("zig") || raise "the payload manifest needs zig on PATH"
+    list = Path.join(System.tmp_dir!(), "raxol_payload_files_#{System.unique_integer([:positive])}")
+    File.write!(list, Enum.map_join(paths, &(&1 <> "\n")))
 
-    if String.contains?(relative, ["\n", "\r"]),
-      do: raise("payload path #{inspect(relative)} cannot go in the manifest")
+    try do
+      tool = Path.join(@zig_dir, "payload_hash.zig")
 
-    hex =
-      path
-      |> File.stream!(65_536)
-      |> Enum.reduce(:crypto.hash_init(:sha256), &:crypto.hash_update(&2, &1))
-      |> :crypto.hash_final()
-      |> Base.encode16(case: :lower)
+      case System.cmd(zig, ["run", "-O", "ReleaseFast", tool, "--", list], stderr_to_stdout: false) do
+        {out, 0} -> parse_hashes(out, length(paths))
+        {out, status} -> raise "payload_hash.zig exited #{status}: #{out}"
+      end
+    after
+      File.rm(list)
+    end
+  end
 
-    "#{hex} #{File.stat!(path).size} #{relative}\n"
+  defp parse_hashes(out, expected) do
+    hashes =
+      for line <- String.split(out, "\n", trim: true) do
+        [hash, size] = String.split(line, " ")
+        16 = byte_size(hash)
+        {hash, String.to_integer(size)}
+      end
+
+    if length(hashes) != expected,
+      do: raise("payload_hash.zig hashed #{length(hashes)} files, expected #{expected}")
+
+    hashes
   end
 end

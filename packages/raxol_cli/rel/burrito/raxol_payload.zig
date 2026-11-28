@@ -6,16 +6,16 @@
 //! unpacked, and a payload changed after unpacking ran as found.
 //!
 //! The build (`rel/burrito_payload_manifest.exs`) records every payload file's
-//! SHA-256 and size in `raxol_payload_manifest.txt`, and the manifest's own
-//! SHA-256 in `raxol_payload_digest.txt`; both are embedded here. The wrapper
-//! names the unpack directory after that digest, so each build unpacks its own
-//! payload, and checks the unpacked files against the manifest before every
-//! start (`mix.exs`, the Burrito patches).
+//! XXH3-64 and size in `raxol_payload_manifest.txt` (raxol_payload_hash.zig),
+//! and the manifest's SHA-256 in `raxol_payload_digest.txt`; both are embedded
+//! here. The wrapper names the unpack directory after that digest, so each
+//! build unpacks its own payload, and checks the unpacked files against the
+//! manifest before every start (`mix.exs`, the Burrito patches).
 const std = @import("std");
 const Io = std.Io;
-const Sha256 = std.crypto.hash.sha2.Sha256;
+const payload_hash = @import("raxol_payload_hash.zig");
 
-/// One line per payload file: `<sha256 hex> <size> <path relative to the release>`.
+/// One line per payload file: `<xxh3-64, 16 hex> <size> <path relative to the release>`.
 pub const MANIFEST = @embedFile("raxol_payload_manifest.txt");
 
 /// SHA-256 of MANIFEST, 64 lowercase hex digits.
@@ -40,10 +40,11 @@ pub fn verify(io: Io, arena: std.mem.Allocator, install_dir: []const u8) !?Misma
         if (line.len == 0) continue;
 
         var fields = std.mem.splitScalar(u8, line, ' ');
-        const expected_hex = fields.next() orelse return error.BadPayloadManifest;
+        const hash_text = fields.next() orelse return error.BadPayloadManifest;
         const size_text = fields.next() orelse return error.BadPayloadManifest;
         const relative = fields.rest();
-        if (expected_hex.len != 64 or relative.len == 0) return error.BadPayloadManifest;
+        if (relative.len == 0) return error.BadPayloadManifest;
+        const expected_hash = std.fmt.parseInt(u64, hash_text, 16) catch return error.BadPayloadManifest;
         const expected_size = std.fmt.parseInt(u64, size_text, 10) catch return error.BadPayloadManifest;
 
         const path = try std.fs.path.join(arena, &.{ install_dir, relative });
@@ -54,22 +55,10 @@ pub fn verify(io: Io, arena: std.mem.Allocator, install_dir: []const u8) !?Misma
         const size = file.length(io) catch return .{ .path = relative, .reason = "unreadable" };
         if (size != expected_size) return .{ .path = relative, .reason = "changed size" };
 
-        var hasher = Sha256.init(.{});
-        var offset: u64 = 0;
-        while (offset < size) {
-            const read = file.readPositionalAll(io, &buffer, offset) catch
-                return .{ .path = relative, .reason = "unreadable" };
-            if (read == 0) return .{ .path = relative, .reason = "changed size" };
-            hasher.update(buffer[0..read]);
-            offset += read;
-        }
-
-        var digest: [Sha256.digest_length]u8 = undefined;
-        hasher.final(&digest);
-        const actual_hex = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &actual_hex, expected_hex)) {
-            return .{ .path = relative, .reason = "changed content" };
-        }
+        const result = payload_hash.hashFile(io, file, &buffer) catch
+            return .{ .path = relative, .reason = "unreadable" };
+        if (result.size != expected_size) return .{ .path = relative, .reason = "changed size" };
+        if (result.hash != expected_hash) return .{ .path = relative, .reason = "changed content" };
     }
 
     return null;
