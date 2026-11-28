@@ -64,6 +64,11 @@ permissions:
 env:
   # Burrito requires this exact Zig. The Dockerfiles take it as a build arg.
   ZIG_VERSION: 0.16.0
+  # SHA-256 of the 0.16.0 archives the macOS and Windows jobs download, from
+  # https://ziglang.org/download/index.json ("0.16.0" > "aarch64-macos" and
+  # "x86_64-windows" > "shasum"). Change with ZIG_VERSION.
+  ZIG_SHA256_MACOS: b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+  ZIG_SHA256_WINDOWS: 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
 
 jobs:
   linux:
@@ -202,8 +207,11 @@ jobs:
       # correctly -- the reason it is not built on the Linux side.
       - name: Install pinned Zig
         run: |
-          curl -fsSL "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz" \
-            | tar -xJ -C "$HOME"
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL -o "$archive" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256_MACOS  $archive" | shasum -a 256 -c -
+          tar -xJ -C "$HOME" -f "$archive"
           echo "$HOME/zig-aarch64-macos-$ZIG_VERSION" >> "$GITHUB_PATH"
 
       - name: Build runtime binary
@@ -257,6 +265,11 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -fsSL -o zig.zip "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          $actual = (Get-FileHash -Algorithm SHA256 zig.zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:ZIG_SHA256_WINDOWS) {
+            Write-Error "zig.zip SHA-256 is $actual, expected $env:ZIG_SHA256_WINDOWS"
+            exit 1
+          }
           Expand-Archive -Path zig.zip -DestinationPath $env:USERPROFILE
           "$env:USERPROFILE\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
