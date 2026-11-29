@@ -186,6 +186,12 @@ jobs:
           publish_package "."
           wait_until_visible "."
 
+          # A version npm has just accepted can still answer 404 for its
+          # tarball or its attestations for minutes (0.4.0 and 0.4.1 both did).
+          # Each check below retries only E404, ETARGET or an empty answer, for
+          # up to 15 minutes per check, and fails at once on anything else.
+          lag_retry="$GITHUB_WORKSPACE/scripts/npm_lag_retry.sh"
+
           version="$(node -p 'require("./package.json").version')"
           packages=(
             "@raxol/cli"
@@ -196,14 +202,14 @@ jobs:
           )
 
           for package in "${packages[@]}"; do
-            published_version="$(npm view "$package@$version" version)"
-            [[ "$published_version" == "$version" ]] || {
-              echo "::error::$package resolved $published_version instead of $version"
+            "$lag_retry" --expect "$version" -- \
+              npm view "$package@$version" version >/dev/null || {
+              echo "::error::$package did not resolve $version"
               exit 1
             }
 
-            predicate="$(npm view "$package@$version" dist.attestations.provenance.predicateType)"
-            [[ "$predicate" == "https://slsa.dev/provenance/v1" ]] || {
+            "$lag_retry" --expect "https://slsa.dev/provenance/v1" -- \
+              npm view "$package@$version" dist.attestations.provenance.predicateType >/dev/null || {
               echo "::error::$package@$version has no SLSA provenance"
               exit 1
             }
@@ -213,7 +219,7 @@ jobs:
           cache="$(mktemp -d)"
           trap 'rm -rf "$smoke" "$cache"' EXIT
           printf '{"private":true}\n' > "$smoke/package.json"
-          npm install --prefix "$smoke" --cache "$cache" --include=optional \
+          "$lag_retry" -- npm install --prefix "$smoke" --cache "$cache" --include=optional \
             --prefer-online --no-audit --no-fund "@raxol/cli@$version"
 
           installed_version="$("$smoke/node_modules/.bin/raxol" --version)"
@@ -224,7 +230,7 @@ jobs:
             exit 1
           }
 
-          (cd "$smoke" && npm audit signatures)
+          (cd "$smoke" && "$lag_retry" -- npm audit signatures)
 
   # Versioned release assets have stable unauthenticated URLs. Actions
   # artifacts cannot serve installers because they require a token and expire.
