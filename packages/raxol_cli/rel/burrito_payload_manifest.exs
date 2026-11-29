@@ -36,6 +36,8 @@ defmodule RaxolCli.BurritoPayloadManifest do
   @doc false
   # The manifest text for the files under `root`. Public for its test.
   def manifest(root) do
+    root = slashed(root)
+
     relative =
       root
       |> Path.join("**")
@@ -43,6 +45,9 @@ defmodule RaxolCli.BurritoPayloadManifest do
       |> Enum.filter(&File.regular?/1)
       |> Enum.map(&Path.relative_to(&1, root))
       |> Enum.sort()
+
+    if relative == [],
+      do: raise("no payload files under #{root}; an empty manifest would check nothing")
 
     if Enum.any?(relative, &String.contains?(&1, ["\n", "\r"])),
       do: raise("a payload path holds a line break; the manifest cannot list it")
@@ -58,6 +63,18 @@ defmodule RaxolCli.BurritoPayloadManifest do
   end
 
   # `[{xxh3_hex, size}]`, one per path, from `zig run payload_hash.zig`.
+  # Burrito's work dir on Windows mixes separators
+  # (`C:\Users\RUNNER~1\AppData\Local\Temp/burrito_build_...`), and
+  # Path.wildcard reads only `/`: it matched nothing, so the Windows manifest
+  # was empty and the binary checked no file. Elsewhere `\` is a file name
+  # character, so only Windows paths are rewritten.
+  defp slashed(path) do
+    case :os.type() do
+      {:win32, _} -> String.replace(path, "\\", "/")
+      _ -> path
+    end
+  end
+
   defp hash_files(paths) do
     zig = System.find_executable("zig") || raise "the payload manifest needs zig on PATH"
     # In the build tree, not the shared temp directory, where a planted

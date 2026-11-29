@@ -108,4 +108,13 @@ defmodule Raxol.CLI.BurritoPayloadTest do
     assert RaxolCli.MixProject.apply_burrito_patch(patch, patched) == {:ok, patched}
     assert RaxolCli.MixProject.apply_burrito_patch({"gone();\n", "x"}, source) == :error
   end
+
+  test "a payload with no files fails the build rather than embed an empty manifest",
+       %{tmp_dir: dir} do
+    File.mkdir_p!(Path.join(dir, "empty/release"))
+
+    assert_raise RuntimeError, ~r/an empty manifest would check nothing/, fn ->
+      BurritoPayloadManifest.manifest(Path.join(dir, "empty/release"))
+    end
+  end
 end
