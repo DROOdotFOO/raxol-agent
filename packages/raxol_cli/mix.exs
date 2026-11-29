@@ -166,11 +166,29 @@ defmodule RaxolCli.MixProject do
        "    // Clean up older versions\n"}
   ]
 
+  @burrito_maintenance_patches [
+    {"            if (std.SemanticVersion.order(current_install.?.version, other_install.?.version) == .gt) {\n",
+     "            // raxol: remove other builds of this version too; each unpacks into\n" <>
+       "            // its own directory (rel/burrito/raxol_payload.zig).\n" <>
+       "            const order = std.SemanticVersion.order(current_install.?.version, other_install.?.version);\n" <>
+       "            if (order == .eq and !std.mem.eql(u8, dir.name, std.fs.path.basename(current_install_path))) {\n" <>
+       "                try Io.Dir.cwd().deleteTree(io, other_install.?.install_dir_path);\n" <>
+       "                logger.log_stderr(\"Removed another build of this version ({s})\", .{dir.name});\n" <>
+       "            } else if (order == .gt) {\n"}
+  ]
+
   @doc false
   # Public only so the patches can be exercised without a full release build.
   def patch_burrito_launcher(release) do
     patch_burrito_source("erlang_launcher.zig", @burrito_patches, &burrito_patch_error/1)
     patch_burrito_source("wrapper.zig", @burrito_wrapper_patches, &burrito_wrapper_patch_error/1)
+
+    patch_burrito_source(
+      "maintenance.zig",
+      @burrito_maintenance_patches,
+      &burrito_maintenance_patch_error/1
+    )
+
     release
   end
 
@@ -205,6 +223,19 @@ defmodule RaxolCli.MixProject do
     against the new source before releasing: without it the packaged `raxol
     playground` refuses to start, and lifting only that veto
     leaves a TUI that renders and ignores the keyboard.
+    """
+  end
+
+  # Fail the build rather than ship a binary that leaves a copy of its payload
+  # behind on every rebuild.
+  defp burrito_maintenance_patch_error(path) do
+    """
+    Could not apply the same-version cleanup to #{path}.
+
+    Neither the original source nor the patched form was found, so burrito's
+    old-version cleaner has changed and this patch no longer describes it.
+    Re-derive it against the new source before releasing: without it every
+    rebuild of an unchanged version leaves its unpacked payload on disk.
     """
   end
 

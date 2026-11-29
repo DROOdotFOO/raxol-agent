@@ -88,4 +88,18 @@ defmodule Raxol.CLI.BurritoPayloadTest do
     RaxolCli.MixProject.patch_burrito_launcher(:release)
     assert File.read!(wrapper) == patched
   end
+
+  test "the cleaner patch removes other builds of the same version, and applies once" do
+    RaxolCli.MixProject.patch_burrito_launcher(:release)
+    maintenance = Path.join([Mix.Project.deps_path(), "burrito", "src", "maintenance.zig"])
+    patched = File.read!(maintenance)
+
+    assert patched =~
+             "order == .eq and !std.mem.eql(u8, dir.name, std.fs.path.basename(current_install_path))"
+
+    assert patched =~ "} else if (order == .gt) {"
+
+    RaxolCli.MixProject.patch_burrito_launcher(:release)
+    assert File.read!(maintenance) == patched
+  end
 end
