@@ -189,7 +189,7 @@ jobs:
           # A version npm has just accepted can still answer 404 for its
           # tarball or its attestations for minutes (0.4.0 and 0.4.1 both did).
           # Each check below retries only E404, ETARGET or an empty answer, for
-          # up to 15 minutes, and fails at once on anything else.
+          # up to 15 minutes per check, and fails at once on anything else.
           lag_retry="$GITHUB_WORKSPACE/scripts/npm_lag_retry.sh"
 
           version="$(node -p 'require("./package.json").version')"

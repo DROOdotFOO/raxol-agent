@@ -56,11 +56,13 @@ err="$work/stderr"
 # "E404: 404 Not Found - GET https://registry.npmjs.org/-/npm/v1/attestations/...".
 lag_reason() {
   local code
-  code="$(grep -m 1 -E -o '^npm (error|ERR!) code (E404|ETARGET)$' "$out" "$err" --no-filename |
+  code="$(cat "$out" "$err" |
+    grep -m 1 -E -o '^npm (error|ERR!) code (E404|ETARGET)$' |
     awk '{print $NF}')" || return 1
   [[ -n "$code" ]] || return 1
   local detail
-  detail="$(grep -m 1 -h -E '^npm (error|ERR!) (404|notarget) [^ ]' "$out" "$err" |
+  detail="$(cat "$out" "$err" |
+    grep -m 1 -E '^npm (error|ERR!) (404|notarget) [^ ]' |
     sed -E 's/^npm (error|ERR!) //')" || detail="(no detail)"
   printf '%s: %s' "$code" "$detail"
 }
