@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Built on raxol 2.9.2: the lock moves `raxol`, `raxol_core`, `raxol_mcp` and
+`raxol_terminal` to 2.9.2, and `raxol_liveview`, `raxol_plugin` and
+`raxol_sensor` to 2.9.0, which `raxol` 2.9.2 requires. `raxol mcp` reads
+stdin in pieces and refuses a line over 8_000_000 bytes with one JSON-RPC
+error (`"id": null`, code -32600, "Request line too large") and a warning on
+stderr, then answers the next line; it used to hold the whole line in memory
+however long it was. On macOS every `raxol mcp` start now also logs one
+`[error]` on stderr, "... stealing control of fd=0 from resource
+prim_tty:tty", when the transport takes stdin over from the runtime's tty
+reader; raxol_mcp documents it as expected, and stdout is untouched.
+
 ## 0.4.1 - 2026-11-29
 
 The binary runs only its own payload. It used to unpack its payload once per

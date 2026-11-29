@@ -2,6 +2,7 @@
 
 ## 0.1.0 - Unreleased
 
+- Requires `raxol_mcp ~> 2.9 and >= 2.9.2` (was `~> 2.8`) for raxol_mcp 2.9.2: `Raxol.MCP.ErrorText`, the SSE transport's 413 for an oversized POST body, and the stdio transport's `:max_line_bytes` limit. The lock moves `raxol`, `raxol_core`, `raxol_mcp` and `raxol_terminal` to 2.9.2, and `raxol_liveview`, `raxol_plugin` and `raxol_sensor` to 2.9.0, which `raxol` 2.9.2 requires.
 - Requires `plug ~> 1.20 and >= 1.20.4` (was `~> 1.16`) for CVE-2026-120287 (multipart framing not charged to `:length`).
 - Requires `raxol_agent ~> 3.2` (was `~> 3.0`) for `Raxol.Agent.Secret`.
 - `Raxol.Broker.Executor` keeps the session spec (bearer header, stdio env) and the account number out of `:sys.get_status` and crash reports, and collapses a port or review failure reason to its tags plus an atom, HTTP status or module before logging or storing it.
