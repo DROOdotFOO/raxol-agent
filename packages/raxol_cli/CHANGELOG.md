@@ -9,12 +9,21 @@ removed after unpacking ran as found or crashed. The unpack directory is now
 named after a digest of the payload, so each build unpacks its own, and
 before every start the binary checks each unpacked file's size and XXH3-64
 against the manifest it carries. A mismatch is reported on stderr and the
-payload is unpacked again; if the new copy does not match either, the binary
-exits 1 without starting. Directories other builds of the same version
-unpacked are removed. The check spreads the files over up to eight threads
-and adds about 10 ms to a start on Linux arm64 and about 50 ms on an
-Apple-silicon Mac. XXH3 catches stale and accidentally changed files; it is
-not a defence against someone who can write to the unpack directory.
+payload is unpacked again; a binary whose own payload does not match its
+manifest exits 1 without starting. The check spreads the files over up to
+eight threads and adds about 10 ms to a start on Linux arm64 and about 50 ms
+on an Apple-silicon Mac. XXH3 catches stale and accidentally changed files;
+it is not a defence against someone who can write to the unpack directory.
+
+Starts can overlap. Two first starts at once used to unpack into the same
+directory, and could fail (`vm.args` missing) or hang; on macOS a hung VM
+could not be killed. A start now takes a lock while it checks and unpacks,
+unpacks into a sibling directory and renames it into place, and lets the lock
+go before the VM starts, so a second start waits for the first unpack and
+then runs the complete directory. While its VM runs, a start holds its
+directory in use: other starts remove directories of older versions and of
+other builds of this version only when no VM runs from them, and move a
+mismatched directory that is in use aside instead of rewriting it.
 
 ## 0.4.0 - 2026-11-28
 

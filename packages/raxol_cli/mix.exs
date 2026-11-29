@@ -132,49 +132,77 @@ defmodule RaxolCli.MixProject do
 
   # A rebuilt binary with an unchanged version used to run whatever payload an
   # earlier build had unpacked: Burrito names the unpack directory after the
-  # release, ERTS and app versions only, and runs what it finds there. And a
+  # release, ERTS and app versions only, and runs what it finds there. A
   # payload file changed or removed after unpacking ran as found, or crashed.
+  # And Burrito takes no lock, so two first starts unpacked into one folder at
+  # once and could fail, run a half-written folder or wedge a running VM.
   #
   # `RaxolCli.BurritoPayloadManifest` (rel/burrito_payload_manifest.exs), a
-  # Burrito build step, embeds a manifest of every payload file's SHA-256 and
-  # size, and the manifest's digest (rel/burrito/raxol_payload.zig). These
-  # patches make the wrapper name the unpack directory after that digest, so
-  # each build unpacks its own payload, and check the unpacked files against
-  # the manifest before every start. A mismatch is reported on stderr and the
-  # payload is unpacked again; if it still does not match, the binary exits 1.
+  # Burrito build step, embeds a manifest of every payload file's XXH3-64 and
+  # size, and the manifest's SHA-256 digest (rel/burrito/raxol_payload.zig).
+  # These patches make the wrapper name the unpack directory after that digest,
+  # so each build unpacks its own payload, and replace Burrito's install and
+  # cleanup with rel/burrito/raxol_install.zig: under a lock, check the unpacked
+  # files against the manifest on every start, unpack into a sibling folder and
+  # rename it into place, and remove only folders no running VM holds.
   @burrito_wrapper_patches [
     {"const MetaStruct = metadata.MetaStruct;\n",
      "const MetaStruct = metadata.MetaStruct;\n\n" <>
-       "// raxol: the payload manifest (packages/raxol_cli/rel/burrito/raxol_payload.zig).\n" <>
-       "const raxol_payload = @import(\"raxol_payload.zig\");\n"},
+       "// raxol: the payload manifest and its install (packages/raxol_cli/rel/burrito/).\n" <>
+       "const raxol_payload = @import(\"raxol_payload.zig\");\n" <>
+       "const raxol_install = @import(\"raxol_install.zig\");\n"},
     {"        \"{s}_erts-{s}_{s}\",\n" <>
        "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version },\n",
      "        \"{s}_erts-{s}_{s}-{s}\",\n" <>
        "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version, raxol_payload.DIR_TAG },\n"},
-    {"    // Clean up older versions\n",
-     "    // raxol: run only a payload that matches this binary's manifest.\n" <>
-       "    if (try raxol_payload.verify(io, arena, install_dir)) |mismatch| {\n" <>
-       "        logger.log_stderr(\"raxol: {s} does not match this binary ({s}: {s}); unpacking it again\", .{ install_dir, mismatch.path, mismatch.reason });\n" <>
-       "        try Io.Dir.cwd().deleteTree(io, install_dir);\n" <>
-       "        try Io.Dir.cwd().createDirPath(io, install_dir);\n" <>
-       "        try do_payload_install(io, arena, install_dir, metadata_path);\n" <>
-       "        if (try raxol_payload.verify(io, arena, install_dir)) |still| {\n" <>
-       "            logger.log_stderr(\"raxol: the payload unpacked again still does not match ({s}: {s}); not starting\", .{ still.path, still.reason });\n" <>
-       "            std.process.exit(1);\n" <>
-       "        }\n" <>
-       "    }\n\n" <>
-       "    // Clean up older versions\n"}
-  ]
+    {~S"""
+         // Ensure the destination directory is created
+         try Io.Dir.cwd().createDirPath(io, install_dir);
 
-  @burrito_maintenance_patches [
-    {"            if (std.SemanticVersion.order(current_install.?.version, other_install.?.version) == .gt) {\n",
-     "            // raxol: remove other builds of this version too; each unpacks into\n" <>
-       "            // its own directory (rel/burrito/raxol_payload.zig).\n" <>
-       "            const order = std.SemanticVersion.order(current_install.?.version, other_install.?.version);\n" <>
-       "            if (order == .eq and !std.mem.eql(u8, dir.name, std.fs.path.basename(current_install_path))) {\n" <>
-       "                try Io.Dir.cwd().deleteTree(io, other_install.?.install_dir_path);\n" <>
-       "                logger.log_stderr(\"Removed another build of this version ({s})\", .{dir.name});\n" <>
-       "            } else if (order == .gt) {\n"}
+         // If the metadata file exists, don't install again
+         var needs_install: bool = false;
+         Io.Dir.cwd().access(io, metadata_path, .{}) catch |err| {
+             if (err == error.FileNotFound) {
+                 needs_install = true;
+             } else {
+                 log.err("We failed to open the destination directory with an unexpected error: {t}", .{err});
+                 return;
+             }
+         };
+
+         log.debug("Passing args string: {any}", .{args_trimmed});
+
+         // Execute plugin code
+         plugin.burrito_plugin_entry(install_dir, RELEASE_METADATA_JSON);
+
+         // If we need an install, install the payload onto the target machine
+         if (needs_install or wants_clean_install) {
+             // If running a clean install (probably a debug build)
+             // delete existing install directory if it's present to prevent a MacOS SIP issue
+             // when "replacing" a mach-o in place
+             if (wants_clean_install and !needs_install) {
+                 try Io.Dir.cwd().deleteTree(io, install_dir);
+                 try Io.Dir.cwd().createDirPath(io, install_dir);
+             }
+
+             try do_payload_install(io, arena, install_dir, metadata_path);
+         } else {
+             log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
+         }
+
+         // Clean up older versions
+         const base_install_path = try get_base_install_dir(io, environ, arena);
+         try maint.do_clean_old_versions(io, base_install_path, install_dir);
+     """,
+     ~S"""
+         // raxol: unpack, check and clean up under a lock, and keep this folder
+         // marked in use while the VM runs (packages/raxol_cli/rel/burrito/raxol_install.zig).
+         log.debug("Passing args string: {any}", .{args_trimmed});
+         plugin.burrito_plugin_entry(install_dir, RELEASE_METADATA_JSON);
+         const base_install_path = try get_base_install_dir(io, environ, arena);
+         const in_use = try raxol_install.prepare(io, arena, base_install_path, install_dir, build_options.RELEASE_NAME, wants_clean_install, do_payload_install);
+         defer in_use.close(io);
+     """}
   ]
 
   @doc false
@@ -182,12 +210,6 @@ defmodule RaxolCli.MixProject do
   def patch_burrito_launcher(release) do
     patch_burrito_source("erlang_launcher.zig", @burrito_patches, &burrito_patch_error/1)
     patch_burrito_source("wrapper.zig", @burrito_wrapper_patches, &burrito_wrapper_patch_error/1)
-
-    patch_burrito_source(
-      "maintenance.zig",
-      @burrito_maintenance_patches,
-      &burrito_maintenance_patch_error/1
-    )
 
     release
   end
@@ -226,19 +248,6 @@ defmodule RaxolCli.MixProject do
     """
   end
 
-  # Fail the build rather than ship a binary that leaves a copy of its payload
-  # behind on every rebuild.
-  defp burrito_maintenance_patch_error(path) do
-    """
-    Could not apply the same-version cleanup to #{path}.
-
-    Neither the original source nor the patched form was found, so burrito's
-    old-version cleaner has changed and this patch no longer describes it.
-    Re-derive it against the new source before releasing: without it every
-    rebuild of an unchanged version leaves its unpacked payload on disk.
-    """
-  end
-
   # Fail the build rather than ship a binary that runs a stale payload.
   defp burrito_wrapper_patch_error(path) do
     """
@@ -247,8 +256,9 @@ defmodule RaxolCli.MixProject do
     Neither the original source nor the patched form was found, so burrito's
     wrapper has changed and this patch no longer describes it. Re-derive it
     against the new source before releasing: without it a rebuilt binary of an
-    unchanged version runs the payload an earlier build unpacked, and a changed
-    unpacked payload runs unnoticed.
+    unchanged version runs the payload an earlier build unpacked, a changed
+    unpacked payload runs unnoticed, and overlapping first starts can fail or
+    hang.
     """
   end
 

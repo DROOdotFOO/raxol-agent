@@ -83,23 +83,19 @@ defmodule Raxol.CLI.BurritoPayloadTest do
 
     assert patched =~ ~s|const raxol_payload = @import("raxol_payload.zig");|
     assert patched =~ "raxol_payload.DIR_TAG"
-    assert patched =~ "raxol_payload.verify(io, arena, install_dir)"
 
     RaxolCli.MixProject.patch_burrito_launcher(:release)
     assert File.read!(wrapper) == patched
   end
 
-  test "the cleaner patch removes other builds of the same version, and applies once" do
+  test "the wrapper hands install and cleanup to raxol_install.zig" do
     RaxolCli.MixProject.patch_burrito_launcher(:release)
-    maintenance = Path.join([Mix.Project.deps_path(), "burrito", "src", "maintenance.zig"])
-    patched = File.read!(maintenance)
+    src = Path.join([Mix.Project.deps_path(), "burrito", "src"])
+    wrapper = File.read!(Path.join(src, "wrapper.zig"))
 
-    assert patched =~
-             "order == .eq and !std.mem.eql(u8, dir.name, std.fs.path.basename(current_install_path))"
-
-    assert patched =~ "} else if (order == .gt) {"
-
-    RaxolCli.MixProject.patch_burrito_launcher(:release)
-    assert File.read!(maintenance) == patched
+    assert wrapper =~ ~s|const raxol_install = @import("raxol_install.zig");|
+    assert wrapper =~ "raxol_install.prepare(io, arena, base_install_path, install_dir,"
+    refute wrapper =~ "do_clean_old_versions"
+    refute wrapper =~ "needs_install"
   end
 end

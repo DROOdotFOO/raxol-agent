@@ -14,7 +14,7 @@ defmodule RaxolCli.BurritoPayloadManifest do
   # the manifest before it runs them.
 
   @zig_dir Path.expand("burrito", __DIR__)
-  @zig_sources ~w(raxol_payload.zig raxol_payload_hash.zig)
+  @zig_sources ~w(raxol_payload.zig raxol_payload_hash.zig raxol_install.zig)
 
   def execute(context) do
     src = Path.join(context.self_dir, "src")
