@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Visible to MCP clients: an error result's text is the JSON alone; the
+  `Error: ` prefix is gone.** `Raxol.Web3.MCP.Error` implements
+  `Raxol.MCP.ErrorText` instead of `Inspect`, so `Raxol.MCP.Server` sends
+  `{"code":...}` where it sent `Error: {"code":...}`. A client that stripped
+  the prefix before decoding still works if it strips only when the prefix is
+  there; one that requires it will fail. `inspect/1` of the struct is the
+  default struct dump again. Requires `raxol_mcp ~> 2.9 and >= 2.9.2` (was
+  `~> 2.8`), the first release with the protocol; the lock moves
+  `raxol_core` and `raxol_mcp` to 2.9.2.
 - **Visible to MCP clients: the thirteen `Raxol.Web3.MCP.Tools` tools answer
   JSON text instead of Elixir `inspect` output.** Tool names, argument
   schemas, annotations and the read-only guarantee are unchanged.
@@ -16,9 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `value`, `fee` and `amount` are always decimal strings, and so is any
     other integer past 2^53. `web3_resolve_name` answers `{"account": ...}`
     and `web3_read_contract` answers `{"value": ...}`.
-  - An error is `Error: {"code", "detail", "hint"}`. `code` and `detail`
-    are the values the old text showed. `hint` is a fixed sentence that says
-    what to do next. The `Error: ` prefix is `Raxol.MCP.Server`'s.
+  - An error is `{"code", "detail", "hint"}`, the result's whole text.
+    `code` and `detail` are the values the old text showed. `hint` is a fixed
+    sentence that says what to do next.
   - `no_backend` lists the served chains under `"chains"`. A name where an
     account belongs gets a hint to call `web3_resolve_name` first; behind an
     `evm:` prefix, to drop the prefix and pass the name alone. A malformed EVM
@@ -29,8 +38,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     the tool promises, is `decode_failed` / `"result"` instead of a non-object
     result.
 - **Visible to MCP clients: the three `Raxol.Web3.MCP.FXTools` tools
-  (`web3_fx_*`) answer the same way:** JSON text, and `Error: {"code",
-  "detail", "hint"}`. Prices and rates are decimal strings with every digit
+  (`web3_fx_*`) answer the same way:** JSON text, and `{"code", "detail",
+  "hint"}` for an error. Prices and rates are decimal strings with every digit
   the source gave. An `invalid_argument` hint for `symbol`, `corridor`,
   `sort`, `limit` or `offset` names the accepted values.
   `Raxol.Agent.Actions.FX` still answers Elixir terms.

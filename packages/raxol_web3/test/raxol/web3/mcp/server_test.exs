@@ -62,8 +62,8 @@ defmodule Raxol.Web3.MCP.ServerTest do
     assert %{"balance" => "5799554154377317710", "ref" => "evm:" <> _} = Jason.decode!(text)
   end
 
-  test "an error is JSON after the server's fixed prefix", %{server: server} do
-    assert {true, "Error: " <> json} =
+  test "an error is the JSON alone, with no prefix", %{server: server} do
+    assert {true, "{" <> _ = json} =
              call_tool(server, "web3_chain_info", %{"chain" => "eip155:8453"})
 
     assert %{"code" => "no_backend", "chains" => [@chain], "hint" => _hint} =

@@ -40,7 +40,8 @@ defmodule Raxol.Web3.MCP.Tools do
   non-object.
 
   An error is a `Raxol.Web3.MCP.Error`: `{"code", "detail", "hint"}`, plus
-  `"chains"` on `no_backend`. `Raxol.MCP.Server` prefixes it with `Error: `.
+  `"chains"` on `no_backend`. `Raxol.MCP.Server` sends that JSON as the
+  error's whole text (`Raxol.MCP.ErrorText`).
 
   ## Errors carry no upstream text
 
