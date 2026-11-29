@@ -217,21 +217,31 @@ defmodule RaxolCli.MixProject do
   defp patch_burrito_source(file, patches, error) do
     path = Path.join([Mix.Project.deps_path(), "burrito", "src", file])
     original = File.read!(path)
-    patched = Enum.reduce(patches, original, &apply_burrito_patch(&1, &2, path, error))
+
+    patched =
+      Enum.reduce(patches, original, fn patch, source ->
+        case apply_burrito_patch(patch, source) do
+          {:ok, patched} -> patched
+          :error -> Mix.raise(error.(path))
+        end
+      end)
 
     if patched != original, do: File.write!(path, patched)
   end
 
-  defp apply_burrito_patch({from, to}, source, path, error) do
+  @doc false
+  # Public only so the line-ending handling can be tested.
+  #
+  # A Windows checkout gives this file CRLF line endings, and with them the
+  # heredoc patches; Burrito's sources, from Hex, keep LF.
+  def apply_burrito_patch({from, to}, source) do
+    from = String.replace(from, "\r\n", "\n")
+    to = String.replace(to, "\r\n", "\n")
+
     cond do
-      String.contains?(source, to) ->
-        source
-
-      String.contains?(source, from) ->
-        String.replace(source, from, to, global: false)
-
-      true ->
-        Mix.raise(error.(path))
+      String.contains?(source, to) -> {:ok, source}
+      String.contains?(source, from) -> {:ok, String.replace(source, from, to, global: false)}
+      true -> :error
     end
   end
 

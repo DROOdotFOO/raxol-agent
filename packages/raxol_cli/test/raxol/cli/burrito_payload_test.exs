@@ -98,4 +98,14 @@ defmodule Raxol.CLI.BurritoPayloadTest do
     refute wrapper =~ "do_clean_old_versions"
     refute wrapper =~ "needs_install"
   end
+
+  test "a patch from a CRLF checkout of mix.exs applies to Burrito's LF source" do
+    source = "fn main() void {\n    old();\n}\n"
+    patch = {"    old();\r\n}\r\n", "    new();\r\n}\r\n"}
+
+    assert {:ok, patched} = RaxolCli.MixProject.apply_burrito_patch(patch, source)
+    assert patched == "fn main() void {\n    new();\n}\n"
+    assert RaxolCli.MixProject.apply_burrito_patch(patch, patched) == {:ok, patched}
+    assert RaxolCli.MixProject.apply_burrito_patch({"gone();\n", "x"}, source) == :error
+  end
 end
