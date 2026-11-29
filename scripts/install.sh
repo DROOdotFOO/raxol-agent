@@ -8,9 +8,10 @@
 # The binary is self-contained (Burrito wraps its own ERTS), so this installs
 # one file and needs no Erlang, Elixir, or Node. npm remains an option.
 #
-# Releases from 0.4.1 on are immutable GitHub Releases; 0.3.0 and 0.4.0 predate
-# the repository setting and are not. Every download is verified against the
-# release manifest's SHA-256 digest.
+# Releases published after the repository's immutable releases setting went on
+# are immutable; `gh release view <tag> --json isImmutable` says which, and
+# 0.3.0 and 0.4.0 are not. Every download is verified against the release
+# manifest's SHA-256 digest.
 # `--verify-provenance` additionally requires GitHub CLI and proves the binary
 # was produced by the tagged Raxol release workflow. Verification fails closed.
 #

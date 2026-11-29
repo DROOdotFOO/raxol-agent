@@ -9,10 +9,11 @@ name: Release @raxol/cli npm package
 # needs green CI on its commit, builds and smokes every native binary, waits
 # for release-environment approval, publishes the npm packages, proves a fresh
 # registry install, and attests the binaries. It then attaches every asset to
-# a draft release and publishes it, so the release is immutable from its first
-# public moment once the repository's immutable releases setting is on. The
-# Latest flag on that release is the latest pointer:
-# releases/latest/download/raxol-cli-manifest.json resolves through it.
+# a draft release and publishes it. With the repository's immutable releases
+# setting on, that release is immutable from its first public moment; the
+# verify job checks `isImmutable` and fails when it is not. GitHub's Latest
+# flag, kept on the highest published raxol-cli-v* release, is the latest
+# pointer: releases/latest/download/raxol-cli-manifest.json resolves through it.
 
 on:
   push:
@@ -234,7 +235,7 @@ jobs:
   # it published. The attestation and manifest are built from SHA256SUMS
   # before the draft exists, so nothing has to be added after publishing.
   release:
-    name: publish immutable release
+    name: publish release
     needs: [build, publish]
     if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
     runs-on: ubuntu-latest
@@ -298,6 +299,11 @@ jobs:
       # Resumable: a draft left by a failed run is still mutable, so its
       # assets are replaced. A published release is never touched; a re-run
       # passes only when it already carries every asset.
+      #
+      # The state comes from listing releases, the only REST view that shows
+      # drafts, and must name at most one release for the tag. gh's own
+      # lookup by tag (shared.FetchRelease) also finds drafts, but takes the
+      # first when several share a tag, so more than one is refused here.
       - name: Attach assets to a draft and publish it
         env:
           GH_TOKEN: ${{ github.token }}
@@ -314,16 +320,18 @@ jobs:
           expected="$(printf '%s\n' "${assets[@]##*/}" | sort)"
 
           release_state() {
-            local output
-            if output="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>&1)"; then
-              printf '%s\n' "$output"
-            elif [[ "$output" == *"release not found"* ]]; then
-              printf 'missing\n'
-            else
-              printf '%s\n' "$output" >&2
-              return 1
-            fi
+            local states
+            states="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG)
+                | if .draft then "draft" else "published" end')"
+            case "$(printf '%s' "$states" | grep -c .)" in
+              0) printf 'missing\n' ;;
+              1) printf '%s\n' "$states" ;;
+              *)
+                echo "::error::several releases use $RELEASE_TAG; delete the extra drafts" >&2
+                return 1
+                ;;
+            esac
           }
 
           attached_assets() {
@@ -332,6 +340,7 @@ jobs:
           }
 
           state="$(release_state)"
+          echo "$RELEASE_TAG is $state"
           case "$state" in
             missing)
               gh release create "$RELEASE_TAG" "${assets[@]}" \
@@ -368,17 +377,26 @@ jobs:
             exit 1
           }
 
-          # `--latest` moves GitHub's Latest flag, which immutability leaves
-          # editable. releases/latest/download/raxol-cli-manifest.json follows
-          # it, so this flag is the CLI's latest pointer.
+          # GitHub's Latest flag, which immutability leaves editable, is the
+          # CLI's latest pointer. It moves only when this release is the
+          # highest published raxol-cli-v*, so a fix on an older line does not
+          # send default installs back to it.
+          highest="$(scripts/cli_latest_release_tag.sh "$GITHUB_REPOSITORY" "$RELEASE_TAG")"
+          if [[ "$highest" == "$RELEASE_TAG" ]]; then
+            latest=true
+          else
+            latest=false
+            echo "$highest stays Latest; $RELEASE_TAG is older"
+          fi
+
           gh release edit "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft=false \
-            --latest
+            --latest="$latest"
 
-  # Read-only proof that the release GitHub now serves is immutable and is the
-  # latest one. It fails red, without blocking the channel mirror, when the
-  # repository's immutable releases setting is off.
+  # Read-only proof that the release is immutable and that the latest pointer
+  # names the highest published raxol-cli-v*. It fails red, without blocking
+  # the channel mirror, when the repository's immutable releases setting is off.
   verify:
     name: verify immutable release
     needs: release
@@ -388,6 +406,9 @@ jobs:
       attestations: read
       contents: read
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
       - name: Check immutability, release attestation and latest pointer
         env:
           GH_TOKEN: ${{ github.token }}
@@ -404,16 +425,17 @@ jobs:
 
           gh release verify "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
 
+          highest="$(scripts/cli_latest_release_tag.sh "$GITHUB_REPOSITORY")"
           latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
-          [[ "$latest_tag" == "$RELEASE_TAG" ]] || {
-            echo "::error::GitHub's latest release is $latest_tag, not $RELEASE_TAG"
+          [[ "$latest_tag" == "$highest" ]] || {
+            echo "::error::GitHub's latest release is $latest_tag, not the highest published $highest"
             exit 1
           }
 
           manifest_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/raxol-cli-manifest.json"
-          manifest_tag="$(curl -fsSL "$manifest_url" | jq -r '.tag')"
-          [[ "$manifest_tag" == "$RELEASE_TAG" ]] || {
-            echo "::error::$manifest_url names $manifest_tag, not $RELEASE_TAG"
+          manifest_tag="$(curl -fsSL --proto '=https' --proto-redir '=https' "$manifest_url" | jq -r '.tag')"
+          [[ "$manifest_tag" == "$highest" ]] || {
+            echo "::error::$manifest_url names $manifest_tag, not $highest"
             exit 1
           }
 
@@ -453,7 +475,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --clobber
 
-          notes="Mutable copy of the latest raxol-cli-v* release's raxol-cli-manifest.json, kept while raxol.io moves to releases/latest/download/raxol-cli-manifest.json. Releases from raxol-cli-v0.4.1 on are immutable; 0.3.0 and 0.4.0 predate the setting and are not."
+          notes="Mutable copy of the latest raxol-cli-v* release's raxol-cli-manifest.json, kept while raxol.io moves to releases/latest/download/raxol-cli-manifest.json. raxol-cli-v* releases published after the repository's immutable releases setting went on are immutable; gh release view <tag> --json isImmutable says which. 0.3.0 and 0.4.0 are not."
           current="$(gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
           if [[ "$current" != "$notes" ]]; then
             gh release edit raxol-cli-channel --repo "$GITHUB_REPOSITORY" --notes "$notes"
