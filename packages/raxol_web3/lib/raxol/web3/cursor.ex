@@ -63,6 +63,23 @@ defmodule Raxol.Web3.Cursor do
   @digest :sha256
   @mac_size :crypto.hash_info(@digest).size
 
+  # A cursor longer than this is refused before anything is parsed: it arrives
+  # from a model, and neither transport bounds a single argument usefully
+  # (stdio reads a whole line, SSE reads up to Plug's 8 MB default), so without
+  # this a multi-megabyte value was split, Base64-decoded and MAC'd first.
+  #
+  # Chosen from the largest cursor each minting endpoint can produce, measured
+  # by minting with `encode/3` and every field at the largest value its type
+  # allows (uint256 amounts as 78 digits, 64-bit counters, full hashes):
+  # Blockscout `address_transactions` is the largest at 610 bytes; Tron, with
+  # the longest TronGrid fingerprint recorded in the fixtures (237 characters,
+  # an opaque base58 token no code bounds), 481; everything else is under 400.
+  # 4096 is 6.7x the largest, and leaves a fingerprint room to grow to about
+  # 2900 characters, 12x the longest measured. The same bound holds where
+  # cursors are minted (`Raxol.Web3.Backend.Paging.next_cursor/3`, the only mint
+  # path), so every cursor handed out is one this module accepts.
+  @max_bytes 4096
+
   # Measured from live responses on 2026-09-13, minus `items_count`. An
   # endpoint absent from this table cannot mint or accept a cursor at all,
   # which is deliberate: `/api/v2/search` paginates with nulls and bracketed
@@ -143,6 +160,10 @@ defmodule Raxol.Web3.Cursor do
           | {:unknown_endpoint, atom()}
           | {:unexpected_key, String.t()}
 
+  @doc "The longest cursor `decode/3` and `claimed_scope/1` will look at, in bytes."
+  @spec max_bytes() :: pos_integer()
+  def max_bytes, do: @max_bytes
+
   @doc "The endpoints that may mint or accept a cursor."
   @spec endpoints() :: [endpoint()]
   def endpoints, do: Map.keys(@allowed)
@@ -170,12 +191,16 @@ defmodule Raxol.Web3.Cursor do
   @doc """
   Verify a cursor and return the upstream parameters it carries.
 
-  Refuses, in order: a shape that is not ours, a MAC that does not verify, a
+  Refuses, in order: a cursor longer than `max_bytes/0` (as `:malformed`,
+  before any parsing), a shape that is not ours, a MAC that does not verify, a
   scope that is not this source and endpoint, and a key the endpoint does not
   declare. The order matters, because every check after the first is performed
   on bytes we have already proven we minted.
   """
   @spec decode(t(), Raxol.Web3.Scope.t(), endpoint()) :: {:ok, map()} | {:error, reason()}
+  def decode(cursor, _scope, _endpoint) when is_binary(cursor) and byte_size(cursor) > @max_bytes,
+    do: {:error, :malformed}
+
   def decode(cursor, scope, endpoint) when is_binary(cursor) do
     with {:ok, signed, payload} <- split(cursor),
          :ok <- verify(signed, payload),
@@ -199,6 +224,8 @@ defmodule Raxol.Web3.Cursor do
   scope were known.
   """
   @spec claimed_scope(term()) :: {:ok, Raxol.Web3.Scope.t()} | :error
+  def claimed_scope(cursor) when is_binary(cursor) and byte_size(cursor) > @max_bytes, do: :error
+
   def claimed_scope(cursor) when is_binary(cursor) do
     with [@version, payload, _signature] <- String.split(cursor, "."),
          {:ok, json} <- Base.url_decode64(payload, padding: false),

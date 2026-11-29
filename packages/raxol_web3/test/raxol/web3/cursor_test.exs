@@ -138,6 +138,94 @@ defmodule Raxol.Web3.CursorTest do
     end
   end
 
+  describe "the size cap" do
+    @mac Base.url_encode64(:binary.copy(<<0>>, 32), padding: false)
+
+    # A well-formed cursor of exactly `bytes` bytes whose MAC is wrong: past
+    # the cap check, `split/1` accepts it and the MAC check refuses it.
+    defp sized(bytes),
+      do: "v2." <> String.duplicate("A", bytes - 4 - byte_size(@mac)) <> "." <> @mac
+
+    # Readable claims of every size near the cap, for claimed_scope/1. Not
+    # every size is reachable (unpadded Base64 is never 1 mod 4 long), so the
+    # test takes the largest at or under the cap and the smallest over it.
+    defp claims do
+      for pad <- 2900..3100 do
+        json =
+          Jason.encode!(%{
+            "s" => "scope-a",
+            "e" => "x",
+            "p" => %{"pad" => String.duplicate("x", pad)}
+          })
+
+        "v2." <> Base.url_encode64(json, padding: false) <> "." <> @mac
+      end
+    end
+
+    test "no cursor a minting endpoint can produce comes near the cap" do
+      # The largest, measured as in the module's comment: a Blockscout
+      # transactions keyset with every field at its type's largest value.
+      u256 = Integer.to_string(2 ** 256 - 1)
+
+      params = %{
+        "block_number" => 2 ** 63 - 1,
+        "fee" => u256,
+        "hash" => "0x" <> String.duplicate("a", 64),
+        "index" => 2 ** 63 - 1,
+        "inserted_at" => "2026-07-20T13:13:56.336860Z",
+        "value" => u256
+      }
+
+      cursor = Cursor.encode(params, "scope-a", :address_transactions)
+      assert byte_size(cursor) * 6 < Cursor.max_bytes()
+      assert {:ok, _params} = Cursor.decode(cursor, "scope-a", :address_transactions)
+    end
+
+    test "a cursor at the cap still reaches the MAC check; one byte over is refused" do
+      at_cap = sized(Cursor.max_bytes())
+      assert byte_size(at_cap) == Cursor.max_bytes()
+      assert Cursor.decode(at_cap, "scope-a", :address_transactions) == {:error, :bad_signature}
+
+      over = sized(Cursor.max_bytes() + 1)
+      assert Cursor.decode(over, "scope-a", :address_transactions) == {:error, :malformed}
+    end
+
+    test "claimed_scope/1 reads a claim up to the cap and refuses one over it" do
+      {under, over} = Enum.split_with(claims(), &(byte_size(&1) <= Cursor.max_bytes()))
+      largest = Enum.max_by(under, &byte_size/1)
+      smallest = Enum.min_by(over, &byte_size/1)
+
+      assert byte_size(largest) in (Cursor.max_bytes() - 3)..Cursor.max_bytes()
+      assert byte_size(smallest) in (Cursor.max_bytes() + 1)..(Cursor.max_bytes() + 4)
+      assert Cursor.claimed_scope(largest) == {:ok, "scope-a"}
+      assert Cursor.claimed_scope(smallest) == :error
+    end
+
+    test "a cursor of several megabytes is refused without being parsed" do
+      # Reductions, not wall time: they count the work this process did and
+      # do not depend on the machine's load. Measured: splitting and
+      # Base64-decoding 5 MB costs about 10 million; the refusal about 300.
+      huge = sized(5_000_000)
+
+      for check <- [
+            fn -> Cursor.decode(huge, "scope-a", :address_transactions) end,
+            fn -> Cursor.claimed_scope(huge) end
+          ] do
+        {:reductions, before} = Process.info(self(), :reductions)
+        result = check.()
+        {:reductions, after_check} = Process.info(self(), :reductions)
+
+        assert result in [{:error, :malformed}, :error]
+        assert after_check - before < 1_000
+      end
+
+      {:reductions, before} = Process.info(self(), :reductions)
+      _parsed = huge |> String.split(".") |> Enum.at(1) |> Base.url_decode64(padding: false)
+      {:reductions, after_parse} = Process.info(self(), :reductions)
+      assert after_parse - before > 1_000_000
+    end
+  end
+
   describe "claimed_scope/1" do
     test "reads the scope a cursor claims, without verifying it" do
       cursor = Cursor.encode(@upstream, "scope-a", :address_transactions)

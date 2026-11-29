@@ -72,7 +72,6 @@ defmodule Raxol.Web3.Backend.Solana do
   alias Raxol.Web3.Backend.Solana.Normalize
   alias Raxol.Web3.Backend.Solana.RPC
   alias Raxol.Web3.Backend.SQD
-  alias Raxol.Web3.Cursor
   alias Raxol.Web3.MCPCall
   alias Raxol.Web3.Origin
   alias Raxol.Web3.Scope
@@ -348,8 +347,9 @@ defmodule Raxol.Web3.Backend.Solana do
   @impl Backend
   def list_transactions(%__MODULE__{source: :rpc} = state, account_ref, opts \\ []) do
     with {:ok, rows} <- signature_page(state, account_ref, Keyword.get(opts, :cursor)),
-         {:ok, items} <- Backend.map_rows(rows, &Normalize.signature_row/1, :signature_row) do
-      {:ok, %{items: items, next: next_cursor(state, rows)}}
+         {:ok, items} <- Backend.map_rows(rows, &Normalize.signature_row/1, :signature_row),
+         {:ok, next} <- next_cursor(state, rows) do
+      {:ok, %{items: items, next: next}}
     end
   end
 
@@ -449,10 +449,10 @@ defmodule Raxol.Web3.Backend.Solana do
   defp next_cursor(state, items) do
     case items |> List.last() |> signature() do
       nil ->
-        nil
+        {:ok, nil}
 
       signature ->
-        Cursor.encode(%{"before" => signature}, scope(state), :solana_address_signatures)
+        Paging.next_cursor(%{"before" => signature}, scope(state), :solana_address_signatures)
     end
   end
 

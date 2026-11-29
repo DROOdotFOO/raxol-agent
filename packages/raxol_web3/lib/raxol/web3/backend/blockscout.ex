@@ -361,12 +361,9 @@ defmodule Raxol.Web3.Backend.Blockscout do
            Paging.cursor_params(Keyword.get(opts, :cursor), scope(state), endpoint),
          {:ok, body} <- get(state, path, query, :list),
          {:ok, rows} <- page_rows(body["items"]),
-         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint) do
-      {:ok,
-       %{
-         items: items,
-         next: Paging.next_cursor(body["next_page_params"], scope(state), endpoint)
-       }}
+         {:ok, items} <- Backend.map_rows(rows, mapper, endpoint),
+         {:ok, next} <- Paging.next_cursor(body["next_page_params"], scope(state), endpoint) do
+      {:ok, %{items: items, next: next}}
     end
   end
 

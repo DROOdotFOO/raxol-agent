@@ -238,6 +238,12 @@ defmodule Raxol.Web3.MCP.Error do
   defp hint("too_large", _detail, _context),
     do: "The answer was larger than the size limit. Try a narrower query."
 
+  defp hint("decode_failed", :paging_token, _context),
+    do:
+      "The source returned a paging token too long to carry in a cursor, so the next " <>
+        "page cannot be offered. The source is at fault, not the arguments; a retry may " <>
+        "get a shorter one."
+
   defp hint("decode_failed", _tag, _context),
     do: "The source answered in a shape this tool could not read. A retry may work."
 

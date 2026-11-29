@@ -5,6 +5,7 @@ defmodule Raxol.Web3.Backend.HelpersTest do
   alias Raxol.Web3.Backend.Decode
   alias Raxol.Web3.Backend.Paging
   alias Raxol.Web3.Backend.PathSegment
+  alias Raxol.Web3.Cursor
   alias Raxol.Web3.Scope
 
   describe "Decode" do
@@ -63,7 +64,7 @@ defmodule Raxol.Web3.Backend.HelpersTest do
       scope = Scope.id("https://example.invalid/v0")
       other = Scope.id("https://other.invalid/v0")
       same_host = Scope.id("https://example.invalid/v1")
-      cursor = Paging.next_cursor(%{"after" => 5}, scope, :canton_holdings_state)
+      {:ok, cursor} = Paging.next_cursor(%{"after" => 5}, scope, :canton_holdings_state)
 
       assert Paging.cursor_params(cursor, scope, :canton_holdings_state) ==
                {:ok, %{"after" => 5}}
@@ -79,10 +80,71 @@ defmodule Raxol.Web3.Backend.HelpersTest do
     end
 
     test "a non-map is the last page, and an unpaginated read refuses any cursor" do
-      assert Paging.next_cursor(nil, "o", :rpc_logs) == nil
-      assert Paging.next_cursor([1], "o", :rpc_logs) == nil
+      assert Paging.next_cursor(nil, "o", :rpc_logs) == {:ok, nil}
+      assert Paging.next_cursor([1], "o", :rpc_logs) == {:ok, nil}
       assert Paging.no_cursor(nil) == :ok
       assert Paging.no_cursor("held") == {:error, {:invalid_cursor, :wrong_scope}}
+    end
+  end
+
+  describe "Paging.next_cursor/3 holds every cursor it mints to Cursor.max_bytes/0" do
+    # A source's paging token of every length near the cap, minted as a
+    # Solana `before`. Not every cursor length is reachable (unpadded Base64
+    # is never 1 mod 4 long), so the test takes the longest mintable at or
+    # under the cap and the shortest over it.
+    defp mints do
+      scope = Scope.id("https://example.invalid/")
+
+      for length <- 2900..3100 do
+        token = String.duplicate("z", length)
+        {Paging.next_cursor(%{"before" => token}, scope, :solana_address_signatures), token}
+      end
+    end
+
+    defp cursor_size(token) do
+      %{"before" => token}
+      |> Cursor.encode(Scope.id("https://example.invalid/"), :solana_address_signatures)
+      |> byte_size()
+    end
+
+    test "a token that makes the cursor as long as the cap still mints, and a longer one fails" do
+      {fits, overflows} =
+        Enum.split_with(mints(), fn {_result, token} ->
+          cursor_size(token) <= Cursor.max_bytes()
+        end)
+
+      {longest, longest_token} = Enum.max_by(fits, fn {_result, token} -> cursor_size(token) end)
+
+      {shortest, shortest_token} =
+        Enum.min_by(overflows, fn {_result, token} -> cursor_size(token) end)
+
+      assert cursor_size(longest_token) in (Cursor.max_bytes() - 3)..Cursor.max_bytes()
+      assert {:ok, cursor} = longest
+      assert byte_size(cursor) <= Cursor.max_bytes()
+
+      # Every cursor minted is one decode/3 accepts.
+      assert {:ok, %{"before" => ^longest_token}} =
+               Cursor.decode(
+                 cursor,
+                 Scope.id("https://example.invalid/"),
+                 :solana_address_signatures
+               )
+
+      assert cursor_size(shortest_token) in (Cursor.max_bytes() + 1)..(Cursor.max_bytes() + 4)
+      assert shortest == {:error, {:decode_failed, :paging_token}}
+    end
+
+    test "no module mints a cursor except through Paging.next_cursor/3" do
+      sources = Path.wildcard(Path.expand("../../../../lib/**/*.ex", __DIR__))
+      assert length(sources) > 20, "found no sources to check"
+
+      bypassing =
+        for path <- sources,
+            not String.ends_with?(path, ["/raxol/web3/cursor.ex", "/raxol/web3/backend/paging.ex"]),
+            File.read!(path) =~ ~r/\bCursor\.encode\(/,
+            do: Path.relative_to(path, Path.expand("../../../..", __DIR__))
+
+      assert bypassing == []
     end
   end
 
