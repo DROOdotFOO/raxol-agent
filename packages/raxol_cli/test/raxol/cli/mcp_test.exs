@@ -3,6 +3,7 @@ defmodule Raxol.CLI.MCPTest do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
+  import ExUnit.CaptureLog
 
   alias Raxol.CLI.MCP
 
@@ -126,6 +127,42 @@ defmodule Raxol.CLI.MCPTest do
 
         assert err =~ "booted for `raxol mcp`", "#{inspect(argv)} was not refused"
       end
+    end
+  end
+
+  describe "drop_fd0_takeover/2" do
+    # The runtime's text, as it logged it under raxol mcp 2.9.2 on macOS.
+    @takeover "driver_select(0x00000009fb188358, 0, ERL_DRV_READ ERL_DRV_USE, 1) by fd (0/1) " <>
+                "driver #Port<0.2> stealing control of fd=0 from resource prim_tty:tty " <>
+                "with in-pid <0.68.0>\n"
+
+    setup do
+      :ok = :logger.add_primary_filter(:fd0_test, {&MCP.drop_fd0_takeover/2, []})
+      on_exit(fn -> :logger.remove_primary_filter(:fd0_test) end)
+    end
+
+    test "drops the runtime's fd 0 takeover error, logged as the runtime logs it" do
+      log =
+        capture_log(fn ->
+          :logger.error(~c"~s~n", [String.to_charlist(@takeover)])
+          :logger.error(~c"~s~n", [@takeover])
+        end)
+
+      refute log =~ "stealing control"
+    end
+
+    test "keeps every other event, the same text in another shape or level included" do
+      log =
+        capture_log(fn ->
+          :logger.error(~c"~s~n", [~c"driver_select stealing control of fd=3 from resource x"])
+          :logger.error(~c"~p~n", [@takeover])
+          :logger.warning(~c"~s~n", [String.to_charlist(@takeover)])
+          :logger.error("plain " <> @takeover)
+        end)
+
+      assert log =~ "fd=3 from resource x"
+      assert log =~ "plain driver_select"
+      assert length(String.split(log, "stealing control")) == 5
     end
   end
 end

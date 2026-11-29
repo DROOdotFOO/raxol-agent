@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The lock moves `raxol`, `raxol_core`, `raxol_mcp` and `raxol_terminal` to
+  2.9.2, and `raxol_liveview`, `raxol_plugin` and `raxol_sensor` to 2.9.0,
+  which `raxol` 2.9.2 requires. No requirement changes.
 - **`Raxol.Payments.EchoServer` challenges for real USDC, so a rehearsal
   signs an authorization that is valid on mainnet until its `validBefore`.**
   Without `:asset` it asks for the USDC contract on its `:network` that the

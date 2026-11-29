@@ -61,12 +61,12 @@ MAC and are bound to their scope.
   needs an authorizer. `raxol mcp`'s stdio authorizer allows them (see
   [ADR-0042](../../docs/adr/0042-lean-on-omp.md)), so a network deployment must supply a
   restrictive one. `raw_request` has no tool. A result is JSON text (amounts, and any integer
-  past 2^53, as decimal strings); an error is `Error: {"code", "detail", "hint"}`, with
+  past 2^53, as decimal strings); an error is `{"code", "detail", "hint"}`, with
   `"chains"` on `no_backend`.
 - `Raxol.Web3.MCP.FXTools`: `web3_fx_stables`, `web3_fx_stable`, `web3_fx_corridors`. Also
   `sensitive: true`, because they spend the operator's Sleuth key and RPC budget, and the same
-  authorizer caveat applies. They answer the same way: JSON text, and `Error: {"code",
-  "detail", "hint"}`.
+  authorizer caveat applies. They answer the same way: JSON text, and `{"code", "detail",
+  "hint"}`.
 - The agent tool is `Raxol.Agent.Actions.Web3` in `raxol_agent`: one tool with an `operation`
   enum.
 

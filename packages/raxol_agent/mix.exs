@@ -42,7 +42,7 @@ defmodule RaxolAgent.MixProject do
       # (`pass/0`, `secret?/1`); 2.9.1 covers the `_PASS`, `_SEED_PHRASE`,
       # `_DSN` and `OP_SESSION_*` shapes it used to add itself.
       runtime_dep(:raxol_core, "~> 2.9 and >= 2.9.1", "packages/raxol_core"),
-      runtime_dep(:raxol_mcp, "~> 2.8", "packages/raxol_mcp"),
+      runtime_dep(:raxol_mcp, "~> 2.9 and >= 2.9.2", "packages/raxol_mcp"),
       runtime_dep(:raxol_journal, "~> 2.8", "packages/raxol_journal"),
       {:circular_buffer, "~> 1.0"},
       {:jason, "~> 1.4"},

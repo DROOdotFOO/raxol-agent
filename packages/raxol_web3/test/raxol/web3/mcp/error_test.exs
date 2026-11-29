@@ -1,28 +1,30 @@
 defmodule Raxol.Web3.MCP.ErrorTest do
   use ExUnit.Case, async: true
 
+  alias Raxol.MCP.ErrorText
   alias Raxol.Web3.HTTP
   alias Raxol.Web3.MCP.Error
   alias Raxol.Web3.MCP.Tools
   alias Raxol.Web3.Serialize
 
-  test "its inspect form is its JSON, which is the text Raxol.MCP.Server sends" do
+  test "its error text is its JSON alone, which is the text Raxol.MCP.Server sends" do
     error = Error.new({:upstream_refused, :not_found})
 
-    assert Jason.decode!(inspect(error)) == %{
+    assert Jason.decode!(ErrorText.text(error)) == %{
              "code" => "upstream_refused",
              "detail" => "not_found",
              "hint" => "The source has no such record."
            }
 
-    assert Jason.encode!(error) == inspect(error)
+    assert Jason.encode!(error) == ErrorText.text(error)
+    assert inspect(error) =~ "%Raxol.Web3.MCP.Error{"
   end
 
   test "a nested datum stays nested" do
     error = Error.new({:invalid_cursor, {:unknown_endpoint, :address_logs}})
 
     assert %{"detail" => %{"code" => "unknown_endpoint", "detail" => "address_logs"}} =
-             Jason.decode!(inspect(error))
+             Jason.decode!(ErrorText.text(error))
   end
 
   test "it is still read by fault?/1 as the plain map was" do
@@ -107,7 +109,7 @@ defmodule Raxol.Web3.MCP.ErrorTest do
   describe "rendering is total" do
     # `Raxol.Web3.Serialize.error/1` admits a nested map or any binary as a
     # datum, and a raise here becomes `callback_raised` and a breaker fault,
-    # or, from inside `Inspect`, an `Inspect.Error` the server sends as-is.
+    # or, from inside `ErrorText`, the server's fixed `error_text_failed` text.
     @interpolating ~w(missing_argument invalid_argument timeout rate_limited too_large http)a
 
     test "a nested datum on every interpolating code renders without its datum in the hint" do
@@ -117,7 +119,9 @@ defmodule Raxol.Web3.MCP.ErrorTest do
         assert is_binary(error.hint), "#{code} has no hint"
         refute error.hint =~ "%{", "#{code}: #{error.hint}"
 
-        assert %{"code" => _code, "detail" => %{}, "hint" => hint} = Jason.decode!(inspect(error))
+        assert %{"code" => _code, "detail" => %{}, "hint" => hint} =
+                 Jason.decode!(ErrorText.text(error))
+
         assert hint == error.hint
       end
     end
@@ -145,19 +149,17 @@ defmodule Raxol.Web3.MCP.ErrorTest do
 
       for reason <- [{:upstream_refused, bytes}, {:invalid_argument, bytes}, {:http, bytes}] do
         error = Error.new(reason)
-        rendered = "Error: #{inspect(error)}"
+        rendered = ErrorText.text(error)
 
         assert String.valid?(rendered)
-        refute rendered =~ "Inspect.Error"
         refute rendered =~ ~r/stacktrace/i
         refute rendered =~ "255, 254"
         refute String.contains?(rendered, <<0xFF>>)
 
-        assert "Error: " <> json = rendered
-        assert %{"code" => code, "detail" => nil, "hint" => hint} = Jason.decode!(json)
+        assert %{"code" => code, "detail" => nil, "hint" => hint} = Jason.decode!(rendered)
         assert code == error.code
         assert hint == error.hint
-        assert Jason.encode!(error) == json
+        assert Jason.encode!(error) == rendered
       end
     end
   end

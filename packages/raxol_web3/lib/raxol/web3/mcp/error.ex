@@ -23,12 +23,13 @@ defmodule Raxol.Web3.MCP.Error do
 
   ## Why the struct renders itself as JSON
 
-  `Raxol.MCP.Server` renders a callback's `{:error, reason}` as `"Error: " <>
-  inspect(reason)`, with no way for a tool to supply its own text, so the
-  `Inspect` implementation below IS the error text a client receives: `Error:
-  {"code":...}`. The struct keeps the Elixir terms (`detail: :not_found`) so
-  that `Raxol.Web3.MCP.Tools.fault?/1`, which `Raxol.MCP.Registry` calls with
-  this value, reads it as it read the plain map before.
+  `Raxol.MCP.Server` answers a callback's `{:error, reason}` with
+  `Raxol.MCP.ErrorText.text(reason)`, and the implementation below makes that
+  `to_json/1`, so the error text a client receives is the JSON alone, with no
+  `Error: ` prefix. The struct keeps the Elixir terms (`detail: :not_found`)
+  so that `Raxol.Web3.MCP.Tools.fault?/1`, which `Raxol.MCP.Registry` calls
+  with this value, reads it as it read the plain map before. `inspect/1` is the
+  default struct dump.
   """
 
   alias Raxol.Web3.FX.Sleuth
@@ -76,11 +77,11 @@ defmodule Raxol.Web3.MCP.Error do
   end
 
   @doc """
-  The error as JSON text. Total: it is called from `Inspect`, whose output
-  `Raxol.MCP.Server` sends outside `Raxol.MCP.Registry`'s `rescue`, so a raise
-  here would put an `Inspect.Error` with a struct dump and a stack trace in
-  front of a model. A datum JSON cannot hold (a binary that is not UTF-8, a
-  pid) is answered with the code, a null detail and the hint instead.
+  The error as JSON text. Total: a raise here would turn every error this
+  struct answers into `Raxol.MCP.Server`'s fixed `Error: {:error_text_failed,
+  ...}` text, which carries no code. A datum JSON cannot hold (a binary that
+  is not UTF-8, a pid) is answered with the code, a null detail and the hint
+  instead.
   """
   @spec to_json(t()) :: String.t()
   def to_json(%__MODULE__{} = error) do
@@ -332,8 +333,8 @@ defmodule Raxol.Web3.MCP.Error do
 
   defp printable?(name), do: byte_size(name) <= 64 and String.printable?(name)
 
-  defimpl Inspect do
-    def inspect(error, _opts), do: Raxol.Web3.MCP.Error.to_json(error)
+  defimpl Raxol.MCP.ErrorText do
+    def text(error), do: Raxol.Web3.MCP.Error.to_json(error)
   end
 
   # Both implementations go through `to_json/1`, so neither can raise. The

@@ -78,7 +78,7 @@ defmodule RaxolEarn.MixProject do
       raxol_dep(:raxol_agent, "~> 3.2", "../raxol_agent", runtime: false),
       # 2.9: the console bench's `Raxol.Agent.ChildEnv` delegates to it.
       runtime_dep(:raxol_core, "~> 2.9", "packages/raxol_core"),
-      runtime_dep(:raxol_mcp, "~> 2.8", "packages/raxol_mcp", runtime: false),
+      runtime_dep(:raxol_mcp, "~> 2.9 and >= 2.9.2", "packages/raxol_mcp", runtime: false),
       {:req, "~> 0.5"},
       {:ex_keccak, "~> 0.7"},
       {:jason, "~> 1.4"},

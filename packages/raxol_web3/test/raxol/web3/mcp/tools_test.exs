@@ -657,7 +657,7 @@ defmodule Raxol.Web3.MCP.ToolsTest do
 
       assert {:error, error} = call(router, "web3_chain_info", %{"chain" => @chain})
       assert Error.to_map(error) == %{"code" => "error", "detail" => nil, "hint" => nil}
-      refute inspect(error) =~ "upstream text"
+      refute Raxol.MCP.ErrorText.text(error) =~ "upstream text"
     end
   end
 

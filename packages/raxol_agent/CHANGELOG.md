@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Requires `raxol_mcp ~> 2.9 and >= 2.9.2` (was `~> 2.8`). raxol_mcp 2.9.2
+  lets a tool's error struct supply its own result text
+  (`Raxol.MCP.ErrorText`), answers an oversized POST body on the SSE
+  transport with 413, and has the stdio transport refuse a line over
+  `:max_line_bytes` (default 8_000_000) with one JSON-RPC error.
+  The lock moves `raxol`, `raxol_core`, `raxol_mcp` and `raxol_terminal` to
+  2.9.2, and `raxol_liveview`, `raxol_plugin` and `raxol_sensor` to 2.9.0,
+  which `raxol` 2.9.2 requires.
 - Requires, when present, `phoenix ~> 1.8 and >= 1.8.17` for CVE-2026-128361
   and CVE-2026-129344, `phoenix_live_view ~> 1.2 and >= 1.2.15` for
   CVE-2026-126334, and `plug ~> 1.20 and >= 1.20.4` for CVE-2026-120287. All

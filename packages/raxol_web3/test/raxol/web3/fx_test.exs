@@ -192,7 +192,9 @@ defmodule Raxol.Web3.FXTest do
           assert {:error, %Error{code: "invalid_argument", hint: hint} = error} =
                    tool(fx, name).callback.(arguments)
 
-          assert %{"code" => "invalid_argument", "hint" => ^hint} = Jason.decode!(inspect(error))
+          assert %{"code" => "invalid_argument", "hint" => ^hint} =
+                   Jason.decode!(Raxol.MCP.ErrorText.text(error))
+
           hint
         end
 

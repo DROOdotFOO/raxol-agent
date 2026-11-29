@@ -114,6 +114,14 @@ package formerly named `raxol_acp`; neither name has been on Hex before, so
 
 ### Changed
 
+- Requires `raxol_mcp ~> 2.9 and >= 2.9.2` (was `~> 2.8`), still `runtime: false`. raxol_mcp 2.9.2
+  lets a tool's error struct supply its own result text
+  (`Raxol.MCP.ErrorText`), answers an oversized POST body on the SSE
+  transport with 413, and has the stdio transport refuse a line over
+  `:max_line_bytes` (default 8_000_000) with one JSON-RPC error.
+  The lock moves `raxol`, `raxol_core`, `raxol_mcp` and `raxol_terminal` to
+  2.9.2, and `raxol_liveview`, `raxol_plugin` and `raxol_sensor` to 2.9.0,
+  which `raxol` 2.9.2 requires.
 - **The v1 memo model is retired.** `ContractClient` / `ACPSimple` and the
   `:acp_version` switch are gone; the v2 hook/event model
   (`JobSession` + `HookClient` -> `AgenticCommerceV3`) is the only runtime.

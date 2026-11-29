@@ -33,7 +33,7 @@ defmodule RaxolBroker.MixProject do
     [
       raxol_dep(:raxol_agent, "~> 3.2", "../raxol_agent", []),
       runtime_dep(:raxol_journal, "~> 2.8", "packages/raxol_journal"),
-      runtime_dep(:raxol_mcp, "~> 2.8", "packages/raxol_mcp"),
+      runtime_dep(:raxol_mcp, "~> 2.9 and >= 2.9.2", "packages/raxol_mcp"),
       # Floor: below 3.1.2, `Decimal.round/3` allocates in proportion to
       # `places` (CVE-2026-97853).
       {:decimal, "~> 3.1 and >= 3.1.2"},
