@@ -71,6 +71,10 @@ defmodule RaxolCli.MixProject do
   # executable per target; the `@raxol/cli` npm package (npm/) ships those binaries.
   # Build one target with `BURRITO_TARGET=<name> MIX_ENV=prod mix release`.
   defp releases do
+    # The Hex package ships no rel/, and a consumer never builds this release.
+    payload_manifest = Path.join(__DIR__, "rel/burrito_payload_manifest.exs")
+    if File.exists?(payload_manifest), do: Code.require_file(payload_manifest)
+
     [
       raxol_cli: [
         include_executables_for: [:unix, :windows],
@@ -81,7 +85,11 @@ defmodule RaxolCli.MixProject do
         applications: Enum.map(@command_apps ++ @library_apps, &{&1, :load}),
         skip_mode_validation_for: [:raxol_cli],
         steps: [:assemble, &patch_burrito_launcher/1, &Burrito.wrap/1],
-        burrito: [targets: burrito_targets()]
+        burrito: [
+          targets: burrito_targets(),
+          # Embeds the payload manifest the patched wrapper checks.
+          extra_steps: [build: [pre: [RaxolCli.BurritoPayloadManifest]]]
+        ]
       ]
     ]
   end
@@ -122,41 +130,118 @@ defmodule RaxolCli.MixProject do
      "    const term = if (copy_thread != null)\n"}
   ]
 
+  # A rebuilt binary with an unchanged version used to run whatever payload an
+  # earlier build had unpacked: Burrito names the unpack directory after the
+  # release, ERTS and app versions only, and runs what it finds there. A
+  # payload file changed or removed after unpacking ran as found, or crashed.
+  # And Burrito takes no lock, so two first starts unpacked into one folder at
+  # once and could fail, run a half-written folder or wedge a running VM.
+  #
+  # `RaxolCli.BurritoPayloadManifest` (rel/burrito_payload_manifest.exs), a
+  # Burrito build step, embeds a manifest of every payload file's XXH3-64 and
+  # size, and the manifest's SHA-256 digest (rel/burrito/raxol_payload.zig).
+  # These patches make the wrapper name the unpack directory after that digest,
+  # so each build unpacks its own payload, and replace Burrito's install and
+  # cleanup with rel/burrito/raxol_install.zig: under a lock, check the unpacked
+  # files against the manifest on every start, unpack into a sibling folder and
+  # rename it into place, and remove only folders no running VM holds.
+  @burrito_wrapper_patches [
+    {"const MetaStruct = metadata.MetaStruct;\n",
+     "const MetaStruct = metadata.MetaStruct;\n\n" <>
+       "// raxol: the payload manifest and its install (packages/raxol_cli/rel/burrito/).\n" <>
+       "const raxol_payload = @import(\"raxol_payload.zig\");\n" <>
+       "const raxol_install = @import(\"raxol_install.zig\");\n"},
+    {"        \"{s}_erts-{s}_{s}\",\n" <>
+       "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version },\n",
+     "        \"{s}_erts-{s}_{s}-{s}\",\n" <>
+       "        .{ build_options.RELEASE_NAME, meta.erts_version, meta.app_version, raxol_payload.DIR_TAG },\n"},
+    {~S"""
+         // Ensure the destination directory is created
+         try Io.Dir.cwd().createDirPath(io, install_dir);
+
+         // If the metadata file exists, don't install again
+         var needs_install: bool = false;
+         Io.Dir.cwd().access(io, metadata_path, .{}) catch |err| {
+             if (err == error.FileNotFound) {
+                 needs_install = true;
+             } else {
+                 log.err("We failed to open the destination directory with an unexpected error: {t}", .{err});
+                 return;
+             }
+         };
+
+         log.debug("Passing args string: {any}", .{args_trimmed});
+
+         // Execute plugin code
+         plugin.burrito_plugin_entry(install_dir, RELEASE_METADATA_JSON);
+
+         // If we need an install, install the payload onto the target machine
+         if (needs_install or wants_clean_install) {
+             // If running a clean install (probably a debug build)
+             // delete existing install directory if it's present to prevent a MacOS SIP issue
+             // when "replacing" a mach-o in place
+             if (wants_clean_install and !needs_install) {
+                 try Io.Dir.cwd().deleteTree(io, install_dir);
+                 try Io.Dir.cwd().createDirPath(io, install_dir);
+             }
+
+             try do_payload_install(io, arena, install_dir, metadata_path);
+         } else {
+             log.debug("Skipping archive unpacking, this machine already has the app installed!", .{});
+         }
+
+         // Clean up older versions
+         const base_install_path = try get_base_install_dir(io, environ, arena);
+         try maint.do_clean_old_versions(io, base_install_path, install_dir);
+     """,
+     ~S"""
+         // raxol: unpack, check and clean up under a lock, and keep this folder
+         // marked in use while the VM runs (packages/raxol_cli/rel/burrito/raxol_install.zig).
+         log.debug("Passing args string: {any}", .{args_trimmed});
+         plugin.burrito_plugin_entry(install_dir, RELEASE_METADATA_JSON);
+         const base_install_path = try get_base_install_dir(io, environ, arena);
+         const in_use = try raxol_install.prepare(io, arena, base_install_path, install_dir, build_options.RELEASE_NAME, meta.app_version, wants_clean_install, do_payload_install);
+         defer in_use.close(io);
+     """}
+  ]
+
   @doc false
-  # Public only so the patch can be exercised without a full release build.
+  # Public only so the patches can be exercised without a full release build.
   def patch_burrito_launcher(release) do
-    path =
-      Path.join([
-        Mix.Project.deps_path(),
-        "burrito",
-        "src",
-        "erlang_launcher.zig"
-      ])
-
-    original = File.read!(path)
-
-    patched =
-      Enum.reduce(
-        @burrito_patches,
-        original,
-        &apply_burrito_patch(&1, &2, path)
-      )
-
-    if patched != original, do: File.write!(path, patched)
+    patch_burrito_source("erlang_launcher.zig", @burrito_patches, &burrito_patch_error/1)
+    patch_burrito_source("wrapper.zig", @burrito_wrapper_patches, &burrito_wrapper_patch_error/1)
 
     release
   end
 
-  defp apply_burrito_patch({from, to}, source, path) do
+  defp patch_burrito_source(file, patches, error) do
+    path = Path.join([Mix.Project.deps_path(), "burrito", "src", file])
+    original = File.read!(path)
+
+    patched =
+      Enum.reduce(patches, original, fn patch, source ->
+        case apply_burrito_patch(patch, source) do
+          {:ok, patched} -> patched
+          :error -> Mix.raise(error.(path))
+        end
+      end)
+
+    if patched != original, do: File.write!(path, patched)
+  end
+
+  @doc false
+  # Public only so the line-ending handling can be tested.
+  #
+  # A Windows checkout gives this file CRLF line endings, and with them the
+  # heredoc patches; Burrito's sources, from Hex, keep LF.
+  def apply_burrito_patch({from, to}, source) do
+    from = String.replace(from, "\r\n", "\n")
+    to = String.replace(to, "\r\n", "\n")
+
     cond do
-      String.contains?(source, to) ->
-        source
-
-      String.contains?(source, from) ->
-        String.replace(source, from, to, global: false)
-
-      true ->
-        Mix.raise(burrito_patch_error(path))
+      String.contains?(source, to) -> {:ok, source}
+      String.contains?(source, from) -> {:ok, String.replace(source, from, to, global: false)}
+      true -> :error
     end
   end
 
@@ -170,6 +255,20 @@ defmodule RaxolCli.MixProject do
     against the new source before releasing: without it the packaged `raxol
     playground` refuses to start, and lifting only that veto
     leaves a TUI that renders and ignores the keyboard.
+    """
+  end
+
+  # Fail the build rather than ship a binary that runs a stale payload.
+  defp burrito_wrapper_patch_error(path) do
+    """
+    Could not apply the payload check to #{path}.
+
+    Neither the original source nor the patched form was found, so burrito's
+    wrapper has changed and this patch no longer describes it. Re-derive it
+    against the new source before releasing: without it a rebuilt binary of an
+    unchanged version runs the payload an earlier build unpacked, a changed
+    unpacked payload runs unnoticed, and overlapping first starts can fail or
+    hang.
     """
   end
 
