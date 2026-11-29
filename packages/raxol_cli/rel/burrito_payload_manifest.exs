@@ -60,7 +60,9 @@ defmodule RaxolCli.BurritoPayloadManifest do
   # `[{xxh3_hex, size}]`, one per path, from `zig run payload_hash.zig`.
   defp hash_files(paths) do
     zig = System.find_executable("zig") || raise "the payload manifest needs zig on PATH"
-    list = Path.join(System.tmp_dir!(), "raxol_payload_files_#{System.unique_integer([:positive])}")
+    # In the build tree, not the shared temp directory, where a planted
+    # symlink under a guessable name would redirect the write.
+    list = Path.join(Mix.Project.build_path(), "raxol_payload_files_#{System.unique_integer([:positive])}")
     File.write!(list, Enum.map_join(paths, &(&1 <> "\n")))
 
     try do
