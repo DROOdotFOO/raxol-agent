@@ -200,7 +200,7 @@ defmodule RaxolCli.MixProject do
          log.debug("Passing args string: {any}", .{args_trimmed});
          plugin.burrito_plugin_entry(install_dir, RELEASE_METADATA_JSON);
          const base_install_path = try get_base_install_dir(io, environ, arena);
-         const in_use = try raxol_install.prepare(io, arena, base_install_path, install_dir, build_options.RELEASE_NAME, wants_clean_install, do_payload_install);
+         const in_use = try raxol_install.prepare(io, arena, base_install_path, install_dir, build_options.RELEASE_NAME, meta.app_version, wants_clean_install, do_payload_install);
          defer in_use.close(io);
      """}
   ]

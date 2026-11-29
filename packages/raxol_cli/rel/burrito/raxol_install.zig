@@ -41,6 +41,7 @@ pub fn prepare(
     base_dir: []const u8,
     install_dir: []const u8,
     release_name: []const u8,
+    app_version: []const u8,
     force_install: bool,
     unpack: anytype,
 ) !Io.File {
@@ -51,7 +52,7 @@ pub fn prepare(
     try takeReleaseLock(io, lock_file, unpack_lock);
 
     if (force_install or !try isInstalled(io, arena, install_dir)) {
-        say(io, "raxol: unpacking this binary's payload into {s}", .{install_dir});
+        say(io, "raxol: unpacking {s} for its first start (a few seconds)", .{app_version});
         try installFresh(io, arena, install_dir, unpack_lock, unpack);
     } else if (try raxol_payload.verify(io, arena, install_dir)) |mismatch| {
         say(io, "raxol: {s} does not match this binary ({s}: {s}); unpacking it again", .{ install_dir, mismatch.path, mismatch.reason });
@@ -90,7 +91,7 @@ fn takeReleaseLock(io: Io, lock_file: Io.File, unpack_lock: Io.File) !void {
 fn say(io: Io, comptime message: []const u8, args: anytype) void {
     var buffer: [512]u8 = undefined;
     var stderr = Io.File.stderr().writerStreaming(io, &buffer);
-    stderr.interface.print("[l] " ++ message ++ "\n", args) catch {};
+    stderr.interface.print(message ++ "\n", args) catch {};
     stderr.interface.flush() catch {};
 }
 
@@ -198,9 +199,9 @@ fn cleanOthers(io: Io, arena: std.mem.Allocator, base_dir: []const u8, install_d
 
         try Io.Dir.cwd().deleteTree(io, path);
         if (order == .gt) {
-            say(io, "Uninstalled older version (v{s})", .{other.metadata.app_version});
+            say(io, "raxol: removed the unpacked {s}, an older version", .{other.metadata.app_version});
         } else {
-            say(io, "Removed another build of this version ({s})", .{entry.name});
+            say(io, "raxol: removed another unpacked build of {s}", .{other.metadata.app_version});
         }
     }
 }
