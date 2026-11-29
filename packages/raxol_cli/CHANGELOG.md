@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 - 2026-11-28
 
 The binary ships `raxol_payments`, for `raxol run` scripts. It is loaded and
 never started: no command starts it, `raxol mcp` lists no new tool, and no
