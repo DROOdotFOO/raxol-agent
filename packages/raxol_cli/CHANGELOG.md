@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-11-29
 
 The binary runs only its own payload. It used to unpack its payload once per
 version and run whatever it found there afterwards, so a rebuilt binary with
