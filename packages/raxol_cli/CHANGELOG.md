@@ -23,7 +23,13 @@ go before the VM starts, so a second start waits for the first unpack and
 then runs the complete directory. While its VM runs, a start holds its
 directory in use: other starts remove directories of older versions and of
 other builds of this version only when no VM runs from them, and move a
-mismatched directory that is in use aside instead of rewriting it.
+mismatched directory that is in use aside instead of rewriting it. A start
+that unpacks says so in one stderr line (`raxol: unpacking this binary's
+payload into <dir>`), and a start that waits for another start's unpack says
+`raxol: waiting for another raxol start to finish unpacking`; a warm start
+prints nothing, and stdout is untouched. These lines append to stderr even
+when it is a file; Burrito's own logger wrote each line at the start of the
+file, over the one before.
 
 ## 0.4.0 - 2026-11-28
 

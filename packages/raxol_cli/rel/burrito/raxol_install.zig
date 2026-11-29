@@ -8,7 +8,9 @@
 //! - Every start of this release takes `<base>/<release>.lock` exclusively
 //!   while it checks, unpacks and cleans up, and lets it go before the VM
 //!   starts. A start that finds another one unpacking waits for it, then finds
-//!   a complete folder and only checks it. One lock file serves every folder
+//!   a complete folder and only checks it. While it unpacks, a start also holds
+//!   `<base>/<release>.unpack.lock`, so a waiting start can tell an unpack
+//!   (worth a line on stderr) from another start's quick check (not). One lock file serves every folder
 //!   of the release: the cleanup removes folders of other builds and must
 //!   exclude their starts too, and a lock file cannot be deleted safely while
 //!   another start may be waiting on it.
@@ -22,7 +24,6 @@
 const std = @import("std");
 const Io = std.Io;
 const install = @import("install.zig");
-const logger = @import("logger.zig");
 const raxol_payload = @import("raxol_payload.zig");
 
 const in_use_name = ".raxol_in_use";
@@ -43,16 +44,18 @@ pub fn prepare(
     force_install: bool,
     unpack: anytype,
 ) !Io.File {
-    const lock_path = try std.fmt.allocPrint(arena, "{s}.lock", .{release_name});
-    const lock_file = try openLockFile(io, arena, base_dir, lock_path);
+    const lock_file = try openLockFile(io, arena, base_dir, try std.fmt.allocPrint(arena, "{s}.lock", .{release_name}));
     defer lock_file.close(io);
-    try lock_file.lock(io, .exclusive);
+    const unpack_lock = try openLockFile(io, arena, base_dir, try std.fmt.allocPrint(arena, "{s}.unpack.lock", .{release_name}));
+    defer unpack_lock.close(io);
+    try takeReleaseLock(io, lock_file, unpack_lock);
 
     if (force_install or !try isInstalled(io, arena, install_dir)) {
-        try installFresh(io, arena, install_dir, unpack);
+        say(io, "raxol: unpacking this binary's payload into {s}", .{install_dir});
+        try installFresh(io, arena, install_dir, unpack_lock, unpack);
     } else if (try raxol_payload.verify(io, arena, install_dir)) |mismatch| {
-        logger.log_stderr("raxol: {s} does not match this binary ({s}: {s}); unpacking it again", .{ install_dir, mismatch.path, mismatch.reason });
-        try installFresh(io, arena, install_dir, unpack);
+        say(io, "raxol: {s} does not match this binary ({s}: {s}); unpacking it again", .{ install_dir, mismatch.path, mismatch.reason });
+        try installFresh(io, arena, install_dir, unpack_lock, unpack);
     }
 
     // No other start can hold this exclusively: it would need the release lock.
@@ -61,9 +64,34 @@ pub fn prepare(
     try in_use.lock(io, .shared);
 
     cleanOthers(io, arena, base_dir, install_dir) catch |err| {
-        logger.log_stderr("raxol: could not clean up older unpacked payloads: {t}", .{err});
+        say(io, "raxol: could not clean up older unpacked payloads: {t}", .{err});
     };
     return in_use;
+}
+
+/// Takes the release lock, saying once on stderr that it waits when, and only
+/// when, the start holding it is unpacking. A start that holds it only to check
+/// its folder lets it go within milliseconds, so this start waits quietly.
+fn takeReleaseLock(io: Io, lock_file: Io.File, unpack_lock: Io.File) !void {
+    var said = false;
+    while (!try lock_file.tryLock(io, .exclusive)) {
+        if (!said and !try unpack_lock.tryLock(io, .shared)) {
+            say(io, "raxol: waiting for another raxol start to finish unpacking", .{});
+            said = true;
+        } else if (!said) {
+            unpack_lock.unlock(io);
+        }
+        try io.sleep(.fromMilliseconds(50), .awake);
+    }
+}
+
+/// One line on stderr. Burrito's logger writes positionally, so with stderr
+/// redirected to a file each line overwrote the one before; this appends.
+fn say(io: Io, comptime message: []const u8, args: anytype) void {
+    var buffer: [512]u8 = undefined;
+    var stderr = Io.File.stderr().writerStreaming(io, &buffer);
+    stderr.interface.print("[l] " ++ message ++ "\n", args) catch {};
+    stderr.interface.flush() catch {};
 }
 
 fn openLockFile(io: Io, arena: std.mem.Allocator, dir: []const u8, name: []const u8) !Io.File {
@@ -81,9 +109,13 @@ fn isInstalled(io: Io, arena: std.mem.Allocator, dir: []const u8) !bool {
 }
 
 /// Unpacks into a sibling folder, checks it, and renames it to `install_dir`.
-fn installFresh(io: Io, arena: std.mem.Allocator, install_dir: []const u8, unpack: anytype) !void {
+fn installFresh(io: Io, arena: std.mem.Allocator, install_dir: []const u8, unpack_lock: Io.File, unpack: anytype) !void {
     const cwd = Io.Dir.cwd();
     const staging = try std.fmt.allocPrint(arena, "{s}.unpacking", .{install_dir});
+
+    // Free: only a start holding the release lock takes it exclusively.
+    try unpack_lock.lock(io, .exclusive);
+    defer unpack_lock.unlock(io);
 
     // Left by a start that died while unpacking; the release lock is ours.
     try cwd.deleteTree(io, staging);
@@ -92,7 +124,7 @@ fn installFresh(io: Io, arena: std.mem.Allocator, install_dir: []const u8, unpac
 
     if (try raxol_payload.verify(io, arena, staging)) |mismatch| {
         cwd.deleteTree(io, staging) catch {};
-        logger.log_stderr("raxol: the payload this binary carries does not match its manifest ({s}: {s}); not starting", .{ mismatch.path, mismatch.reason });
+        say(io, "raxol: the payload this binary carries does not match its manifest ({s}: {s}); not starting", .{ mismatch.path, mismatch.reason });
         std.process.exit(1);
     }
 
@@ -121,10 +153,10 @@ fn moveAside(io: Io, arena: std.mem.Allocator, dir: []const u8) !void {
         cwd.access(io, aside, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 cwd.rename(dir, cwd, aside, io) catch |rename_err| {
-                    logger.log_stderr("raxol: {s} is in use and cannot be replaced ({t}); not starting", .{ dir, rename_err });
+                    say(io, "raxol: {s} is in use and cannot be replaced ({t}); not starting", .{ dir, rename_err });
                     std.process.exit(1);
                 };
-                logger.log_stderr("raxol: {s} is in use; moved it to {s}", .{ dir, aside });
+                say(io, "raxol: {s} is in use; moved it to {s}", .{ dir, aside });
                 return;
             },
             else => return err,
@@ -166,9 +198,9 @@ fn cleanOthers(io: Io, arena: std.mem.Allocator, base_dir: []const u8, install_d
 
         try Io.Dir.cwd().deleteTree(io, path);
         if (order == .gt) {
-            logger.log_stderr("Uninstalled older version (v{s})", .{other.metadata.app_version});
+            say(io, "Uninstalled older version (v{s})", .{other.metadata.app_version});
         } else {
-            logger.log_stderr("Removed another build of this version ({s})", .{entry.name});
+            say(io, "Removed another build of this version ({s})", .{entry.name});
         }
     }
 }
