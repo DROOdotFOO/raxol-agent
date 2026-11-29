@@ -8,8 +8,11 @@ name: Release @raxol/cli npm package
 # Manual runs build downloadable tarballs only. A matching `raxol-cli-v*` tag
 # needs green CI on its commit, builds and smokes every native binary, waits
 # for release-environment approval, publishes the npm packages, proves a fresh
-# registry install, attests the binaries, then publishes immutable release
-# assets and the latest manifest.
+# registry install, and attests the binaries. It then attaches every asset to
+# a draft release and publishes it, so the release is immutable from its first
+# public moment once the repository's immutable releases setting is on. The
+# Latest flag on that release is the latest pointer:
+# releases/latest/download/raxol-cli-manifest.json resolves through it.
 
 on:
   push:
@@ -224,8 +227,14 @@ jobs:
 
   # Versioned release assets have stable unauthenticated URLs. Actions
   # artifacts cannot serve installers because they require a token and expire.
+  #
+  # With immutable releases on, a published release takes no new assets and
+  # its assets and tag cannot change; only a draft can. So every asset is
+  # attached to a draft, the draft's asset list is checked, and only then is
+  # it published. The attestation and manifest are built from SHA256SUMS
+  # before the draft exists, so nothing has to be added after publishing.
   release:
-    name: attach attested release assets
+    name: publish immutable release
     needs: [build, publish]
     if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
     runs-on: ubuntu-latest
@@ -286,27 +295,143 @@ jobs:
           node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1]))' \
             dist/raxol-cli-manifest.json
 
-      - name: Create immutable release
-        uses: softprops/action-gh-release@v3
-        with:
-          generate_release_notes: true
-          files: |
+      # Resumable: a draft left by a failed run is still mutable, so its
+      # assets are replaced. A published release is never touched; a re-run
+      # passes only when it already carries every asset.
+      - name: Attach assets to a draft and publish it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          assets=(
             dist/raxol_cli_*
             dist/SHA256SUMS
             dist/raxol-cli-attestation.sigstore.json
             dist/raxol-cli-manifest.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          )
+          expected="$(printf '%s\n' "${assets[@]##*/}" | sort)"
 
+          release_state() {
+            local output
+            if output="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq 'if .isDraft then "draft" else "published" end' 2>&1)"; then
+              printf '%s\n' "$output"
+            elif [[ "$output" == *"release not found"* ]]; then
+              printf 'missing\n'
+            else
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
+          }
+
+          attached_assets() {
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' | sort
+          }
+
+          state="$(release_state)"
+          case "$state" in
+            missing)
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --verify-tag \
+                --title "$RELEASE_TAG" \
+                --generate-notes
+              ;;
+            draft)
+              echo "Resuming the draft $RELEASE_TAG"
+              gh release upload "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --clobber
+              ;;
+            published)
+              if [[ "$(attached_assets)" == "$expected" ]]; then
+                echo "$RELEASE_TAG is already published with every asset"
+                exit 0
+              fi
+              echo "::error::$RELEASE_TAG is published without every asset; a published release takes no new assets"
+              exit 1
+              ;;
+            *)
+              echo "::error::unexpected release state for $RELEASE_TAG: $state"
+              exit 1
+              ;;
+          esac
+
+          actual="$(attached_assets)"
+          [[ "$actual" == "$expected" ]] || {
+            echo "::error::draft $RELEASE_TAG assets differ from dist/"
+            diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            exit 1
+          }
+
+          # `--latest` moves GitHub's Latest flag, which immutability leaves
+          # editable. releases/latest/download/raxol-cli-manifest.json follows
+          # it, so this flag is the CLI's latest pointer.
+          gh release edit "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft=false \
+            --latest
+
+  # Read-only proof that the release GitHub now serves is immutable and is the
+  # latest one. It fails red, without blocking the channel mirror, when the
+  # repository's immutable releases setting is off.
+  verify:
+    name: verify immutable release
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: read
+      contents: read
+    steps:
+      - name: Check immutability, release attestation and latest pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          immutable="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isImmutable --jq '.isImmutable')"
+          [[ "$immutable" == "true" ]] || {
+            echo "::error::$RELEASE_TAG is not immutable; turn on Settings > General > Releases > Enable release immutability"
+            exit 1
+          }
+
+          gh release verify "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          [[ "$latest_tag" == "$RELEASE_TAG" ]] || {
+            echo "::error::GitHub's latest release is $latest_tag, not $RELEASE_TAG"
+            exit 1
+          }
+
+          manifest_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/raxol-cli-manifest.json"
+          manifest_tag="$(curl -fsSL "$manifest_url" | jq -r '.tag')"
+          [[ "$manifest_tag" == "$RELEASE_TAG" ]] || {
+            echo "::error::$manifest_url names $manifest_tag, not $RELEASE_TAG"
+            exit 1
+          }
+
+  # Transitional mirror for raxol.io, which still proxies the channel's
+  # latest.json. raxol-cli-channel predates immutable releases, so it stays
+  # mutable: GitHub applies immutability only to releases published after the
+  # setting is on. It is never recreated here, because a new one would be
+  # immutable and refuse the next upload. Retire it once raxol.io reads
+  # releases/latest/download/raxol-cli-manifest.json.
   channel:
-    name: update latest CLI manifest
+    name: mirror latest manifest to raxol-cli-channel
     needs: release
     if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Publish latest manifest
+      - name: Mirror latest manifest
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
@@ -319,15 +444,17 @@ jobs:
             --dir channel
           mv channel/raxol-cli-manifest.json channel/latest.json
 
-          if ! gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create raxol-cli-channel \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Raxol CLI release channel" \
-              --notes "Mutable latest-release metadata. Versioned assets remain immutable." \
-              --prerelease
-          fi
+          gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" >/dev/null || {
+            echo "::error::raxol-cli-channel is missing; a recreated channel would be immutable, so point raxol.io at releases/latest/download/raxol-cli-manifest.json instead"
+            exit 1
+          }
 
           gh release upload raxol-cli-channel channel/latest.json \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
+
+          notes="Mutable copy of the latest raxol-cli-v* release's raxol-cli-manifest.json, kept while raxol.io moves to releases/latest/download/raxol-cli-manifest.json. Releases from raxol-cli-v0.4.1 on are immutable; 0.3.0 and 0.4.0 predate the setting and are not."
+          current="$(gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
+          if [[ "$current" != "$notes" ]]; then
+            gh release edit raxol-cli-channel --repo "$GITHUB_REPOSITORY" --notes "$notes"
+          fi
