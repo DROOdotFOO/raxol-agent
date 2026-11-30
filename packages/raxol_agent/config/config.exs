@@ -1,5 +1,7 @@
 import Config
 
+import_config "../../../scripts/otp_floor.exs"
+
 # Skills subsystem.
 #
 # Setting :skills_provider starts Raxol.Agent.Skills.Store (the supervisor gate
