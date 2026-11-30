@@ -1,42 +1,19 @@
 defmodule Raxol.Broker.Executor do
   @moduledoc """
-  The one path every order takes: intent, policy, `review_*`, policy again,
-  `placing`, `place_*`, each step journaled before the next one runs.
+  The one path every order takes, each step journaled before the next runs:
 
-      run(intent, context)
-        open_group       intent + context (policy and counters set here)
-        verdict          :pre_review; DENY ends here
-        review           the review tool's response; its warnings feed the context
-        verdict          :post_review; DENY ends here, ASK parks the group
-        [approval]       approve/3 or decline/3 on a parked group
-        placing          Raxol.Broker.Executor.Place, with the ReviewReceipt
-        order            :placed | :pending_approval | :failed | :unknown
+      open_group   intent + context (policy and journal counters set here)
+      verdict      :pre_review; DENY ends here
+      review       the review tool's response; its warnings feed the context
+      verdict      :post_review; DENY ends here, ASK parks the group
+      [approval]   approve/3 or decline/3 on a parked group
+      placing      Raxol.Broker.Executor.Place, with the ReviewReceipt
+      order        :placed | :pending_approval | :failed | :unknown
 
-  ## Context
-
-  The executor fills every `Raxol.Broker.Policy.Context` field itself,
-  whatever the caller passed:
-
-    * `policy`, from the `:policy` start option.
-    * `today_notional` and `orders_last_minute`, read from
-      `Raxol.Broker.Journal` at decision time. The day starts at midnight
-      America/New_York (`Raxol.Broker.MarketCalendar.day_start/1`).
-    * `quotes`, `positions`, `portfolio_value`, `start_of_day_value`,
-      `day_pnl` and `market_session`, read through its own session's read
-      tools by `Raxol.Broker.Policy.ContextBuilder` when an intent arrives
-      (cancels excepted: they need none). A read that fails leaves its
-      fields `nil`, and every rule that needs one denies.
-    * `review_warnings`, from this executor's own review call (empty
-      before it).
-
-  The caller's context is still rebuilt from plain data with
-  `Raxol.Broker.Intent.normalize/1` and
-  `Raxol.Broker.Policy.Context.normalize/1` in the caller (`run/3`) and
-  again in this process before anything else, by pattern matching only.
-  A struct, float, pid or function anywhere in it is `{:error,
-  {:invalid_intent, reason}}` or `{:error, {:invalid_context, reason}}`
-  and nothing is journaled or sent: no protocol of caller data
-  (Enumerable, Inspect, ...) ever runs in this process.
+  The executor builds the policy context from its own read tools and journal.
+  Daily notional resets at midnight in New York. Failed reads leave fields
+  unknown and rules that need those fields deny. The caller's inputs are
+  normalized in the caller and again before use.
 
   ## Drawdown breaker
 
@@ -47,114 +24,39 @@ defmodule Raxol.Broker.Executor do
 
   ## Guards
 
-  Everything is re-checked here, whatever the caller did:
-
-    * Decisions are serialized through this process, so two callers cannot
-      both pass the daily cap before either writes `placing`.
-    * One executor per journal: `init/1` claims the journal with
-      `Raxol.Broker.Journal.claim/1`, and a second executor on the same
-      journal fails to start with `{:journal_claimed, pid}`. The journal
-      only grants the claim to a process started as an executor, and
-      refuses `placing` from any process but the claimant.
-    * The claim lives in the journal's memory. The executor monitors the
-      journal and stops with `{:journal_down, reason}` when it goes down,
-      so its supervisor restarts it; the new executor claims again and
-      closes the groups this one left open. Queued callers get an exit
-      from their call, and an in-flight review task dies with the
-      executor.
-    * Review is mandatory: `Raxol.Broker.Executor.Place` is the only
-      module that names an order tool, and it needs a
+    * Decisions are serialized through this process. One executor per
+      journal: `init/1` takes `Raxol.Broker.Journal.claim/1`, and the
+      journal refuses group writes from any other process. The executor
+      monitors the journal and stops with `{:journal_down, reason}` with it.
+    * Only `Raxol.Broker.Executor.Place` names an order tool, and it needs a
       `Raxol.Broker.Executor.ReviewReceipt` for the same intent and group,
-      verified under a key this process generates and keeps in its own
-      process dictionary (`receipt_key/0` is nil in any other process).
-      The key is put there only after the claim succeeds. No caller code
-      runs in this process: `:journal` must be an atom or pid, and the
-      `:clock` runs in a task. The journal refuses every group write from
-      any process but the claimant, and `placing` for a group without a
-      review record and an ALLOW or an approval after it.
-    * Threat model: the BEAM cannot stop code that deliberately writes
-      into another module's private state, e.g. `Process.put` into its
-      slots or `:sys.replace_state`. The guarantee is that no path through
-      public APIs can send an order tool without this review pipeline.
-      Every remaining bypass requires impersonating the executor's private
-      process-dictionary slots on purpose.
-    * Any journal error before `placing` is written, any review error, and
-      any intent without an order tool mean no order is sent.
-    * Once the order call has been made the result is always `{:ok, map}`.
-      If the `order` record could not be written the map has
-      `journaled: false` and `journal_error: reason`; the order may exist
-      at the broker, so reconcile before retrying.
-    * Idempotency: an intent id that already has a group with a `placing`
-      record whose outcome is not `:failed` (including a crash closed as
-      `crash_outcome_unknown`) returns `{:ok, :duplicate}` and calls
-      nothing. Each place also sends a `ref_id` derived from the intent id,
-      which Robinhood deduplicates on. Intent ids must be stable for a
-      re-run to be recognised: pass `:id` to the `Raxol.Broker.Intent`
-      constructor.
-    * Trade approvals: when the review says `customer_approval_required`,
-      a successful place is `:pending_approval`, not `:placed`. Robinhood
-      holds a proposal the owner approves or declines in its app. The group
-      keeps counting toward the caps and its intent is a duplicate, since
-      the proposal can still become an order. Nothing here resolves it yet.
+      verified under a key this process generates. No caller code runs
+      here: `:journal` must be an atom or pid and `:clock` runs in a task.
+    * Once the order call is made the result is `{:ok, map}`; if its record
+      could not be written the map has `journaled: false` and
+      `journal_error`, and the order may exist at the broker.
+    * An intent id whose group reached `placing` without failing is
+      `{:ok, :duplicate}`; every place also sends a `ref_id` derived from it.
+      Pass `:id` to the `Raxol.Broker.Intent` constructor, or a re-run gets
+      a fresh id and can place twice.
+    * A review saying `customer_approval_required` makes a successful place
+      `:pending_approval`; it keeps counting and its intent stays a duplicate.
 
-  ## ASK
+  A post-review ASK parks the group and returns `{:ask, group_id, prompts}`.
+  `approve/3` re-reads the counters, journals the approval and re-runs the
+  policy (DENY ends the group); an approve refused before the approval is
+  journaled leaves the group parked. `decline/3` and `close/3` end it.
+  Parked groups live in this process; on start every open group is closed
+  with `:executor_restarted`.
 
-  A post-review ASK parks the group and returns `{:ask, group_id, prompts}`;
-  the group id is the token. `approve/3` rebuilds the counters from the
-  journal, journals the approval and runs the policy again: a DENY now (the
-  cap moved while it was parked) ends the group; an ASK (the questions the
-  human just answered) or ALLOW goes on to `placing`. `decline/3` and
-  `close/3` end the group. `Raxol.Broker.Dashboard` shows parked groups to
-  a person in the terminal, LiveView or SSH.
+  The review runs in a task, so `parked/2` and `await_port/2` answer during
+  it; other calls queue (a dead caller is dropped). The port
+  (`Raxol.Broker.Executor.Port.MCP`) connects after `init/1`; until it is
+  ready `run/3` and `approve/3` are `{:error, :port_not_ready}`. A dead port
+  reconnects with backoff (doubling to 60 s), never restarting the executor.
 
-  The timeout is this process's, not a view's: parking starts a timer of the
-  policy's `ask_timeout` (five minutes by default), and a group still parked
-  when it fires gets a post-review DENY with rule id `:ask_timeout`, so an
-  ASK nobody answers is denied whether or not a dashboard is open.
-
-  `approve/3` and `decline/3` need a non-empty `by`, `close/3` a non-nil
-  atom reason; anything else raises `FunctionClauseError` in the caller and
-  leaves the group parked. An approve refused before the approval is
-  journaled (port down, journal unreadable, or the approval entry rejected
-  as invalid) also leaves the group parked.
-
-  Parked groups live in this process. On start, every group the journal
-  still has open is closed with `{:close, :executor_restarted}`, so a group
-  parked before a restart cannot be approved after it.
-
-  ## Concurrency
-
-  The review call runs in a task, so `parked/2` and `await_port/2` answer
-  while a review is in flight; other calls queue behind it in arrival
-  order. Each queued caller is monitored: one that dies is dropped from
-  the queue, never dispatched (a remote caller is judged by its monitor
-  alone). The place call runs in this process (the journal only accepts
-  `placing` from the claimant), so nothing answers until it returns or
-  `:place_timeout` passes. At most one queued request is dispatched per
-  callback; the next waits for a `:drain` message, so one callback never
-  runs two place calls and the shutdown bound covers the one in progress.
-
-  If the port goes down after the review but before the place (its EXIT
-  handled first), the group is closed with `:port_not_ready`, no `placing`
-  is written and nothing is sent; a re-run of the intent places once the
-  port is back.
-
-  ## Port
-
-  The port is a `Raxol.Broker.Executor.Port.MCP` session built from
-  `:session`. `init/1` only checks the spec (`Port.MCP.prepare/2`, so in
-  `:dry_run` a live spec fails start); the client starts after `init/1`, linked
-  to this process, and a task waits for it to be ready, so the executor
-  answers while it connects. Until it is ready, `run/3` and `approve/3`
-  return `{:error, :port_not_ready}` before opening or journaling
-  anything; `await_port/2` waits for readiness.
-
-  Exits are trapped. When the client dies (also mid-connect) or fails to
-  become ready the executor stays up, logs the failure and starts a new
-  client after a backoff (`:reconnect_ms`, default 1 s, doubling to 60 s,
-  reset once ready); the client itself retries a failed connect on the
-  same schedule. A port that is down never restarts the executor, so an
-  unreachable endpoint cannot exhaust its supervisor's restart budget.
+  The dashboard shows parked groups. A group still parked after the
+  policy's `ask_timeout` gets a post-review DENY, even without a dashboard.
 
   ## Reconciliation
 
@@ -182,120 +84,64 @@ defmodule Raxol.Broker.Executor do
 
   ## Mode
 
-  No order tool is sent unless the latest mode record in the journal is
-  `armed` (`Raxol.Broker.Mode`, written by `mix raxol.broker.arm`). The
-  record is read when an intent arrives and again just before `placing`:
-
-    * disarmed when the intent arrives: the group opens with `"mode":
-      "dry_run"`, the pre-review policy runs (a DENY ends it as usual), and
-      the group is closed as `not_armed` with no review; `run/3` returns
-      `{:error, :not_armed}`;
-    * armed when it arrives: the group opens with `"mode": "armed"`;
-    * disarmed by the time it would place (a parked ASK approved after a
-      disarm, a review in flight): the group is closed as `not_armed`
-      before `placing` and `{:error, :not_armed}` returned.
-
-  Cancels are gated like any other intent, and the policy allows a cancel
-  only with `:human` provenance, so neither a strategy nor model output can
-  cancel the owner's orders.
-
-  The `:mode` option decides which sessions the port may reach.
-  `:dry_run` (the default) refuses a live session before connecting
-  (`{:error, :live_port_in_dry_run}`): its `:session` must carry `sandbox:
-  true` and a URL that is not on `robinhood.com`. `:live` admits any
-  session, Robinhood's included.
+  Disarmed intents are journaled as dry runs and end before review.
+  The executor checks the latest mode again before placing, including cancels.
+  Only human intents may cancel orders. The default :dry_run option requires
+  a sandbox session. :live allows Robinhood sessions.
 
   ## Live session
 
-  With `:credential`, the session is `Raxol.Broker.Session.spec/2` over the
-  credential in `Raxol.Broker.CredentialStore` (read at start, in a task;
-  `{:no_credential, reason}` stops the start when there is none) and the
-  `:session` keys, Robinhood's URL unless `:session` names another. The
-  token is refreshed `refresh_skew` seconds (default 300) before it
-  expires, and on a 401 at connect, through `Raxol.Broker.Session.refresh/3`
-  in a task; the port then reconnects with the new bearer, after any review
-  in flight. A failed refresh is logged and retried after a minute. One
-  Robinhood refuses (`invalid_grant`, or no refresh token) also disarms the
-  broker (reason `reauth_required`): signing in again stores a credential
-  the next retry takes over, and orders need a fresh arm.
+  The optional :credential configuration loads a stored credential and
+  refreshes it through Raxol.Broker.Session before expiry or on a 401.
+  Reconnection waits for any review in progress to finish.
+  A refused refresh grant disarms the broker until a new sign-in and arm.
 
   ## Options
 
-    * `:policy` (required) - a policy keyword list, validated with
-      `Raxol.Broker.PolicyFile.validate/1`; `{:invalid_policy, reason}`
-      otherwise.
-    * `:session` (required) - a `Raxol.MCP.Client` spec for
-      `Raxol.Broker.Executor.Port.MCP.prepare/2` and `start_client/1`.
-    * `:account_number` (required) - the account orders are sent for.
-    * `:journal` - the `Raxol.Broker.Journal` server, a registered name
-      (atom) or a pid (default that module). Anything else, such as
-      `{:via, module, name}` or `{:global, name}`, is
-      `{:invalid_journal, value}`: resolving it would run caller code in
-      this process.
-    * `:mode` - `:dry_run` (default) or `:live`; see "Mode".
-    * `:credential` - `[store: store_opts, auth: auth_opts, refresh_skew:
-      seconds]` for a live session; see "Live session".
-    * `:clock` - zero-arity function returning the UTC `DateTime` used for
-      the counters (default `DateTime.utc_now/0`). It runs in a short-lived
-      task, never in this process, with a 5 s budget. Its result is rebuilt
-      with `Raxol.Broker.Plain.normalize/1` before any `DateTime` function
-      sees it; anything but a UTC `DateTime` in the ISO calendar fails the
-      call with `{:error, {:context, reason}}` and nothing is opened or sent.
-    * `:review_timeout`, `:place_timeout` - per tool call, an integer of
-      milliseconds in 1..4_294_000_000 (default 30 s; the cap leaves
-      headroom under the VM's timer limit); anything else is
-      `{:invalid_timeout, key, value}`.
-    * `:reconnect_ms` - the first port reconnect delay, same range
-      (default 1 s, doubling to 60 s).
-    * `:reconcile_ms` - how often unresolved orders and proposals are
-      reconciled after the first, same range (default 300_000); see
-      "Reconciliation".
-    * `:reconcile_min_age_ms` - how old a `placing` must be before its order
-      may be resolved `absent`, a non-negative integer (default 120_000).
-    * `:shutdown` - the child spec's shutdown bound in milliseconds, a
-      positive integer (default `place_timeout + 5_000`).
-    * `:strategies` - the `Raxol.Broker.Strategy.Supervisor` the drawdown
-      breaker pauses (default that module).
-    * `:name`.
+  Required: `:policy` (`{:invalid_policy, r}`), `:session` (a sandboxed
+  `Raxol.MCP.Client` spec, `:session_required`), `:account_number`.
+  Optional: `:journal` (atom or pid, `{:invalid_journal, v}`), `:mode`
+  (`:dry_run` or `:live`), `:clock` (zero-arity, UTC `DateTime`, 5 s;
+  a bad result is `{:error, {:context, r}}`), `:review_timeout`,
+  `:place_timeout` (default 30 s) and `:reconnect_ms` (default 1 s), all ms
+  in 1..4_294_000_000 (`{:invalid_timeout, key, v}`), `:name`. The optional `:strategies` supervisor receives
+  drawdown pauses. Invalid options stop startup; `:shutdown` (default `place_timeout + 5_000`) raises in
+  `child_spec/1`. A second executor on a journal gets `{:journal_claimed, pid}`.
 
-  `child_spec/1` sets `shutdown` from `:shutdown`, else `place_timeout +
-  5_000`: a supervisor stopping the executor during a place waits up to
-  that bound for the order call. A stop is handled between callbacks, so
-  a review in flight is never waited for (its task dies with the
-  executor). A journal write stalled past the bound is killed with the
-  executor; the group is then closed as `crash_outcome_unknown` on
-  restart (counted, never re-placed), and recovery reports it as such.
-
-  `today_notional` counts from the New York midnight that began the
-  exchange day on the executor's clock. No caller input moves it.
+  See `reconcile/2` and the reconciliation section for its timing options.
   """
 
   use GenServer
 
   require Logger
 
-  alias Raxol.Broker.Executor.{Place, Port, Read, Review, ReviewReceipt}
+  alias Raxol.Agent.Secret
+  alias Raxol.Broker.Executor.{Options, Parked, Place, Port, Read, Review, ReviewReceipt}
   alias Raxol.Broker.Executor.Port.MCP, as: PortMCP
   alias Raxol.Agent.Auth.Credential
-  alias Raxol.Broker.{AccountPin, CredentialStore, Halt, Intent, Journal, MarketCalendar}
-  alias Raxol.Broker.{Mode, Plain, Policy}
-  alias Raxol.Broker.{PolicyFile, Response, Session}
+
+  alias Raxol.Broker.{
+    AccountPin,
+    Halt,
+    Intent,
+    Journal,
+    MarketCalendar,
+    Mode,
+    Plain,
+    Policy,
+    Response
+  }
+
+  alias Raxol.Broker.Session
   alias Raxol.Broker.Journal.Codec
   alias Raxol.Broker.Policy.{Context, ContextBuilder}
   alias Raxol.Broker.Tools.Catalog
+  import Raxol.Broker.Redact, only: [collapse: 1, shape: 1]
 
-  @default_timeout 30_000
-  @default_reconnect_ms 1_000
-  @default_reconcile_ms 300_000
-  @default_reconcile_min_age_ms 120_000
-  @max_backoff 60_000
   @clock_timeout 5_000
-  # `receive after` and `Process.send_after/3` refuse anything above
-  # 4_294_967_295 ms; the cap leaves headroom under that.
-  @max_timeout 4_294_000_000
-  @default_skew 300
+  @max_backoff 60_000
+  @max_timeout Options.max_timeout()
   @refresh_retry_ms 60_000
-  @store_timeout 30_000
 
   @type placed :: %{
           required(:group_id) => String.t(),
@@ -311,8 +157,6 @@ defmodule Raxol.Broker.Executor do
           | {:ask, String.t(), [{Policy.rule_id(), String.t()}]}
           | {:deny, String.t(), term()}
           | {:error, term()}
-
-  # -- API ----------------------------------------------------------------------
 
   @doc "Start the executor. See the moduledoc for options."
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -387,7 +231,7 @@ defmodule Raxol.Broker.Executor do
   groups it resolved, or `{:error, reason}`.
   """
   @spec reconcile(GenServer.server(), pos_integer()) :: {:ok, [map()]} | {:error, term()}
-  def reconcile(server, bound \\ @default_timeout) when is_integer(bound) and bound > 0,
+  def reconcile(server, bound \\ Options.default_timeout()) when is_integer(bound) and bound > 0,
     do: GenServer.call(server, {:reconcile, bound}, :infinity)
 
   @doc """
@@ -398,8 +242,9 @@ defmodule Raxol.Broker.Executor do
   """
   @spec await_port(GenServer.server(), non_neg_integer()) ::
           :ok | {:error, :port_not_ready | {:invalid_timeout, :await_port, term()}}
-  def await_port(server, timeout \\ @default_timeout) when is_integer(timeout) and timeout >= 0,
-    do: GenServer.call(server, {:await_port, timeout}, :infinity)
+  def await_port(server, timeout \\ Options.default_timeout())
+      when is_integer(timeout) and timeout >= 0,
+      do: GenServer.call(server, {:await_port, timeout}, :infinity)
 
   @doc """
   A child spec whose `:shutdown` covers one place call (`place_timeout +
@@ -412,123 +257,23 @@ defmodule Raxol.Broker.Executor do
     %{
       id: __MODULE__,
       start: {__MODULE__, :start_link, [opts]},
-      shutdown: shutdown(opts)
+      shutdown: Options.shutdown(opts)
     }
   end
-
-  defp shutdown(opts) do
-    case Keyword.fetch(opts, :shutdown) do
-      {:ok, ms} when is_integer(ms) and ms > 0 ->
-        ms
-
-      {:ok, other} ->
-        raise ArgumentError,
-              "invalid :shutdown #{inspect(other, structs: false)}, expected a positive integer"
-
-      :error ->
-        place_shutdown(Keyword.get(opts, :place_timeout))
-    end
-  end
-
-  defp place_shutdown(ms) when is_integer(ms) and ms > 0 and ms <= @max_timeout, do: ms + 5_000
-  defp place_shutdown(_unset_or_refused), do: @default_timeout + 5_000
-
-  # The receipt key lives in the executor's own process dictionary, so it is
-  # nil in every other process. `Raxol.Broker.Executor.Place` verifies
-  # receipts with it, which means only this process can place.
-  @doc false
-  @spec receipt_key() :: binary() | nil
-  def receipt_key, do: Process.get({__MODULE__, :receipt_key})
-
-  # -- Server -------------------------------------------------------------------
 
   @impl GenServer
   def init(opts) do
     Process.flag(:trap_exit, true)
 
-    with {:ok, config} <- check_opts(opts),
+    with {:ok, config} <- Options.check(opts),
          {:ok, client_spec} <- prepare_port(config),
          {:ok, journal_ref} <- monitor_journal(config.journal),
          :ok <- safe(fn -> Journal.claim(config.journal) end) do
       state = base_state(config, client_spec, journal_ref)
-      Process.put({__MODULE__, :receipt_key}, state.key)
       close_orphans(state)
       {:ok, state, {:continue, :connect}}
     else
       {:error, reason} -> {:stop, reason}
-    end
-  end
-
-  # `:journal` comes first: a `{:via, module, name}` or `{:global, name}`
-  # would run caller code in this process to resolve it.
-  defp check_opts(opts) do
-    with {:ok, journal} <- fetch_journal(opts),
-         {:ok, timeouts} <- fetch_timeouts(opts),
-         {:ok, clock} <- fetch_clock(opts),
-         {:ok, mode} <- check_mode(Keyword.get(opts, :mode, :dry_run)),
-         {:ok, account} <- fetch_account(opts),
-         {:ok, policy} <- fetch_policy(opts),
-         {:ok, session} <- fetch_session(opts),
-         {:ok, credential} <- fetch_credential(opts) do
-      {:ok,
-       Map.merge(timeouts, %{
-         journal: journal,
-         strategies: Keyword.get(opts, :strategies, Raxol.Broker.Strategy.Supervisor),
-         clock: clock,
-         mode: mode,
-         account: account,
-         policy: policy,
-         session: session,
-         credential: credential
-       })}
-    end
-  end
-
-  defp fetch_timeouts(opts) do
-    with {:ok, review_timeout} <- fetch_timeout(opts, :review_timeout),
-         {:ok, place_timeout} <- fetch_timeout(opts, :place_timeout),
-         {:ok, reconnect_ms} <- fetch_timeout(opts, :reconnect_ms, @default_reconnect_ms),
-         {:ok, reconcile_ms} <- fetch_timeout(opts, :reconcile_ms, @default_reconcile_ms),
-         {:ok, min_age} <- fetch_min_age(opts) do
-      {:ok,
-       %{
-         review_timeout: review_timeout,
-         place_timeout: place_timeout,
-         reconnect_ms: reconnect_ms,
-         reconcile_ms: reconcile_ms,
-         reconcile_min_age_ms: min_age
-       }}
-    end
-  end
-
-  defp fetch_min_age(opts) do
-    case Keyword.get(opts, :reconcile_min_age_ms, @default_reconcile_min_age_ms) do
-      ms when is_integer(ms) and ms >= 0 and ms <= @max_timeout -> {:ok, ms}
-      other -> {:error, {:invalid_timeout, :reconcile_min_age_ms, other}}
-    end
-  end
-
-  defp fetch_journal(opts) do
-    case Keyword.get(opts, :journal, Journal) do
-      journal when (is_atom(journal) and not is_nil(journal)) or is_pid(journal) ->
-        {:ok, journal}
-
-      other ->
-        {:error, {:invalid_journal, other}}
-    end
-  end
-
-  defp fetch_timeout(opts, key, default \\ @default_timeout) do
-    case Keyword.get(opts, key, default) do
-      ms when is_integer(ms) and ms > 0 and ms <= @max_timeout -> {:ok, ms}
-      other -> {:error, {:invalid_timeout, key, other}}
-    end
-  end
-
-  defp fetch_clock(opts) do
-    case Keyword.get(opts, :clock, &DateTime.utc_now/0) do
-      clock when is_function(clock, 0) -> {:ok, clock}
-      other -> {:error, {:invalid_clock, other}}
     end
   end
 
@@ -567,7 +312,7 @@ defmodule Raxol.Broker.Executor do
       policy: config.policy,
       review_timeout: config.review_timeout,
       place_timeout: config.place_timeout,
-      key: :crypto.strong_rand_bytes(32),
+      key: Secret.new(:crypto.strong_rand_bytes(32)),
       session: config.session,
       credential: config.credential,
       refresh: nil,
@@ -581,79 +326,13 @@ defmodule Raxol.Broker.Executor do
       reconnect_ms: config.reconnect_ms,
       backoff: config.reconnect_ms,
       port_waiters: %{},
-      parked: %{},
+      parked: Parked.new(),
       busy: nil,
       queue: :queue.new(),
       reconcile_ms: config.reconcile_ms,
       reconcile_min_age_ms: config.reconcile_min_age_ms,
       reconciled: false
     }
-  end
-
-  defp check_mode(mode) when mode in [:dry_run, :live], do: {:ok, mode}
-  defp check_mode(other), do: {:error, {:invalid_mode, other}}
-
-  defp fetch_account(opts) do
-    case Keyword.get(opts, :account_number) do
-      account when is_binary(account) and account != "" -> {:ok, account}
-      other -> {:error, {:invalid_account_number, other}}
-    end
-  end
-
-  defp fetch_policy(opts) do
-    case PolicyFile.validate(Keyword.get(opts, :policy)) do
-      {:ok, policy} -> {:ok, policy}
-      {:error, reason} -> {:error, {:invalid_policy, reason}}
-    end
-  end
-
-  # A live session's spec may be empty: `Raxol.Broker.Session.spec/2` fills
-  # in Robinhood's URL.
-  defp fetch_session(opts) do
-    case {Keyword.get(opts, :session), Keyword.has_key?(opts, :credential)} do
-      {spec, _live} when is_list(spec) and spec != [] -> {:ok, spec}
-      {nil, true} -> {:ok, []}
-      _ -> {:error, :session_required}
-    end
-  end
-
-  # The store reads a key through a provider module the caller chose, so the
-  # read runs in a task, never in this process.
-  defp fetch_credential(opts) do
-    case Keyword.fetch(opts, :credential) do
-      :error ->
-        {:ok, nil}
-
-      {:ok, credential_opts} when is_list(credential_opts) ->
-        store = Keyword.get(credential_opts, :store, [])
-
-        case in_task(fn -> CredentialStore.fetch(store) end, @store_timeout) do
-          {:ok, %Credential{} = credential} ->
-            {:ok,
-             %{
-               credential: credential,
-               store: store,
-               auth: Keyword.get(credential_opts, :auth, []),
-               skew: Keyword.get(credential_opts, :refresh_skew, @default_skew)
-             }}
-
-          {:error, reason} ->
-            {:error, {:no_credential, reason}}
-        end
-
-      {:ok, other} ->
-        {:error, {:invalid_credential, other}}
-    end
-  end
-
-  defp in_task(fun, timeout) do
-    task = Task.async(fun)
-
-    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, result} -> result
-      {:exit, reason} -> {:error, {:crashed, reason}}
-      nil -> {:error, :timeout}
-    end
   end
 
   # A group the journal still has open was parked or mid-flight in an
@@ -665,7 +344,7 @@ defmodule Raxol.Broker.Executor do
 
       {:error, reason} ->
         Logger.warning(
-          "[Broker.Executor] could not list open groups: #{inspect(reason, structs: false)}"
+          "[Broker.Executor] could not list open groups: #{inspect(collapse(reason), structs: false)}"
         )
     end
   end
@@ -674,19 +353,7 @@ defmodule Raxol.Broker.Executor do
   def handle_call(:account, _from, state), do: {:reply, state.account, state}
 
   def handle_call(:parked, _from, state) do
-    list =
-      state.parked
-      |> Enum.sort_by(fn {_id, group} -> group.seq end)
-      |> Enum.map(fn {id, group} ->
-        %{
-          group_id: id,
-          intent: group.intent,
-          prompts: group.prompts,
-          expires_at: group.expires_at
-        }
-      end)
-
-    {:reply, list, state}
+    {:reply, Parked.list(state.parked), state}
   end
 
   def handle_call({:await_port, _timeout}, _from, %{port_status: :ready} = state),
@@ -735,7 +402,7 @@ defmodule Raxol.Broker.Executor do
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{busy: %{ref: ref}} = state),
-    do: review_done(state, {:error, {:review_crashed, reason}})
+    do: review_done(state, {:error, {:review_crashed, collapse(reason)}})
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{connect: %Task{ref: ref}} = state),
     do: {:noreply, connected(%{state | connect: nil}, {:error, {:connect_crashed, reason}})}
@@ -746,7 +413,10 @@ defmodule Raxol.Broker.Executor do
   # Queued callers get an exit from their call; the linked review task dies
   # with this process; the groups left open are closed by the next executor.
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{journal_ref: ref} = state) do
-    Logger.warning("[Broker.Executor] journal went down: #{inspect(reason, structs: false)}")
+    Logger.warning(
+      "[Broker.Executor] journal went down: #{inspect(collapse(reason), structs: false)}"
+    )
+
     {:stop, {:journal_down, reason}, state}
   end
 
@@ -820,16 +490,9 @@ defmodule Raxol.Broker.Executor do
     {:noreply, state}
   end
 
-  defp shape(message) when is_tuple(message) and tuple_size(message) > 0,
-    do: "{#{inspect(elem(message, 0), structs: false)}, ...}"
-
-  defp shape(_message), do: "term"
-
   @impl GenServer
   def terminate(_reason, %{port: nil}), do: :ok
   def terminate(_reason, state), do: Port.stop(state.port)
-
-  # -- Port ---------------------------------------------------------------------
 
   # The client connects on its own (retrying a failed connect with backoff
   # from `:reconnect_ms`); a task waits for it, so this process keeps
@@ -858,6 +521,8 @@ defmodule Raxol.Broker.Executor do
          :ok <- AccountPin.check(Read.call(port, catalog, "get_accounts", %{}, 30_000), account) do
       {:ok, catalog}
     end
+  catch
+    :exit, reason -> {:error, collapse(reason)}
   end
 
   defp connected(state, {:ok, catalog}) do
@@ -899,9 +564,14 @@ defmodule Raxol.Broker.Executor do
 
   defp unauthorized?(_reason), do: false
 
+  # The reason is collapsed before it is logged or kept: an exit from the
+  # inner MCP client can carry a stacktrace whose arguments are the client
+  # spec, bearer header included.
   defp port_failed(state, reason) do
+    reason = collapse(reason)
+
     Logger.warning(
-      "[Broker.Executor] port not ready (#{inspect(reason, structs: false)}); " <>
+      "[Broker.Executor] port not ready (#{inspect(collapse(reason), structs: false)}); " <>
         "reconnecting in #{state.backoff} ms"
     )
 
@@ -914,22 +584,17 @@ defmodule Raxol.Broker.Executor do
     }
   end
 
+  # The receipt key and the session spec (bearer header, stdio env) never
+  # reach a crash report or `:sys.get_status`; neither do the failure terms
+  # OTP adds next to the state.
   @impl GenServer
   def format_status(status) do
-    Map.new(status, fn
-      # `client_spec` and `session` carry the bearer header of a live session.
-      {:state, %{} = state} ->
-        {:state,
-         %{
-           state
-           | key: :redacted,
-             credential: state.credential && :redacted,
-             client_spec: :redacted,
-             session: :redacted
-         }}
-
-      other ->
-        other
+    status
+    |> Secret.redact_status([:key, :client_spec, :account, :session, :credential])
+    |> Map.new(fn
+      {:reason, reason} -> {:reason, collapse(reason)}
+      {:message, message} -> {:message, shape(message)}
+      other -> other
     end)
   end
 
@@ -968,7 +633,7 @@ defmodule Raxol.Broker.Executor do
   defp refreshed(state, {:unpersisted, credential, reason}) do
     Logger.error(
       "[Broker.Executor] refreshed, but the rotated credential could not be stored " <>
-        "(#{inspect(reason, structs: false)}); it is used until this executor stops"
+        "(#{inspect(collapse(reason), structs: false)}); it is used until this executor stops"
     )
 
     use_credential(state, credential)
@@ -981,13 +646,13 @@ defmodule Raxol.Broker.Executor do
     if rejected?(reason) do
       Logger.error(
         "[Broker.Executor] Robinhood refused the refresh token " <>
-          "(#{inspect(reason, structs: false)}); disarmed until a new sign-in and arm"
+          "(#{inspect(collapse(reason), structs: false)}); disarmed until a new sign-in and arm"
       )
 
       _ = Mode.disarm("reauth_required", journal: state.journal, by: "executor")
     else
       Logger.warning(
-        "[Broker.Executor] token refresh failed (#{inspect(reason, structs: false)}); " <>
+        "[Broker.Executor] token refresh failed (#{inspect(collapse(reason), structs: false)}); " <>
           "retrying in #{@refresh_retry_ms} ms"
       )
     end
@@ -1008,7 +673,7 @@ defmodule Raxol.Broker.Executor do
 
       {:error, reason} ->
         Logger.error(
-          "[Broker.Executor] refreshed session refused: #{inspect(reason, structs: false)}"
+          "[Broker.Executor] refreshed session refused: #{inspect(collapse(reason), structs: false)}"
         )
 
         state
@@ -1108,13 +773,11 @@ defmodule Raxol.Broker.Executor do
 
   defp request_kind(_request), do: :request
 
-  # -- Pipeline -----------------------------------------------------------------
-
   defp run_intent(state, intent, context) do
     armed? = armed?(state, intent)
 
     with :ok <- port_up(state),
-         :ok <- not_parked(state, intent),
+         :ok <- Parked.check_intent(state.parked, intent),
          {:ok, nil} <- placed_before(state, intent),
          {:ok, _tool} <- Review.tool(intent),
          {:ok, context} <- fill(state, %{context | review_warnings: []}, intent),
@@ -1131,13 +794,6 @@ defmodule Raxol.Broker.Executor do
 
   defp port_up(%{port_status: :ready}), do: :ok
   defp port_up(_state), do: {:error, :port_not_ready}
-
-  defp not_parked(state, intent) do
-    case Enum.find(state.parked, fn {_id, group} -> group.intent.id == intent.id end) do
-      nil -> :ok
-      {id, _group} -> {:error, {:parked, id}}
-    end
-  end
 
   defp placed_before(state, intent),
     do: safe(fn -> Journal.placing_for_intent(intent.id, state.journal) end)
@@ -1200,7 +856,7 @@ defmodule Raxol.Broker.Executor do
   end
 
   defp post_review(state, %{intent: intent, group_id: group_id} = pending) do
-    receipt = ReviewReceipt.issue(state.key, intent, group_id)
+    receipt = ReviewReceipt.issue(Secret.reveal(state.key), intent, group_id)
     verdict = Policy.evaluate(intent, pending.context)
 
     case {append(state, group_id, {:verdict, :post_review, verdict}), verdict} do
@@ -1224,17 +880,8 @@ defmodule Raxol.Broker.Executor do
     timeout = Keyword.fetch!(state.policy, :ask_timeout)
     Process.send_after(self(), {:ask_timeout, group_id}, timeout)
 
-    group = %{
-      intent: pending.intent,
-      context: pending.context,
-      receipt: receipt,
-      prompts: prompts,
-      customer_approval_required: pending.customer_approval_required,
-      expires_at: DateTime.add(DateTime.utc_now(), timeout, :millisecond),
-      seq: System.unique_integer([:monotonic])
-    }
-
-    parked = Map.put(state.parked, group_id, group)
+    expires_at = DateTime.add(DateTime.utc_now(), timeout, :millisecond)
+    parked = Parked.put(state.parked, group_id, pending, receipt, prompts, expires_at)
     {:reply, {:ask, group_id, prompts}, %{state | parked: parked}}
   end
 
@@ -1257,7 +904,7 @@ defmodule Raxol.Broker.Executor do
   # Everything before the approval is journaled leaves the group parked.
   defp approve_parked(state, token, by) do
     with :ok <- port_up(state),
-         {:ok, group} <- fetch_parked(state, token),
+         {:ok, group} <- Parked.fetch(state.parked, token),
          {:ok, context} <- fill(state, group.context) do
       approved(state, token, group, by, context)
     else
@@ -1265,15 +912,8 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  defp fetch_parked(state, token) do
-    case Map.fetch(state.parked, token) do
-      {:ok, group} -> {:ok, group}
-      :error -> {:error, {:not_parked, token}}
-    end
-  end
-
   defp approved(state, group_id, group, by, context) do
-    unparked = %{state | parked: Map.delete(state.parked, group_id)}
+    unparked = %{state | parked: Parked.delete(state.parked, group_id)}
 
     case append(state, group_id, {:approval, :approved, by}) do
       :ok ->
@@ -1307,9 +947,9 @@ defmodule Raxol.Broker.Executor do
   # Dropped from the parked map whatever the journal says: without its
   # receipt the group can never reach `placing`.
   defp finish_parked(state, token, entry) do
-    case Map.pop(state.parked, token) do
-      {nil, _parked} -> {:reply, {:error, {:not_parked, token}}, state}
-      {_group, parked} -> {:reply, append(state, token, entry), %{state | parked: parked}}
+    case Parked.pop(state.parked, token) do
+      {:ok, parked} -> {:reply, append(state, token, entry), %{state | parked: parked}}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -1339,6 +979,7 @@ defmodule Raxol.Broker.Executor do
       catalog: state.catalog,
       journal: state.journal,
       account: state.account,
+      key: state.key,
       timeout: state.place_timeout,
       customer_approval_required: customer_approval_required
     }
@@ -1378,20 +1019,21 @@ defmodule Raxol.Broker.Executor do
       {unknown, pending} = Enum.split_with(entries, &(&1["status"] == "unknown"))
       resolved = resolve_unknown(state, unknown, bound) ++ resolve_pending(state, pending, bound)
 
-      for {entry, resolution, detail} <- resolved do
-        with {:error, reason} <-
-               Journal.resolve(entry["group_id"], resolution, detail, state.journal) do
-          Logger.warning(
-            "[Broker.Executor] resolution of #{entry["group_id"]} not journaled: " <>
-              inspect(reason, structs: false)
-          )
-        end
-      end
+      Enum.each(resolved, &journal_resolution(state.journal, &1))
 
       {:ok,
        Enum.map(resolved, fn {entry, resolution, _detail} ->
          %{group_id: entry["group_id"], intent_id: entry["intent_id"], resolution: resolution}
        end)}
+    end
+  end
+
+  defp journal_resolution(journal, {entry, resolution, detail}) do
+    with {:error, reason} <- Journal.resolve(entry["group_id"], resolution, detail, journal) do
+      Logger.warning(
+        "[Broker.Executor] resolution of #{entry["group_id"]} not journaled: " <>
+          inspect(collapse(reason), structs: false)
+      )
     end
   end
 
@@ -1420,12 +1062,7 @@ defmodule Raxol.Broker.Executor do
         by_ref = orders |> Enum.filter(&is_map/1) |> Map.new(&{order_ref(&1), &1})
         now = now(state.clock)
 
-        Enum.flat_map(entries, fn entry ->
-          case Map.fetch(by_ref, Place.ref_id(entry["intent_id"])) do
-            {:ok, order} -> [{entry, "placed", order_detail(order)}]
-            :error -> if absent?(state, entry, now), do: [{entry, "absent", %{}}], else: []
-          end
-        end)
+        Enum.flat_map(entries, &resolve_order(state, &1, by_ref, now))
 
       {:error, reason} ->
         Logger.warning(
@@ -1434,6 +1071,13 @@ defmodule Raxol.Broker.Executor do
         )
 
         []
+    end
+  end
+
+  defp resolve_order(state, entry, by_ref, now) do
+    case Map.fetch(by_ref, Place.ref_id(entry["intent_id"])) do
+      {:ok, order} -> [{entry, "placed", order_detail(order)}]
+      :error -> if absent?(state, entry, now), do: [{entry, "absent", %{}}], else: []
     end
   end
 
@@ -1525,48 +1169,51 @@ defmodule Raxol.Broker.Executor do
   # every cancel and decline gets its own group (no review tool, ALLOW by
   # policy), then `Place.run_many/3` sends them all at once under `bound`.
   defp halt_orders_now(state, bound) do
-    with :ok <- port_up(state) do
-      kill = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
-      account = %{"account_number" => state.account}
-
-      orders =
-        listings(state, bound, ["orders", "results"], "order_id", fn ->
-          for s <- @open_states,
-              do:
-                {"get_equity_orders",
-                 Map.merge(account, %{"agent_initiated" => true, "state" => s})}
-        end)
-
-      approvals =
-        listings(state, bound, ["approvals", "results"], "approval_id", fn ->
-          [{"get_trade_approvals", account}]
-        end)
-
-      intents =
-        halt_intents(orders, &Intent.cancel(&1, provenance: :human, id: "cancel-#{&1}-#{kill}")) ++
-          halt_intents(
-            approvals,
-            &Intent.decline(&1, provenance: :human, id: "decline-#{&1}-#{kill}")
-          )
-
-      {ready, refused} =
-        intents
-        |> Enum.map(&open_unreviewed(state, &1))
-        |> Enum.split_with(&match?({:ok, _item}, &1))
-
-      sent = Place.run_many(Enum.map(ready, &elem(&1, 1)), send_env(state), bound)
-      intent_of = Map.new(ready, fn {:ok, {_receipt, intent, group_id}} -> {group_id, intent} end)
-
-      results =
-        Enum.map(sent, fn {group_id, outcome} ->
-          halt_result(Map.fetch!(intent_of, group_id), group_id, outcome)
-        end) ++
-          Enum.map(refused, fn {:error, intent, reason} -> halt_result(intent, nil, reason) end)
-
-      {:reply, {:ok, %{orders: orders, approvals: approvals, results: results}}, state}
-    else
+    case port_up(state) do
+      :ok -> halt_ready_orders(state, bound)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
+  end
+
+  defp halt_ready_orders(state, bound) do
+    kill = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
+    account = %{"account_number" => state.account}
+
+    orders =
+      listings(state, bound, ["orders", "results"], "order_id", fn ->
+        for s <- @open_states,
+            do:
+              {"get_equity_orders",
+               Map.merge(account, %{"agent_initiated" => true, "state" => s})}
+      end)
+
+    approvals =
+      listings(state, bound, ["approvals", "results"], "approval_id", fn ->
+        [{"get_trade_approvals", account}]
+      end)
+
+    intents =
+      halt_intents(orders, &Intent.cancel(&1, provenance: :human, id: "cancel-#{&1}-#{kill}")) ++
+        halt_intents(
+          approvals,
+          &Intent.decline(&1, provenance: :human, id: "decline-#{&1}-#{kill}")
+        )
+
+    {ready, refused} =
+      intents
+      |> Enum.map(&open_unreviewed(state, &1))
+      |> Enum.split_with(&match?({:ok, _item}, &1))
+
+    sent = Place.run_many(Enum.map(ready, &elem(&1, 1)), send_env(state), bound)
+    intent_of = Map.new(ready, fn {:ok, {_receipt, intent, group_id}} -> {group_id, intent} end)
+
+    results =
+      Enum.map(sent, fn {group_id, outcome} ->
+        halt_result(Map.fetch!(intent_of, group_id), group_id, outcome)
+      end) ++
+        Enum.map(refused, fn {:error, intent, reason} -> halt_result(intent, nil, reason) end)
+
+    {:reply, {:ok, %{orders: orders, approvals: approvals, results: results}}, state}
   end
 
   defp listings(state, bound, keys, id_key, calls) do
@@ -1614,7 +1261,7 @@ defmodule Raxol.Broker.Executor do
          {:ok, response, []} <- Review.run(nil, %{}, intent, state.account, state.review_timeout),
          :ok <- append(state, group_id, {:review, response}),
          :ok <- append(state, group_id, {:verdict, :post_review, verdict}) do
-      {:ok, {ReviewReceipt.issue(state.key, intent, group_id), intent, group_id}}
+      {:ok, {ReviewReceipt.issue(Secret.reveal(state.key), intent, group_id), intent, group_id}}
     else
       {:ok, group_id} when is_binary(group_id) -> {:error, intent, {:duplicate, group_id}}
       {:error, reason} -> {:error, intent, reason}
@@ -1632,7 +1279,8 @@ defmodule Raxol.Broker.Executor do
       journal: state.journal,
       account: state.account,
       timeout: state.place_timeout,
-      customer_approval_required: false
+      customer_approval_required: false,
+      key: state.key
     }
   end
 
@@ -1673,7 +1321,7 @@ defmodule Raxol.Broker.Executor do
   end
 
   # The clock is caller code, so it runs in a task: never in this process,
-  # where it would hold the executor's identity and receipt key. Its result
+  # where it would hold the executor's identity and journal claim. Its result
   # is rebuilt by pattern matching before any Calendar function sees it.
   defp now(clock) do
     task = Task.async(clock)

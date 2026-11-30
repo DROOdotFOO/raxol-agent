@@ -38,6 +38,22 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
 
   defp runners(sup), do: :"#{sup}.Runners"
 
+  # A registry is a supervisor of its partitions, which own the entries.
+  defp suspend_registry(sup) do
+    for {_id, pid, :worker, _modules} <-
+          Supervisor.which_children(Strategy.Supervisor.registry(sup)) do
+      :ok = :sys.suspend(pid)
+      pid
+    end
+  end
+
+  defp resume(pid), do: if(Process.alive?(pid), do: :sys.resume(pid))
+
+  defp registry_entries(sup) do
+    registry = Strategy.Supervisor.registry(sup)
+    Registry.select(registry, [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", {{:"$2", :"$3"}}}}]}])
+  end
+
   defp arm!(ctx), do: :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
 
   test "a fresh install journals intents as dry run and the Fake sees no place until armed",
@@ -116,12 +132,53 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
     assert id == intent.id
   end
 
+  test "a journal error logs its shape and prevents executor dispatch", ctx do
+    sync(ctx.runner)
+
+    :sys.replace_state(ctx.journal, fn state ->
+      %{state | status: {:error, {:write_failed, %{token: "runner-secret"}}}}
+    end)
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        quote!(ctx.runner, "10.00")
+        quote!(ctx.runner, "9.80")
+        sync(ctx.runner)
+      end)
+
+    assert log =~
+             "intent not journaled, not sent: {:journal_unavailable, {:write_failed, :error}}"
+
+    refute log =~ "runner-secret"
+    assert Fake.calls(ctx.fake, "place_") == []
+  end
+
   test "stop ends the runner and restore does not bring it back", ctx do
     assert :ok = Strategy.Supervisor.stop("dip_buy-F", ctx.opts)
     assert Strategy.Supervisor.running(ctx.sup) == []
     assert :ok = Strategy.Supervisor.restore(ctx.opts)
     assert Strategy.Supervisor.running(ctx.sup) == []
     assert {:ok, []} = Strategy.Supervisor.list(ctx.opts)
+  end
+
+  # The registry drops a stopped runner's entry only when its partition
+  # handles the runner's EXIT, after `terminate_child/2` has returned. With
+  # the partitions suspended, that entry is certain to be still there.
+  test "a stopped runner is not running, even before the registry drops its entry", ctx do
+    partitions = suspend_registry(ctx.sup)
+    on_exit(fn -> Enum.each(partitions, &resume/1) end)
+
+    assert :ok = Strategy.Supervisor.stop_all(ctx.opts)
+    refute Process.alive?(ctx.runner)
+    stale = ctx.runner
+    assert [{"dip_buy-F", {^stale, _info}}] = registry_entries(ctx.sup)
+
+    assert Strategy.Supervisor.running(ctx.sup) == []
+    assert {:ok, [%{id: "dip_buy-F", status: :stopped}]} = Strategy.Supervisor.list(ctx.opts)
+
+    assert :ok = Strategy.Supervisor.restore(ctx.opts)
+    assert [{runner, %{id: "dip_buy-F"}}] = Strategy.Supervisor.running(ctx.sup)
+    assert runner != ctx.runner
   end
 
   test "restore starts every added strategy that is not running", ctx do
@@ -141,6 +198,34 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
   test "an id already added is refused", ctx do
     {:ok, spec} = Strategy.spec("dip_buy", %{"symbol" => "F", "usd" => "5"})
     assert {:error, {:already_added, "dip_buy-F"}} = Strategy.Supervisor.add(spec, ctx.opts)
+  end
+
+  test "concurrent adds for one id keep the journal and runner on the winning spec", ctx do
+    tasks =
+      for budget <- ["5", "10", "15", "20"] do
+        {:ok, spec} =
+          Strategy.spec("dip_buy", %{"symbol" => "AAPL", "usd" => budget}, "shared")
+
+        Task.async(fn ->
+          receive do: (:add -> {budget, Strategy.Supervisor.add(spec, ctx.opts)})
+        end)
+      end
+
+    Enum.each(tasks, &send(&1.pid, :add))
+    {winners, refusals} = Enum.split_with(Task.await_many(tasks), &match?({_, :ok}, &1))
+    assert [{budget, :ok}] = winners
+    assert Enum.all?(refusals, &match?({_, {:error, {:already_added, "shared"}}}, &1))
+    assert {:ok, strategies} = Strategy.Supervisor.list(ctx.opts)
+
+    assert %{status: :running, params: %{"usd" => ^budget}} =
+             Enum.find(strategies, &(&1.id == "shared"))
+
+    adds =
+      for %{"type" => "strategy", "strategy_id" => "shared", "action" => "add"} = record <-
+            Broker.records(ctx.path),
+          do: record
+
+    assert [%{"spec" => %{"params" => %{"usd" => ^budget}}}] = adds
   end
 
   test "stop terminates a runner blocked in the executor", ctx do
