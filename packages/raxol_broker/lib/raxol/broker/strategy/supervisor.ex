@@ -155,6 +155,12 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   `[{pid, info}]` for each running runner, read from the registry (no runner
   is called); `[]` when the supervisor is not running. `info` is what the
   runner registered: `%{id, strategy, params, symbols, status}`.
+
+  A runner that has exited is left out. The registry drops its entry only
+  when its partition handles the runner's exit, which can be after
+  `stop/2` or `stop_all/1` has returned, so `list/1` would report a stopped
+  strategy as running and `restore/1` would leave it down. Registering a new
+  runner for that id already treats the dead one as gone.
   """
   @spec running(GenServer.server()) :: [{pid(), map()}]
   def running(sup \\ __MODULE__) do
@@ -163,6 +169,7 @@ defmodule Raxol.Broker.Strategy.Supervisor do
     if Process.whereis(registry) do
       registry
       |> Registry.select([{{:_, :"$1", :"$2"}, [], [{{:"$1", :"$2"}}]}])
+      |> Enum.filter(fn {pid, _info} -> Process.alive?(pid) end)
       |> Enum.sort_by(fn {_pid, info} -> info.id end)
     else
       []
