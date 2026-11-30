@@ -129,6 +129,24 @@ defmodule Raxol.Earn.Test.AnvilHarness do
     %{address: addr, private_key: Base.decode16!(key_hex, case: :mixed)}
   end
 
+  @doc """
+  Start a fresh, unseeded `Raxol.Earn.Wallet.NonceServer` under the test
+  supervisor and return its name, for exactly one wallet's adapter.
+
+  `Raxol.Earn.ProviderAdapter.JSONRPC` serializes nonces through one server per
+  wallet address and defaults to the application-wide instance. Fork suites
+  sign from several wallets, each suite on its own fork, so sharing that
+  instance hands one wallet's next nonce to another: the transaction then sits
+  pending (`:timeout`) or is rejected as "nonce too low". Unseeded, the server
+  reads the wallet's pending nonce from the fork on first use.
+  """
+  @spec nonce_server!() :: atom()
+  def nonce_server! do
+    name = Module.concat(__MODULE__, "Nonces#{System.unique_integer([:positive])}")
+    ExUnit.Callbacks.start_supervised!({Raxol.Earn.Wallet.NonceServer, name: name}, id: name)
+    name
+  end
+
   @doc "Set the on-fork balance for `address` in wei (hex-encoded)."
   @spec anvil_set_balance(String.t(), String.t(), non_neg_integer()) :: :ok
   def anvil_set_balance(rpc, address, wei) do
@@ -181,11 +199,11 @@ defmodule Raxol.Earn.Test.AnvilHarness do
   def assert_tx_success!(rpc, tx_hash) do
     {status, 0} = cast(["receipt", tx_hash, "status", "--rpc-url", rpc])
 
-    # `cast receipt <tx> status` prints e.g. "1 (success)" / "0 (failure)"; the
-    # leading token is the raw status.
+    # `cast receipt <tx> status` prints "1 (success)" / "0 (failure)" before
+    # Foundry 1.10 and "true" / "false" from it on; the leading token decides.
     leading = status |> String.trim() |> String.split() |> List.first()
 
-    if leading in ["1", "0x1"] do
+    if leading in ["1", "0x1", "true"] do
       :ok
     else
       ExUnit.Assertions.flunk("tx #{tx_hash} reverted (status #{status})")

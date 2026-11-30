@@ -48,6 +48,10 @@ defmodule Raxol.Web3.Tables do
   @breakers {__MODULE__, :breakers}
   @origins {__MODULE__, :origins}
   @cache {__MODULE__, :cache}
+  @misconfigured {__MODULE__, :misconfigured}
+  @scope_key {__MODULE__, :scope_key}
+  # The derivation label for the scope key, distinct from every cursor MAC input.
+  @scope_label "raxol_web3.scope.v1"
 
   @cursor_key_bytes 32
 
@@ -88,6 +92,16 @@ defmodule Raxol.Web3.Tables do
   def cache, do: :persistent_term.get(@cache)
 
   @doc """
+  The sources found misconfigured: a hash of the handle -> when the operator
+  was last warned, in monotonic milliseconds. `Raxol.Web3.Router` writes it,
+  so a warning repeats at most once an hour and `Raxol.Web3.Router.coverage/2`
+  can leave the source out. A reconfigured source is a new handle with a new
+  hash, so an entry never needs clearing.
+  """
+  @spec misconfigured() :: :ets.table()
+  def misconfigured, do: :persistent_term.get(@misconfigured)
+
+  @doc """
   The key cursors are signed with.
 
   Random per boot when `config :raxol_web3, :cursor_key` is absent. Random is
@@ -104,6 +118,13 @@ defmodule Raxol.Web3.Tables do
   """
   @spec cursor_key() :: binary()
   def cursor_key, do: GenServer.call(__MODULE__, :cursor_key)
+
+  @doc """
+  The key `Raxol.Web3.Scope` HMACs under: derived from the cursor key, unable
+  to sign a cursor, and read from `:persistent_term`. See `init/1`.
+  """
+  @spec scope_key() :: binary()
+  def scope_key, do: :persistent_term.get(@scope_key)
 
   @impl GenServer
   def init(_opts) do
@@ -146,8 +167,23 @@ defmodule Raxol.Web3.Tables do
     # cursor signed or verified, against an HTTP round-trip on either side of
     # it; the lock-free `:persistent_term` read the tables keep is the right
     # trade for an id that is not a credential and the wrong one for this.
+    :persistent_term.put(
+      @misconfigured,
+      :ets.new(:raxol_web3_misconfigured, [:set, :public, read_concurrency: true])
+    )
+
     secrets = :ets.new(:raxol_web3_secrets, [:set, :private])
     :ets.insert(secrets, {:cursor_key, cursor_key})
+
+    # The scope key IS a persistent term, and that is a different trade from
+    # the cursor key's. It is derived from the cursor key under its own label,
+    # so it cannot sign or verify a cursor; all it can do is recompute a
+    # `Raxol.Web3.Scope`, which only matters to someone guessing a URL secret
+    # offline from a scope they were handed. Code in this VM that could read
+    # the term can already read every handle's URL, so the term protects
+    # against the same outsider the HMAC does, and it makes a scope a lock-free
+    # computation on the request path rather than a message to this process.
+    :persistent_term.put(@scope_key, :crypto.mac(:hmac, :sha256, cursor_key, @scope_label))
 
     {:ok, %{secrets: secrets}}
   end
