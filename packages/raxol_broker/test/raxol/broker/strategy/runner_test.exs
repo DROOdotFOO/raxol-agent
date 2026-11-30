@@ -38,6 +38,22 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
 
   defp runners(sup), do: :"#{sup}.Runners"
 
+  # A registry is a supervisor of its partitions, which own the entries.
+  defp suspend_registry(sup) do
+    for {_id, pid, :worker, _modules} <-
+          Supervisor.which_children(Strategy.Supervisor.registry(sup)) do
+      :ok = :sys.suspend(pid)
+      pid
+    end
+  end
+
+  defp resume(pid), do: if(Process.alive?(pid), do: :sys.resume(pid))
+
+  defp registry_entries(sup) do
+    registry = Strategy.Supervisor.registry(sup)
+    Registry.select(registry, [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", {{:"$2", :"$3"}}}}]}])
+  end
+
   test "an emitted intent is journaled before the executor opens its group", ctx do
     quote!(ctx.runner, "10.00")
     quote!(ctx.runner, "9.80")
@@ -114,6 +130,26 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
     assert :ok = Strategy.Supervisor.restore(ctx.opts)
     assert Strategy.Supervisor.running(ctx.sup) == []
     assert {:ok, []} = Strategy.Supervisor.list(ctx.opts)
+  end
+
+  # The registry drops a stopped runner's entry only when its partition
+  # handles the runner's EXIT, after `terminate_child/2` has returned. With
+  # the partitions suspended, that entry is certain to be still there.
+  test "a stopped runner is not running, even before the registry drops its entry", ctx do
+    partitions = suspend_registry(ctx.sup)
+    on_exit(fn -> Enum.each(partitions, &resume/1) end)
+
+    assert :ok = Strategy.Supervisor.stop_all(ctx.opts)
+    refute Process.alive?(ctx.runner)
+    stale = ctx.runner
+    assert [{"dip_buy-F", {^stale, _info}}] = registry_entries(ctx.sup)
+
+    assert Strategy.Supervisor.running(ctx.sup) == []
+    assert {:ok, [%{id: "dip_buy-F", status: :stopped}]} = Strategy.Supervisor.list(ctx.opts)
+
+    assert :ok = Strategy.Supervisor.restore(ctx.opts)
+    assert [{runner, %{id: "dip_buy-F"}}] = Strategy.Supervisor.running(ctx.sup)
+    assert runner != ctx.runner
   end
 
   test "restore starts every added strategy that is not running", ctx do
