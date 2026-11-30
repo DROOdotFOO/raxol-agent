@@ -54,6 +54,7 @@ defmodule Raxol.Agent do
       Hooks intercept command execution with pre/post semantics.
       Return `[]` to disable hooks (default).
       """
+      @spec command_hooks() :: [module()]
       def command_hooks, do: []
 
       @doc """
@@ -65,6 +66,7 @@ defmodule Raxol.Agent do
       `Raxol.Agent.SandboxHook` prepended automatically to the
       `command_hooks/0` chain.
       """
+      @spec sandbox() :: [Raxol.Agent.Sandbox.t()]
       def sandbox, do: []
 
       @doc """
@@ -77,6 +79,7 @@ defmodule Raxol.Agent do
       when invoking a Strategy or `Raxol.Agent.Stream`. Defaults to `nil`
       (skills disabled).
       """
+      @spec skills_provider() :: module() | nil
       def skills_provider, do: nil
 
       @doc """
@@ -87,9 +90,8 @@ defmodule Raxol.Agent do
       Defaults to the skill actions when `skills_provider/0` is set, otherwise
       `[]`.
       """
-      def available_actions do
-        if skills_provider(), do: Raxol.Agent.Actions.Skills.actions(), else: []
-      end
+      @spec available_actions() :: [module()]
+      def available_actions, do: Raxol.Agent.__default_actions__(skills_provider())
 
       defoverridable init: 1,
                      update: 2,
@@ -106,12 +108,15 @@ defmodule Raxol.Agent do
                      available_actions: 0
 
       @doc false
+      @spec async((Directive.Async.sender() -> any())) :: Directive.Async.t()
       def async(fun), do: Directive.async(fun)
 
       @doc false
+      @spec shell(String.t(), keyword()) :: Directive.Shell.t()
       def shell(command, opts \\ []), do: Directive.shell(command, opts)
 
       @doc false
+      @spec send_agent(term(), term()) :: Directive.SendAgent.t()
       def send_agent(target, message), do: Directive.send_agent(target, message)
 
       @doc "Run an action synchronously. Returns `{:ok, result}` or `{:error, reason}`."
@@ -154,8 +159,6 @@ defmodule Raxol.Agent do
     end
   end
 
-  # --- Module-level helpers (callable without `use Raxol.Agent`) ----------
-
   @doc """
   Return the effective hook chain for `agent_module`: prepends
   `Raxol.Agent.SandboxHook` to `agent_module.command_hooks/0` when
@@ -177,6 +180,16 @@ defmodule Raxol.Agent do
       [] -> base
       _list -> [Raxol.Agent.SandboxHook | base]
     end
+  end
+
+  # The default `available_actions/0` branches here, not inside `__using__`:
+  # compiled into the caller, the branch sees the default `skills_provider/0`
+  # return `nil`, and the type checker flags the other clause as unreachable
+  # in every agent that keeps the default.
+  @doc false
+  @spec __default_actions__(module() | nil) :: [module()]
+  def __default_actions__(provider) do
+    if provider, do: Raxol.Agent.Actions.Skills.actions(), else: []
   end
 
   defp safe_call(module, fun, args, default) do
