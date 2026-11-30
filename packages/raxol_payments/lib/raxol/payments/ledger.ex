@@ -44,8 +44,6 @@ defmodule Raxol.Payments.Ledger do
           metadata: map()
         }
 
-  # -- Public API --
-
   @doc """
   Record a completed payment.
   """
@@ -304,8 +302,6 @@ defmodule Raxol.Payments.Ledger do
     end
   end
 
-  # -- BaseManager callbacks --
-
   @impl Raxol.Core.Behaviours.BaseManager
   def init_manager(opts) do
     table_name = Keyword.get(opts, :table_name, :raxol_payments_ledger)
@@ -508,8 +504,6 @@ defmodule Raxol.Payments.Ledger do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
-
-  # -- Private --
 
   defp pending_reservation(table, agent_id, ref) do
     table
