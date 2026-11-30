@@ -401,8 +401,10 @@ jobs:
             --latest="$latest"
 
   # Read-only proof that the release is immutable and that the latest pointer
-  # names the highest published raxol-cli-v*. It fails red, without blocking
-  # the channel mirror, when the repository's immutable releases setting is off.
+  # names the highest published raxol-cli-v*. It fails red when the
+  # repository's immutable releases setting is off. raxol.io's
+  # /releases/latest.json, which scripts/install.sh reads, proxies the same
+  # releases/latest/download/raxol-cli-manifest.json this job checks.
   verify:
     name: verify immutable release
     needs: release
@@ -444,45 +446,3 @@ jobs:
             echo "::error::$manifest_url names $manifest_tag, not $highest"
             exit 1
           }
-
-  # Transitional mirror for raxol.io, which still proxies the channel's
-  # latest.json. raxol-cli-channel predates immutable releases, so it stays
-  # mutable: GitHub applies immutability only to releases published after the
-  # setting is on. It is never recreated here, because a new one would be
-  # immutable and refuse the next upload. Retire it once raxol.io reads
-  # releases/latest/download/raxol-cli-manifest.json.
-  channel:
-    name: mirror latest manifest to raxol-cli-channel
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Mirror latest manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          mkdir channel
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern raxol-cli-manifest.json \
-            --dir channel
-          mv channel/raxol-cli-manifest.json channel/latest.json
-
-          gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" >/dev/null || {
-            echo "::error::raxol-cli-channel is missing; a recreated channel would be immutable, so point raxol.io at releases/latest/download/raxol-cli-manifest.json instead"
-            exit 1
-          }
-
-          gh release upload raxol-cli-channel channel/latest.json \
-            --repo "$GITHUB_REPOSITORY" \
-            --clobber
-
-          notes="Mutable copy of the latest raxol-cli-v* release's raxol-cli-manifest.json, kept while raxol.io moves to releases/latest/download/raxol-cli-manifest.json. raxol-cli-v* releases published after the repository's immutable releases setting went on are immutable; gh release view <tag> --json isImmutable says which. 0.3.0 and 0.4.0 are not."
-          current="$(gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" --json body --jq '.body')"
-          if [[ "$current" != "$notes" ]]; then
-            gh release edit raxol-cli-channel --repo "$GITHUB_REPOSITORY" --notes "$notes"
-          fi
