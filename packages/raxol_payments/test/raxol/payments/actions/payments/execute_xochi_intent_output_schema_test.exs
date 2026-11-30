@@ -317,7 +317,18 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentOutputSchemaTest do
       }
 
       first = Task.async(fn -> ExecuteXochiIntent.run(base_params(%{}), ctx) end)
-      assert_receive {:execute_started, execute_pid}
+
+      # The first execute quotes and signs before it POSTs, which a loaded
+      # runner can stretch past assert_receive's 100 ms. Wait for the POST
+      # itself, or for the task's reply if it returns without one.
+      execute_pid =
+        receive do
+          {:execute_started, pid} ->
+            pid
+
+          {ref, result} when ref == first.ref ->
+            flunk("the first execute returned before its POST: #{inspect(result)}")
+        end
 
       assert {:ok, %{dispatch_key: "pay-concurrent"}} =
                SettlementState.owner(

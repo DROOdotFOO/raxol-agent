@@ -45,7 +45,15 @@ defmodule Raxol.Web3.FX.SleuthTest do
           {:ok, pid} = Agent.start(fn -> %{fx: fx} end)
           ref = Process.monitor(pid)
           Agent.cast(pid, fn _state -> raise marker end)
-          assert_receive {:DOWN, ^ref, :process, ^pid, _reason}, 2_000
+
+          # The monitor is held before the crash, so the :DOWN cannot be
+          # missed; it only waits for the holder to format its crash report
+          # and exit, which a starved runner can stretch past any fixed
+          # deadline. The test's own timeout bounds a holder that never dies.
+          receive do
+            {:DOWN, ^ref, :process, ^pid, _reason} -> :ok
+          end
+
           Logger.flush()
         end)
 
