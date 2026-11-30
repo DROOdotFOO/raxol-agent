@@ -296,8 +296,9 @@ A person answers an ASK later with `approve(executor, token, "name")`,
   `{:error, {:context, {:invalid_clock, _}}}` with no group and no order.
   Terms from other processes (messages, exit reasons, call arguments) are
   only ever inspected with `structs: false`, which a structure test
-  enforces for the executor and journal modules. The receipt key enters
-  the executor's process dictionary only after its claim succeeds.
+  enforces for the executor and journal modules. The executor keeps the
+  receipt key in a redacted `Raxol.Agent.Secret` in its state after it
+  claims the journal.
 * **Bounded timeouts.** `:review_timeout`, `:place_timeout` and
   `:reconnect_ms` must be integers in 1..4_294_000_000 ms, which leaves
   headroom under the VM's timer limit; anything else refuses start with
