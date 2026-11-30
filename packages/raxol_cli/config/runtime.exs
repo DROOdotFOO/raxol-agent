@@ -7,9 +7,10 @@ if config_env() == :prod do
   config :logger, level: :warning
 end
 
-# `raxol mcp`. The release starts every application before `Raxol.CLI.main/1`
-# sees its arguments, and this file runs after kernel and before all of them,
-# so this is the one place that decides how `raxol mcp` boots. It fires on
+# `raxol mcp`. Every application starts before `Raxol.CLI.main/1` sees its
+# arguments (`Raxol.CLI.Application`), and this file runs after kernel and
+# before all of them, so this is the one place that decides how `raxol mcp`
+# boots. It fires on
 # `RAXOL_MODE=mcp` (the plugin's env sets it), or in the Burrito binary when
 # the plain arguments, past the npm launcher's `--no-halt --`, start with
 # `mcp`. Outside Burrito the plain arguments are Mix's or `erl`'s, not ours.

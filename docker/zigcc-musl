@@ -1,0 +1,73 @@
+#!/bin/sh
+# Linker for raxol_payments' Rust NIFs (ex_keccak, ex_secp256k1) on Linux:
+# `zig cc` against zig's own musl and libunwind. Burrito's Linux ERTS runs on
+# musl, and a Rust cdylib linked the usual way for musl needs libgcc_s.so.1,
+# which a glibc host only has in a glibc build that musl cannot load
+# (rust-lang/rust#82521). Linked here, a NIF needs musl's libc.so alone and
+# carries its unwinder statically. ex_ratatui hit the same wall on Burrito's
+# Linux payload and fixed it another way (mcass19/ex_ratatui#86).
+#
+# ZIG_TARGET is x86_64-linux-musl or aarch64-linux-musl.
+#
+# rustc asks for -Wl,--fix-cortex-a53-843419 on aarch64, and zig cc's front
+# end rejects that flag. LLD itself knows it, so on that target this links
+# with zig cc as usual (-v prints the ld.lld line it ran) and then reruns that
+# line through `zig ld.lld` with the fix. RAXOL_ERRATUM_LOG, when set, gets
+# one line per link saying whether the fix changed the output.
+set -eu
+
+erratum=no
+for arg in "$@"; do
+  shift
+  if [ "$arg" = "-Wl,--fix-cortex-a53-843419" ]; then
+    erratum=yes
+    continue
+  fi
+  set -- "$@" "$arg"
+done
+
+if [ "$erratum" = no ]; then
+  exec zig cc -target "$ZIG_TARGET" "$@"
+fi
+
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out="$arg"
+  fi
+  prev="$arg"
+done
+if [ -z "$out" ]; then
+  echo "zigcc-musl: no -o in the link" >&2
+  exit 1
+fi
+
+log="$(mktemp)"
+trap 'rm -f "$log" "$log.plain"' EXIT
+if ! zig cc -target "$ZIG_TARGET" -v "$@" 2>"$log"; then
+  cat "$log" >&2
+  exit 1
+fi
+
+# The final link is the last ld.lld line that writes our output.
+line="$(grep "^ld.lld .* -o $out " "$log" | tail -n 1)"
+if [ -z "$line" ]; then
+  cat "$log" >&2
+  echo "zigcc-musl: no ld.lld line writes $out" >&2
+  exit 1
+fi
+
+cp "$out" "$log.plain"
+# Word splitting is the point: zig prints the arguments space-separated, and
+# the build paths hold no spaces.
+# shellcheck disable=SC2086
+zig ld.lld ${line#ld.lld } --fix-cortex-a53-843419
+
+if [ -n "${RAXOL_ERRATUM_LOG:-}" ]; then
+  if cmp -s "$out" "$log.plain"; then
+    printf '%s: erratum 843419 fix changed nothing\n' "$out" >> "$RAXOL_ERRATUM_LOG"
+  else
+    printf '%s: erratum 843419 fix patched the output\n' "$out" >> "$RAXOL_ERRATUM_LOG"
+  fi
+fi

@@ -11,14 +11,21 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
   - `--port` (integer, default 4002)
   - `--amount` (integer atomic units, default 10000 = $0.01 USDC)
   - `--pay-to` (hex address, default deterministic dev address)
-  - `--asset` (hex address, default deterministic dev asset)
+  - `--asset` (hex address, default USDC on `--network`; a network with no
+    USDC the x402 client signs for stops here and asks for `--asset`)
   - `--network` (CAIP-2, default `eip155:8453` / Base)
+
+  Rehearse with a throwaway key: on Base mainnet a client signs a real USDC
+  transfer authorization. `Raxol.Payments.EchoServer` shows the testnet path.
 
   The server runs until you `Ctrl-C` it. Hit `GET /health` for a liveness
   ping; any other path triggers the 402 -> 200 dance.
   """
 
   use Mix.Task
+
+  alias Raxol.Payments.EIP712
+  alias Raxol.Payments.Xochi.Schemas
 
   @impl true
   def run(argv) do
@@ -38,9 +45,10 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
     server_opts =
       opts
       |> Keyword.take([:port, :amount, :pay_to, :asset, :network])
-      |> Keyword.update(:pay_to, nil, &normalize_address/1)
-      |> Keyword.update(:asset, nil, &normalize_address/1)
+      |> Keyword.update(:pay_to, nil, &with_0x/1)
+      |> Keyword.update(:asset, nil, &with_0x/1)
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+      |> Keyword.put_new_lazy(:asset, fn -> default_asset!(opts[:network]) end)
 
     case Raxol.Payments.EchoServer.start_link(server_opts) do
       {:ok, _pid} ->
@@ -53,7 +61,29 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
     end
   end
 
-  defp normalize_address(nil), do: nil
-  defp normalize_address("0x" <> _ = addr), do: addr
-  defp normalize_address(addr) when is_binary(addr), do: "0x" <> addr
+  # `EchoServer.default_asset/1`'s message is for an Elixir caller and names
+  # the `:asset` option; someone at a shell typed flags, so this names the flag.
+  defp default_asset!(network) do
+    case Raxol.Payments.EchoServer.default_asset(network) do
+      {:ok, asset} ->
+        asset
+
+      {:error, _message} ->
+        Mix.raise(
+          "no USDC the x402 client signs for is registered on #{network || "the default network"}; " <>
+            "pass the asset contract with --asset"
+        )
+    end
+  end
+
+  defp with_0x(nil), do: nil
+
+  defp with_0x(addr) when is_binary(addr) do
+    address = "0x" <> EIP712.normalize_address(addr)
+
+    case Schemas.validate_eth_address(address) do
+      :ok -> address
+      {:error, :invalid_address} -> Mix.raise("not an EVM address: #{inspect(addr)}")
+    end
+  end
 end
