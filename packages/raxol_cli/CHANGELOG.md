@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.2 - 2026-11-30
 
 Built on raxol 2.9.2: the lock moves `raxol`, `raxol_core`, `raxol_mcp` and
 `raxol_terminal` to 2.9.2, and `raxol_liveview`, `raxol_plugin` and
