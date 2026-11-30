@@ -21,8 +21,9 @@ defmodule Raxol.CLI.MCP do
 
   ## Boot
 
-  The release starts every application before `Raxol.CLI.main/1` runs, so
-  how `raxol mcp` boots is decided earlier, by the one predicate in
+  Every application starts before `Raxol.CLI.main/1` runs
+  (`Raxol.CLI.Application`), so how `raxol mcp` boots is decided earlier,
+  by the one predicate in
   `config/runtime.exs` (`RAXOL_MODE=mcp`, or the Burrito binary run as
   `raxol mcp`). It starts `:raxol` in `:mcp` mode with the two authorizers
   below, reports this binary's
@@ -35,12 +36,27 @@ defmodule Raxol.CLI.MCP do
 
   ## Wire
 
-  stdout carries JSON-RPC and nothing else. The transport reads and writes
-  the `user` device (not a `{:fd, 0, 1}` port, which loses stdin that arrives
-  before it opens under `-noshell`). Logs go to stderr from the moment
-  `:logger` starts; between kernel start and then, kernel's own default
-  handler still writes to standard_io (nothing logs there in practice, and
-  vm.args cannot carry the handler map that would move it).
+  stdout carries JSON-RPC and nothing else. The transport writes the `user`
+  device and, given it, reads stdin through a `{:fd, 0, 1}` port in bounded
+  pieces (`Raxol.MCP.Transport.Stdio`), refusing a line over 8_000_000 bytes.
+  Logs go to stderr from the moment `:logger` starts; between kernel start
+  and then, kernel's own default handler still writes to standard_io (nothing
+  logs there in practice, and vm.args cannot carry the handler map that would
+  move it).
+
+  Opening that port takes fd 0 from the runtime's tty reader, and on macOS
+  the runtime logs it as an `[error]` ("... stealing control of fd=0 from
+  resource prim_tty:tty ..."). It is expected (the transport's docs say so),
+  but an MCP client shows server stderr, and a red error on every start reads
+  as breakage, so `serve/1` installs a primary logger filter,
+  `drop_fd0_takeover/2`, that drops exactly that message and nothing else.
+
+  ## Launcher killed
+
+  Burrito's launcher forwards no signal, so a client that kills only the
+  launcher (`Popen.terminate()`) would leave this VM serving a closed
+  client. `Raxol.Agent.ClientProtocol.ParentWatch`, as under `raxol acp`,
+  stops the VM with `System.stop(0)` once its parent changes.
 
   ## End of input
 
@@ -51,12 +67,18 @@ defmodule Raxol.CLI.MCP do
   returns 0, which the release turns into `System.halt(0)`.
   """
 
+  alias Raxol.Agent.ClientProtocol.ParentWatch
   alias Raxol.Agent.Journal.FileStore.Writer
   alias Raxol.MCP.Transport.Stdio
+
+  require Logger
 
   @switches [expect_version: :string, no_derived: :boolean, bench_dump: :string]
 
   @listing_methods ~w(tools/list resources/list prompts/list)
+
+  @fd0_filter :raxol_mcp_fd0_takeover
+  @fd0_takeover "stealing control of fd=0 from resource prim_tty"
 
   @journal_flush_ms 500
   @bench_dump_ms 500
@@ -205,10 +227,50 @@ defmodule Raxol.CLI.MCP do
     # The transport is linked; trapping turns its crash into the DOWN below
     # and an exit code, instead of a crash of the release's start.
     Process.flag(:trap_exit, true)
+    :ok = watch_parent()
+    :ok = filter_fd0_takeover()
 
     case Stdio.start_link(server: Raxol.MCP.Server, io_device: :user, output_device: :user) do
       {:ok, transport} -> await(transport, opts)
       {:error, reason} -> refuse(1, "the stdio transport did not start: #{inspect(reason)}")
+    end
+  end
+
+  defp filter_fd0_takeover do
+    case :logger.add_primary_filter(@fd0_filter, {&__MODULE__.drop_fd0_takeover/2, []}) do
+      :ok -> :ok
+      {:error, {:already_exist, @fd0_filter}} -> :ok
+    end
+  end
+
+  @doc false
+  # A primary logger filter: `:stop` for the runtime's one error about the
+  # transport's port taking fd 0 from `prim_tty`, `:ignore` for every other
+  # event. The runtime logs it as `{~c"~s~n", [text]}`; only that shape, at
+  # level `:error`, is read, so no other event is formatted or dropped.
+  @spec drop_fd0_takeover(:logger.log_event(), term()) :: :stop | :ignore
+  def drop_fd0_takeover(%{level: :error, msg: {~c"~s~n", [text]}}, _extra)
+      when is_list(text) or is_binary(text) do
+    if fd0_takeover?(text), do: :stop, else: :ignore
+  end
+
+  def drop_fd0_takeover(_event, _extra), do: :ignore
+
+  defp fd0_takeover?(text) do
+    case :unicode.characters_to_binary(text) do
+      binary when is_binary(binary) -> String.contains?(binary, @fd0_takeover)
+      _incomplete_or_error -> false
+    end
+  end
+
+  # :ignore when the parent cannot be read; already started under a test.
+  defp watch_parent do
+    case ParentWatch.start_link([]) do
+      {:ok, _pid} -> :ok
+      :ignore -> :ok
+      {:error, {:already_started, _pid}} -> :ok
+      # A watchdog must not stop the command: carry on without it.
+      {:error, reason} -> Logger.debug("raxol mcp: no parent watch: #{inspect(reason)}")
     end
   end
 
