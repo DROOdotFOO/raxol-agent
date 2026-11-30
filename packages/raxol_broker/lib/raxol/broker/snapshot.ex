@@ -48,18 +48,22 @@ defmodule Raxol.Broker.Snapshot do
              do: Intent.limit(String.to_existing_atom(side), symbol, qty, price, opts)
 
       ["buy", symbol, amount] ->
-        if String.ends_with?(amount, "usd") do
-          with {:ok, usd} <- number(String.trim_trailing(amount, "usd")),
-               do: Intent.buy_usd(symbol, usd, opts)
-        else
-          with {:ok, qty} <- number(amount), do: Intent.buy_shares(symbol, qty, opts)
-        end
+        sample_buy(symbol, amount, opts)
 
       ["sell", symbol, qty] ->
         with {:ok, qty} <- number(qty), do: Intent.sell(symbol, qty, opts)
 
       _other ->
         {:error, {:unreadable_sample, text}}
+    end
+  end
+
+  defp sample_buy(symbol, amount, opts) do
+    if String.ends_with?(amount, "usd") do
+      with {:ok, usd} <- number(String.trim_trailing(amount, "usd")),
+           do: Intent.buy_usd(symbol, usd, opts)
+    else
+      with {:ok, qty} <- number(amount), do: Intent.buy_shares(symbol, qty, opts)
     end
   end
 
@@ -96,10 +100,7 @@ defmodule Raxol.Broker.Snapshot do
     for %{"account_number" => number, "agentic_allowed" => true} <- accounts do
       case read(client, "get_equity_positions", %{"account_number" => number}) do
         {:ok, body} ->
-          case Response.list(body, ["positions", "results"]) do
-            [] -> "positions #{number}: none"
-            list -> "positions #{number}: " <> Enum.map_join(list, ", ", &position/1)
-          end
+          position_line(number, Response.list(body, ["positions", "results"]))
 
         {:error, reason} ->
           "positions #{number}: unreadable (#{inspect(reason, structs: false)})"
@@ -108,6 +109,11 @@ defmodule Raxol.Broker.Snapshot do
   end
 
   defp position_lines(_client, _unreadable), do: []
+
+  defp position_line(number, []), do: "positions #{number}: none"
+
+  defp position_line(number, list),
+    do: "positions #{number}: " <> Enum.map_join(list, ", ", &position/1)
 
   defp position(%{"symbol" => symbol} = position),
     do: "#{symbol} #{position["quantity"] || position["qty"] || "?"}"

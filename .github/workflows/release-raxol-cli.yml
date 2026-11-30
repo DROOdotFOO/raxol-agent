@@ -2,14 +2,18 @@ name: Release @raxol/cli npm package
 
 # Builds the self-contained `raxol` command binaries and assembles the
 # `@raxol/cli` npm package, so `npm i -g @raxol/cli` puts `raxol` on the PATH.
-# Every binary is built natively for its arch: Linux amd64/arm64 via Docker on
-# their own runners, macOS arm64 on a macOS runner (native builds avoid the
-# termbox NIF cross-compile hazard -- see docker/Dockerfile.raxol-cli).
+# burrito-build.yml builds and smokes each native binary (Linux amd64/arm64,
+# macOS arm64, Windows x86_64).
 #
 # Manual runs build downloadable tarballs only. A matching `raxol-cli-v*` tag
-# builds and smokes every native binary, waits for release-environment approval,
-# publishes the npm packages, proves a fresh registry install, attests the
-# binaries, then publishes immutable release assets and the latest manifest.
+# needs green CI on its commit, builds and smokes every native binary, waits
+# for release-environment approval, publishes the npm packages, proves a fresh
+# registry install, and attests the binaries. It then attaches every asset to
+# a draft release and publishes it. With the repository's immutable releases
+# setting on, that release is immutable from its first public moment; the
+# verify job checks `isImmutable` and fails when it is not. GitHub's Latest
+# flag, kept on the highest published raxol-cli-v* release, is the latest
+# pointer: releases/latest/download/raxol-cli-manifest.json resolves through it.
 
 on:
   push:
@@ -28,177 +32,36 @@ jobs:
   validate:
     name: validate release ref
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Match package version to tag
-        if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          version="$(node -p 'require("./packages/raxol_cli/npm/package.json").version')"
-          expected_tag="raxol-cli-v$version"
+      - name: Release preflight
+        uses: ./.github/actions/release-preflight
+        with:
+          tag-prefix: raxol-cli-v
+          version-file: packages/raxol_cli/npm/package.json
+          require-green-ci: ${{ startsWith(github.ref, 'refs/tags/raxol-cli-v') }}
 
-          if [[ "$RELEASE_TAG" != "$expected_tag" ]]; then
-            echo "::error::$RELEASE_TAG does not match npm package version $version"
-            exit 1
-          fi
-
-  linux-build:
-    name: linux-${{ matrix.arch }}
+  build:
+    name: build
     needs: validate
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            arch: amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      # Native build for the runner's arch (no --platform): amd64 -> raxol_cli_linux,
-      # arm64 -> raxol_cli_linux_arm. Exports the binary via the `export` stage.
-      - name: Build runtime binary
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: docker/Dockerfile.raxol-cli
-          target: export
-          outputs: type=local,dest=out
-          cache-from: type=gha,scope=cli-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=cli-${{ matrix.arch }}
-
-      # The packaged binary on the arch that built it: a run in a clean
-      # container reports the packaged build and its ACP surface, and exits 0.
-      # Catches launcher/ERTS/arch breakage before any artifact
-      # ships (local amd64 verification is impossible on Apple hosts: the
-      # x86_64 BEAM does not boot under Rosetta emulation).
-      - name: Smoke the packaged binary
-        run: |
-          bin="$(basename "$(ls out/raxol_cli_*)")"
-          docker run --rm -v "$PWD/out:/work:ro" \
-            debian:trixie sh -c \
-            "/work/$bin doctor > /tmp/doctor.txt \
-             && grep -q 'packaged binary' /tmp/doctor.txt \
-             && grep -q 'acp surface available' /tmp/doctor.txt && echo SMOKE-OK"
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: '22'
-
-      # `raxol mcp` through the npm launcher, from the vendored layout
-      # `scripts/pack.sh` produces: boots the runtime in MCP mode, lists the
-      # tools and drives a session over stdio.
-      - name: Smoke raxol mcp through the launcher
-        run: |
-          mkdir -p packages/raxol_cli/npm/vendor
-          cp out/raxol_cli_* packages/raxol_cli/npm/vendor/
-          chmod +x packages/raxol_cli/npm/vendor/raxol_cli_*
-          cd packages/raxol_cli/npm && node scripts/mcp_smoke.mjs
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-linux-${{ matrix.arch }}
-          path: out/raxol_cli_*
-          if-no-files-found: error
-
-  macos-build:
-    name: macos-arm64
-    needs: validate
-    runs-on: macos-15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Erlang/Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          version-file: mise.toml
-          version-type: strict
-
-      - name: Install pinned Zig
-        run: |
-          curl -fsSL "https://ziglang.org/download/0.16.0/zig-aarch64-macos-0.16.0.tar.xz" \
-            | tar -xJ -C "$HOME"
-          echo "$HOME/zig-aarch64-macos-0.16.0" >> "$GITHUB_PATH"
-
-      - name: Build runtime binary
-        working-directory: packages/raxol_cli
-        env:
-          MIX_ENV: prod
-          BURRITO_TARGET: macos
-        run: |
-          zig version
-          mix local.hex --force
-          mix local.rebar --force
-          mix deps.get --only prod
-          mix release raxol_cli --overwrite
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-macos-arm64
-          path: packages/raxol_cli/burrito_out/raxol_cli_macos
-          if-no-files-found: error
-
-  windows-build:
-    name: windows-x86_64
-    needs: validate
-    runs-on: windows-2022
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Erlang/Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          version-file: mise.toml
-          version-type: strict
-
-      - name: Install pinned Zig
-        shell: pwsh
-        run: |
-          curl.exe -fsSL -o zig.zip "https://ziglang.org/download/0.16.0/zig-x86_64-windows-0.16.0.zip"
-          Expand-Archive -Path zig.zip -DestinationPath $env:USERPROFILE
-          "$env:USERPROFILE\zig-x86_64-windows-0.16.0" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-
-      # No NIF here: raxol_terminal drops :elixir_make on {:win32, _} and the
-      # driver uses the pure-Elixir IOTerminal, which the windows-2022 test leg
-      # already covers.
-      - name: Build runtime binary
-        working-directory: packages/raxol_cli
-        shell: pwsh
-        env:
-          MIX_ENV: prod
-          BURRITO_TARGET: windows
-        run: |
-          zig version
-          mix local.hex --force
-          mix local.rebar --force
-          mix deps.get --only prod
-          mix release raxol_cli --overwrite
-
-      - name: Upload binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: cli-windows-x86_64
-          path: packages/raxol_cli/burrito_out/raxol_cli_windows.exe
-          if-no-files-found: error
+    uses: ./.github/workflows/burrito-build.yml
+    with:
+      package: raxol_cli
+      dockerfile: docker/Dockerfile.raxol-cli
+      cache-scope: cli
+      windows: true
+      doctor-smoke: true
+      mcp-smoke: true
+      run-smoke: true
 
   package:
     name: assemble npm package
-    needs: [linux-build, macos-build, windows-build]
+    needs: build
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -207,13 +70,13 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          pattern: cli-*
+          pattern: raxol_cli-*
           merge-multiple: true
           path: packages/raxol_cli/burrito_out
 
@@ -233,7 +96,7 @@ jobs:
           ls -lh ./*.tgz
 
       - name: Upload npm tarballs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: raxol-npm-tarball
           path: packages/raxol_cli/npm/*.tgz
@@ -264,9 +127,9 @@ jobs:
           package-manager-cache: false
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          pattern: cli-*
+          pattern: raxol_cli-*
           merge-multiple: true
           path: packages/raxol_cli/burrito_out
 
@@ -323,6 +186,12 @@ jobs:
           publish_package "."
           wait_until_visible "."
 
+          # A version npm has just accepted can still answer 404 for its
+          # tarball or its attestations for minutes (0.4.0 and 0.4.1 both did).
+          # Each check below retries only E404, ETARGET or an empty answer, for
+          # up to 15 minutes per check, and fails at once on anything else.
+          lag_retry="$GITHUB_WORKSPACE/scripts/npm_lag_retry.sh"
+
           version="$(node -p 'require("./package.json").version')"
           packages=(
             "@raxol/cli"
@@ -333,14 +202,14 @@ jobs:
           )
 
           for package in "${packages[@]}"; do
-            published_version="$(npm view "$package@$version" version)"
-            [[ "$published_version" == "$version" ]] || {
-              echo "::error::$package resolved $published_version instead of $version"
+            "$lag_retry" --expect "$version" -- \
+              npm view "$package@$version" version >/dev/null || {
+              echo "::error::$package did not resolve $version"
               exit 1
             }
 
-            predicate="$(npm view "$package@$version" dist.attestations.provenance.predicateType)"
-            [[ "$predicate" == "https://slsa.dev/provenance/v1" ]] || {
+            "$lag_retry" --expect "https://slsa.dev/provenance/v1" -- \
+              npm view "$package@$version" dist.attestations.provenance.predicateType >/dev/null || {
               echo "::error::$package@$version has no SLSA provenance"
               exit 1
             }
@@ -350,7 +219,7 @@ jobs:
           cache="$(mktemp -d)"
           trap 'rm -rf "$smoke" "$cache"' EXIT
           printf '{"private":true}\n' > "$smoke/package.json"
-          npm install --prefix "$smoke" --cache "$cache" --include=optional \
+          "$lag_retry" -- npm install --prefix "$smoke" --cache "$cache" --include=optional \
             --prefer-online --no-audit --no-fund "@raxol/cli@$version"
 
           installed_version="$("$smoke/node_modules/.bin/raxol" --version)"
@@ -361,14 +230,19 @@ jobs:
             exit 1
           }
 
-          (cd "$smoke" && npm audit signatures)
+          (cd "$smoke" && "$lag_retry" -- npm audit signatures)
 
   # Versioned release assets have stable unauthenticated URLs. Actions
   # artifacts cannot serve installers because they require a token and expire.
-  # The root release workflow does not match the `raxol-cli-v*` tag family.
+  #
+  # With immutable releases on, a published release takes no new assets and
+  # its assets and tag cannot change; only a draft can. So every asset is
+  # attached to a draft, the draft's asset list is checked, and only then is
+  # it published. The attestation and manifest are built from SHA256SUMS
+  # before the draft exists, so nothing has to be added after publishing.
   release:
-    name: attach attested release assets
-    needs: [linux-build, macos-build, windows-build, publish]
+    name: publish release
+    needs: [build, publish]
     if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
     runs-on: ubuntu-latest
     permissions:
@@ -380,9 +254,9 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
-          pattern: cli-*
+          pattern: raxol_cli-*
           merge-multiple: true
           path: dist
 
@@ -428,48 +302,147 @@ jobs:
           node -e 'JSON.parse(require("node:fs").readFileSync(process.argv[1]))' \
             dist/raxol-cli-manifest.json
 
-      - name: Create immutable release
-        uses: softprops/action-gh-release@v3
-        with:
-          generate_release_notes: true
-          files: |
-            dist/raxol_cli_*
-            dist/SHA256SUMS
-            dist/raxol-cli-attestation.sigstore.json
-            dist/raxol-cli-manifest.json
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  channel:
-    name: update latest CLI manifest
-    needs: release
-    if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Publish latest manifest
+      # Resumable: a draft left by a failed run is still mutable, so its
+      # assets are replaced. A published release is never touched; a re-run
+      # passes only when it already carries every asset.
+      #
+      # The state comes from listing releases, the only REST view that shows
+      # drafts, and must name at most one release for the tag. gh's own
+      # lookup by tag (shared.FetchRelease) also finds drafts, but takes the
+      # first when several share a tag, so more than one is refused here.
+      - name: Attach assets to a draft and publish it
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          mkdir channel
-          gh release download "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern raxol-cli-manifest.json \
-            --dir channel
-          mv channel/raxol-cli-manifest.json channel/latest.json
 
-          if ! gh release view raxol-cli-channel --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create raxol-cli-channel \
-              --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "Raxol CLI release channel" \
-              --notes "Mutable latest-release metadata. Versioned assets remain immutable." \
-              --prerelease
+          assets=(
+            dist/raxol_cli_*
+            dist/SHA256SUMS
+            dist/raxol-cli-attestation.sigstore.json
+            dist/raxol-cli-manifest.json
+          )
+          expected="$(printf '%s\n' "${assets[@]##*/}" | sort)"
+
+          release_state() {
+            local states
+            states="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG)
+                | if .draft then "draft" else "published" end')"
+            case "$(printf '%s' "$states" | grep -c .)" in
+              0) printf 'missing\n' ;;
+              1) printf '%s\n' "$states" ;;
+              *)
+                echo "::error::several releases use $RELEASE_TAG; delete the extra drafts" >&2
+                return 1
+                ;;
+            esac
+          }
+
+          attached_assets() {
+            gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --json assets --jq '.assets[].name' | sort
+          }
+
+          state="$(release_state)"
+          echo "$RELEASE_TAG is $state"
+          case "$state" in
+            missing)
+              gh release create "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --draft \
+                --verify-tag \
+                --title "$RELEASE_TAG" \
+                --generate-notes
+              ;;
+            draft)
+              echo "Resuming the draft $RELEASE_TAG"
+              gh release upload "$RELEASE_TAG" "${assets[@]}" \
+                --repo "$GITHUB_REPOSITORY" \
+                --clobber
+              ;;
+            published)
+              if [[ "$(attached_assets)" == "$expected" ]]; then
+                echo "$RELEASE_TAG is already published with every asset"
+                exit 0
+              fi
+              echo "::error::$RELEASE_TAG is published without every asset; a published release takes no new assets"
+              exit 1
+              ;;
+            *)
+              echo "::error::unexpected release state for $RELEASE_TAG: $state"
+              exit 1
+              ;;
+          esac
+
+          actual="$(attached_assets)"
+          [[ "$actual" == "$expected" ]] || {
+            echo "::error::draft $RELEASE_TAG assets differ from dist/"
+            diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") || true
+            exit 1
+          }
+
+          # GitHub's Latest flag, which immutability leaves editable, is the
+          # CLI's latest pointer. It moves only when this release is the
+          # highest published raxol-cli-v*, so a fix on an older line does not
+          # send default installs back to it.
+          highest="$(scripts/cli_latest_release_tag.sh "$GITHUB_REPOSITORY" "$RELEASE_TAG")"
+          if [[ "$highest" == "$RELEASE_TAG" ]]; then
+            latest=true
+          else
+            latest=false
+            echo "$highest stays Latest; $RELEASE_TAG is older"
           fi
 
-          gh release upload raxol-cli-channel channel/latest.json \
+          gh release edit "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --clobber
+            --draft=false \
+            --latest="$latest"
+
+  # Read-only proof that the release is immutable and that the latest pointer
+  # names the highest published raxol-cli-v*. It fails red when the
+  # repository's immutable releases setting is off. raxol.io's
+  # /releases/latest.json, which scripts/install.sh reads, proxies the same
+  # releases/latest/download/raxol-cli-manifest.json this job checks.
+  verify:
+    name: verify immutable release
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/raxol-cli-v')
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: read
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check immutability, release attestation and latest pointer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          immutable="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isImmutable --jq '.isImmutable')"
+          [[ "$immutable" == "true" ]] || {
+            echo "::error::$RELEASE_TAG is not immutable; turn on Settings > General > Releases > Enable release immutability"
+            exit 1
+          }
+
+          gh release verify "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY"
+
+          highest="$(scripts/cli_latest_release_tag.sh "$GITHUB_REPOSITORY")"
+          latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')"
+          [[ "$latest_tag" == "$highest" ]] || {
+            echo "::error::GitHub's latest release is $latest_tag, not the highest published $highest"
+            exit 1
+          }
+
+          manifest_url="https://github.com/$GITHUB_REPOSITORY/releases/latest/download/raxol-cli-manifest.json"
+          manifest_tag="$(curl -fsSL --proto '=https' --proto-redir '=https' "$manifest_url" | jq -r '.tag')"
+          [[ "$manifest_tag" == "$highest" ]] || {
+            echo "::error::$manifest_url names $manifest_tag, not $highest"
+            exit 1
+          }

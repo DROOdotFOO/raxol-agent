@@ -23,20 +23,39 @@ defmodule Raxol.Web3.MCP.Tools do
 
   ## Why thirteen tools and not one
 
-  The survey's own finding is that 268 pass-through tools from two servers
-  consume a large share of a context window, and that Helius reached ten router
-  tools for all of Solana instead. Thirteen typed tools is the normalized
-  contract that finding argues for: each one names its arguments, so a model
+  268 pass-through tools from two servers consume a large share of a context
+  window, and Helius covers all of Solana with ten router tools. Thirteen
+  typed tools is the normalized contract that argues for: each one names its arguments, so a model
   does not have to be told the shape of an untyped `params` map in prose. The
   agent Action surface makes the opposite trade for the opposite reason, and
   `Raxol.Agent.Actions.Web3` says why.
 
+  ## Results and errors are JSON text
+
+  A result is a JSON object, encoded by `Raxol.Web3.MCP.Result`: string keys,
+  atoms as strings, and amounts and any integer past 2^53 as decimal strings.
+  `web3_resolve_name` answers `{"account": "evm:0x..."}` and
+  `web3_read_contract` answers `{"value": "0x..."}`. A backend answer that is
+  not the type its callback promises is `decode_failed` / `"result"`, never a
+  non-object.
+
+  An error is a `Raxol.Web3.MCP.Error`: `{"code", "detail", "hint"}`, plus
+  `"chains"` on `no_backend`. `Raxol.MCP.Server` sends that JSON as the
+  error's whole text (`Raxol.MCP.ErrorText`).
+
   ## Errors carry no upstream text
 
-  A failure is rendered by `Raxol.Web3.Serialize.error/1` as a code plus its
-  own datum. The taxonomy has no message field to fill, which is the whole
-  point of ADR-0038 decision 6, and this is the surface where a leak would be
-  worst: an MCP tool result is text a model reads and may act on.
+  The code and datum are `Raxol.Web3.Serialize.error/1`'s, and the hint is a
+  fixed sentence chosen from them, so no upstream byte reaches an error, which
+  is the whole point of ADR-0038 decision 6. This is the surface where a leak
+  would be worst: an MCP tool result is text a model reads and may act on.
+
+  Two errors are decided here rather than upstream. An EVM transaction hash
+  that is not `0x` plus 64 hex characters is `invalid_argument` before any
+  request. A name sent where an account is expected is not resolved on the
+  caller's behalf: the hint says to call `web3_resolve_name` first, so each
+  call stays one read and the address the read is about is one the caller
+  has seen.
 
   ## Not every error is evidence against the tool
 
@@ -49,16 +68,20 @@ defmodule Raxol.Web3.MCP.Tools do
 
   alias Raxol.MCP.Registry
   alias Raxol.Web3.HTTP
+  alias Raxol.Web3.MCP.Error
+  alias Raxol.Web3.MCP.Result
   alias Raxol.Web3.Router
   alias Raxol.Web3.Serialize
 
   @prefix "web3_"
 
-  # One description for the eight `account` arguments, and the one place to
-  # change when a family lands. `Raxol.Web3.Serialize.account_ref/1` reads an
-  # unprefixed value as EVM, so every other family has to be named here: a
-  # model that sends a bare Solana pubkey gets `{:unsupported_account_ref,
-  # :evm}` and no way to tell from the schema why.
+  # One description for the seven `account` arguments. `Raxol.Web3.Serialize`
+  # owns the family list (`tags/0`), and `Raxol.Web3.MCP.Error`'s hint is
+  # derived from it; this text is written out because it shows each family's
+  # form, and a test fails when a tag in `tags/0` is missing from it. An
+  # unprefixed value is read as EVM, so every other family has to be named
+  # here: a model that sends a bare Solana pubkey gets
+  # `{:unsupported_account_ref, :evm}` and no way to tell from the schema why.
   @families ~s(An unprefixed value is read as EVM; every other family must ) <>
               ~s(name itself: "tron:T...", "solana:<pubkey>", ) <>
               ~s("party:<party-id>", "aztec:0x...".)
@@ -204,9 +227,11 @@ defmodule Raxol.Web3.MCP.Tools do
   failure nor a success for it.
 
   The argument is the SERIALIZED term, because that is what a callback here
-  returns: `Raxol.Web3.Serialize.error/1` renders `{:upstream_refused,
-  :not_found}` as `%{code: "upstream_refused", detail: :not_found}`, so the
-  two classes that split on their detail are read that way.
+  returns: a `Raxol.Web3.MCP.Error`, here and from
+  `Raxol.Web3.MCP.FXTools`, which carries `Raxol.Web3.Serialize.error/1`'s
+  `%{code: "upstream_refused", detail: :not_found}` for `{:upstream_refused,
+  :not_found}`, so the two classes that split on their detail are read that
+  way.
 
   `{:http, status}` is the second of them. A backend that cannot classify a
   status hands it through as-is, and Blockscout answers an unknown hash with
@@ -269,14 +294,57 @@ defmodule Raxol.Web3.MCP.Tools do
   # writes atoms. Both are accepted rather than one being documented, because
   # the failure mode of guessing wrong is a required argument reported missing
   # when it was supplied.
+  #
+  # A result is JSON text and an error is a `Raxol.Web3.MCP.Error`, because
+  # `Raxol.MCP.Server` passes a binary through as the text a client reads and
+  # renders anything else with `inspect/2`.
   defp dispatch(router, callback, arg_spec, arguments) do
     with {:ok, chain} <- chain_ref(arguments),
-         {:ok, args} <- build_args(callback, arg_spec, arguments) do
-      call(router, chain, callback, args)
+         {:ok, args} <- build_args(callback, arg_spec, arguments),
+         :ok <- vet(callback, chain, args),
+         {:ok, value} <- Router.call(router, chain, callback, args),
+         {:ok, object} <- shape(callback, value),
+         {:ok, json} <- Result.encode(object) do
+      {:ok, json}
     else
-      {:error, reason} -> {:error, Serialize.error(reason)}
+      {:error, reason} -> {:error, Error.new(reason, context(router, arguments))}
     end
   end
+
+  defp context(router, arguments),
+    do: %{chains: Router.chains(router), account: get(arguments, "account")}
+
+  # Every result is a JSON object. Two callbacks answer a scalar, and they are
+  # wrapped the way `Raxol.Agent.Actions.Web3` wraps them, so the two surfaces
+  # over one router name the same field the same way. Each callback is held
+  # to the type the backend contract gives it, and anything else is the
+  # source answering in a shape this surface cannot read: `nil`, a list, a
+  # struct, or a tuple that is not an account reference would otherwise reach
+  # the client as something other than an object, or as a false `"account"`.
+  defp shape(:resolve_name, value) do
+    if Serialize.account_ref?(value), do: {:ok, %{account: value}}, else: unreadable()
+  end
+
+  defp shape(:read_contract, value) when is_binary(value), do: {:ok, %{value: value}}
+  defp shape(:read_contract, _value), do: unreadable()
+
+  defp shape(_callback, value) when is_map(value) and not is_struct(value), do: {:ok, value}
+  defp shape(_callback, _value), do: unreadable()
+
+  defp unreadable, do: {:error, {:decode_failed, :result}}
+
+  # An EVM transaction hash has one form, so a malformed one is refused here
+  # rather than sent: Blockscout answered `"0x1234"` with a bare `422`, which
+  # told the caller neither what was wrong nor that it was their argument.
+  # Other families' transaction ids differ (a Tron id has no `0x`, a Solana
+  # signature is Base58), and their backends keep deciding them.
+  @evm_hash ~r/\A0x[0-9a-fA-F]{64}\z/
+
+  defp vet(:get_transaction, "eip155:" <> _reference, [hash]) do
+    if Regex.match?(@evm_hash, hash), do: :ok, else: {:error, {:invalid_argument, "hash"}}
+  end
+
+  defp vet(_callback, _chain, _args), do: :ok
 
   # A chain reference is a CAIP-2 string, and `Raxol.Web3.Router.call/4` looks
   # it up in a map: a number or a list would answer `{:error, :no_backend}`,
@@ -285,13 +353,6 @@ defmodule Raxol.Web3.MCP.Tools do
   defp chain_ref(arguments) do
     with {:ok, chain} <- fetch(arguments, "chain") do
       if is_binary(chain), do: {:ok, chain}, else: {:error, {:invalid_argument, "chain"}}
-    end
-  end
-
-  defp call(router, chain, callback, args) do
-    case Router.call(router, chain, callback, args) do
-      {:ok, value} -> {:ok, Serialize.result(value)}
-      {:error, reason} -> {:error, Serialize.error(reason)}
     end
   end
 
@@ -390,7 +451,7 @@ defmodule Raxol.Web3.MCP.Tools do
   # a quantity -- and narrowing them here would take away reads that work
   # today. What is refused is the remainder, which is exactly the set that
   # reached a backend and came back as a wrong answer.
-  @block_tags ~w(latest earliest pending safe finalized)
+  @block_tags Serialize.block_tags()
 
   defp block_ref(number) when is_integer(number), do: {:ok, number}
   defp block_ref(tag) when tag in @block_tags, do: {:ok, tag}
