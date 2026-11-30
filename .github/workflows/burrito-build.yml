@@ -1,0 +1,362 @@
+name: Burrito build
+
+# Builds and smokes the Burrito-wrapped binaries of one package (raxol_cli or
+# raxol_console), each natively on its own arch: Linux amd64/arm64 via Docker on
+# their own runners, macOS arm64 and Windows x86_64 on their own runners (native
+# builds avoid the termbox NIF cross-compile hazard -- see
+# docker/Dockerfile.raxol-cli). Publishes nothing: release-raxol-cli.yml and
+# release-raxol-console.yml publish what it uploads, and mcp-smoke.yml calls it
+# for the amd64 binary alone.
+#
+# Every binary is checked with Burrito's own `maintenance meta`, which reads the
+# wrapper's embedded metadata without booting ERTS: the binary runs on its arch
+# and carries the version in npm/package.json. Inputs add the deeper smokes.
+
+on:
+  workflow_call:
+    inputs:
+      package:
+        description: raxol_cli or raxol_console. Names the Dockerfile, the release and the binaries.
+        required: true
+        type: string
+      dockerfile:
+        description: The Linux build recipe, e.g. docker/Dockerfile.raxol-cli.
+        required: true
+        type: string
+      cache-scope:
+        description: Buildx cache scope prefix the release builds read and write (`<scope>-<arch>`).
+        required: true
+        type: string
+      cache-write-scope:
+        description: Scope prefix to write instead, so a pull request never seeds the release cache. Empty writes `cache-scope`.
+        type: string
+        default: ''
+      cache-mode:
+        description: Buildx cache-to mode; `min` keeps per-PR caches small.
+        type: string
+        default: max
+      linux-arches:
+        description: JSON list of Linux arches to build.
+        type: string
+        default: '["amd64", "arm64"]'
+      macos:
+        type: boolean
+        default: true
+      windows:
+        type: boolean
+        default: false
+      doctor-smoke:
+        description: Run `<binary> doctor` in a clean container (raxol_cli).
+        type: boolean
+        default: false
+      mcp-smoke:
+        description: Drive `raxol mcp` through the npm launcher (raxol_cli).
+        type: boolean
+        default: false
+      run-smoke:
+        description: >
+          raxol_cli: load raxol_payments' NIFs through `raxol run`, in the
+          normal and in a real embedded boot, and check that a linked crash
+          and a killed launcher stop the VM (packages/raxol_cli/test/smoke).
+        type: boolean
+        default: false
+      upload:
+        description: Upload each binary as the artifact `<package>-<os>-<arch>`.
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  # Burrito requires this exact Zig. The Dockerfiles take it as a build arg.
+  ZIG_VERSION: 0.16.0
+  # SHA-256 of the 0.16.0 archives the macOS and Windows jobs download, from
+  # https://ziglang.org/download/index.json ("0.16.0" > "aarch64-macos" and
+  # "x86_64-windows" > "shasum"). Change with ZIG_VERSION.
+  ZIG_SHA256_MACOS: b23d70deaa879b5c2d486ed3316f7eaa53e84acf6fc9cc747de152450d401489
+  ZIG_SHA256_WINDOWS: 68659eb5f1e4eb1437a722f1dd889c5a322c9954607f5edcf337bc3684a75a7e
+
+jobs:
+  linux:
+    name: linux-${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.linux-arches) }}
+    env:
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      # The Dockerfile pins the builder image by digest; mise.toml pins the
+      # toolchain, and the image's tag must name the same Elixir/OTP. The digest
+      # is passed on explicitly, so nothing but the pinned bytes builds this.
+      - name: Read the image pin
+        id: pin
+        env:
+          DOCKERFILE: ${{ inputs.dockerfile }}
+        run: |
+          image="$(scripts/check_image_pins.sh "$DOCKERFILE")"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      # Native build for the runner's arch (no --platform): amd64 ->
+      # <package>_linux, arm64 -> <package>_linux_arm, exported by the
+      # Dockerfile's `export` stage. A caller with its own write scope still
+      # reads the release scope, so a warm release cache serves it; the
+      # Dockerfile's `COPY . .` precedes `deps.get` and the release, so only
+      # the apt and Zig layers hit.
+      - name: Build runtime binary
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          build-args: |
+            ELIXIR_IMAGE=${{ steps.pin.outputs.image }}
+            ZIG_VERSION=${{ env.ZIG_VERSION }}
+          target: export
+          outputs: type=local,dest=out
+          cache-from: |
+            type=gha,scope=${{ inputs.cache-scope }}-${{ matrix.arch }}
+            type=gha,scope=${{ inputs.cache-write-scope || inputs.cache-scope }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=${{ inputs.cache-mode }},scope=${{ inputs.cache-write-scope || inputs.cache-scope }}-${{ matrix.arch }}
+
+      - name: Locate the binary
+        id: bin
+        run: |
+          shopt -s nullglob
+          bins=(out/"${PACKAGE}"_*)
+          [[ ${#bins[@]} -eq 1 ]] || { echo "::error::expected one binary in out/, found: ${bins[*]:-none}"; exit 1; }
+          chmod +x "${bins[0]}"
+          echo "name=$(basename "${bins[0]}")" >> "$GITHUB_OUTPUT"
+
+      # In a clean container, so nothing on the runner stands in for what the
+      # binary must carry itself.
+      - name: Smoke the wrapper metadata
+        env:
+          BIN: ${{ steps.bin.outputs.name }}
+        run: |
+          set -euo pipefail
+          expected="$(jq -r .version "packages/$PACKAGE/npm/package.json")"
+          docker run --rm -v "$PWD/out:/work:ro" debian:trixie \
+            "/work/$BIN" maintenance meta > meta.json
+          actual="$(jq -r .app_version meta.json)"
+          [[ "$actual" == "$expected" ]] || {
+            echo "::error::$BIN reports app_version $actual, npm/package.json is $expected"
+            exit 1
+          }
+
+      # The packaged binary reports the packaged build and its ACP surface, and
+      # exits 0. Catches launcher/ERTS/arch breakage before any artifact ships
+      # (local amd64 verification is impossible on Apple hosts: the x86_64 BEAM
+      # does not boot under Rosetta emulation).
+      - name: Smoke the packaged binary
+        if: inputs.doctor-smoke
+        env:
+          BIN: ${{ steps.bin.outputs.name }}
+        run: |
+          docker run --rm -v "$PWD/out:/work:ro" \
+            debian:trixie sh -c \
+            "/work/$BIN doctor > /tmp/doctor.txt \
+             && grep -q 'packaged binary' /tmp/doctor.txt \
+             && grep -q 'acp surface available' /tmp/doctor.txt && echo SMOKE-OK"
+
+      # Each in a clean container, so nothing on the runner stands in for what
+      # the binary must carry itself: the NIFs answer with no key, a linked
+      # crash exits 1, an embedded boot loads every module (and every NIF)
+      # before it runs a command, and killing only the launcher stops the VM.
+      - name: Smoke raxol run
+        if: inputs.run-smoke
+        env:
+          BIN: ${{ steps.bin.outputs.name }}
+        run: |
+          set -euo pipefail
+          smoke() {
+            docker run --rm -v "$PWD/out:/work:ro" \
+              -v "$PWD/packages/raxol_cli/test/smoke:/smoke:ro" -w /smoke \
+              -e HOME=/tmp/home debian:trixie bash -c "mkdir -p /tmp/home && $1"
+          }
+          smoke "/work/$BIN run nif_check.exs"
+          smoke "/work/$BIN run linked_crash.exs; test \$? -eq 1"
+          smoke "./embedded_boot.sh /work/$BIN run nif_check.exs | tee /dev/stderr | grep -q 'code mode: embedded'"
+          smoke "./launcher_kill.sh /work/$BIN run sleep.exs"
+          smoke "./launcher_kill.sh /work/$BIN mcp"
+
+      - name: Set up Node
+        if: inputs.mcp-smoke
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      # `raxol mcp` as OMP runs it: through the npm launcher, from the vendored
+      # layout `scripts/pack.sh` produces, on the production authorizer path (a
+      # release ships no Mix). Boots the runtime in MCP mode, lists the tools and
+      # drives a session over stdio.
+      - name: Smoke raxol mcp through the launcher
+        if: inputs.mcp-smoke
+        env:
+          BIN: ${{ steps.bin.outputs.name }}
+        run: |
+          mkdir -p "packages/$PACKAGE/npm/vendor"
+          cp "out/$BIN" "packages/$PACKAGE/npm/vendor/"
+          cd "packages/$PACKAGE/npm" && node scripts/mcp_smoke.mjs
+
+      - name: Upload binary
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.package }}-linux-${{ matrix.arch }}
+          path: out/${{ steps.bin.outputs.name }}
+          if-no-files-found: error
+
+  macos:
+    name: macos-arm64
+    if: inputs.macos
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          version-file: mise.toml
+          version-type: strict
+
+      # Pinned rather than via Homebrew, whose zig tracks latest. The macOS
+      # target builds natively here (an arm64 runner), so its NIF links
+      # correctly -- the reason it is not built on the Linux side.
+      - name: Install pinned Zig
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl -fsSL -o "$archive" "https://ziglang.org/download/$ZIG_VERSION/zig-aarch64-macos-$ZIG_VERSION.tar.xz"
+          echo "$ZIG_SHA256_MACOS  $archive" | shasum -a 256 -c -
+          tar -xJ -C "$HOME" -f "$archive"
+          echo "$HOME/zig-aarch64-macos-$ZIG_VERSION" >> "$GITHUB_PATH"
+
+      - name: Build runtime binary
+        working-directory: packages/${{ inputs.package }}
+        env:
+          MIX_ENV: prod
+          BURRITO_TARGET: macos
+        run: |
+          zig version
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get --only prod
+          mix release "$PACKAGE" --overwrite
+
+      - name: Smoke the wrapper metadata
+        run: |
+          set -euo pipefail
+          expected="$(jq -r .version "packages/$PACKAGE/npm/package.json")"
+          actual="$("packages/$PACKAGE/burrito_out/${PACKAGE}_macos" maintenance meta | jq -r .app_version)"
+          [[ "$actual" == "$expected" ]] || {
+            echo "::error::${PACKAGE}_macos reports app_version $actual, npm/package.json is $expected"
+            exit 1
+          }
+
+      # As on Linux: the precompiled macOS NIFs answer with no key, in the
+      # normal and in a real embedded boot, and the VM stops with its launcher.
+      - name: Smoke raxol run
+        if: inputs.run-smoke
+        working-directory: packages/raxol_cli/test/smoke
+        run: |
+          set -euo pipefail
+          bin="$GITHUB_WORKSPACE/packages/raxol_cli/burrito_out/raxol_cli_macos"
+          export HOME="$RUNNER_TEMP/smoke-home"
+          mkdir -p "$HOME"
+          "$bin" run nif_check.exs
+          status=0
+          "$bin" run linked_crash.exs || status=$?
+          [[ "$status" -eq 1 ]] || { echo "::error::linked_crash.exs exited $status, expected 1"; exit 1; }
+          ./embedded_boot.sh "$bin" run nif_check.exs | tee /dev/stderr | grep -q 'code mode: embedded'
+          ./launcher_kill.sh "$bin" run sleep.exs
+          ./launcher_kill.sh "$bin" mcp
+
+      - name: Upload binary
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.package }}-macos-arm64
+          path: packages/${{ inputs.package }}/burrito_out/${{ inputs.package }}_macos
+          if-no-files-found: error
+
+  windows:
+    name: windows-x86_64
+    if: inputs.windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      PACKAGE: ${{ inputs.package }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Erlang/Elixir
+        uses: erlef/setup-beam@v1
+        with:
+          version-file: mise.toml
+          version-type: strict
+
+      - name: Install pinned Zig
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o zig.zip "https://ziglang.org/download/$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          $actual = (Get-FileHash -Algorithm SHA256 zig.zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:ZIG_SHA256_WINDOWS) {
+            Write-Error "zig.zip SHA-256 is $actual, expected $env:ZIG_SHA256_WINDOWS"
+            exit 1
+          }
+          Expand-Archive -Path zig.zip -DestinationPath $env:USERPROFILE
+          "$env:USERPROFILE\zig-x86_64-windows-$env:ZIG_VERSION" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      # No termbox NIF here: raxol_terminal drops :elixir_make on {:win32, _}
+      # and the driver uses the pure-Elixir IOTerminal. raxol_payments' NIFs
+      # come precompiled (msvc). No Windows test leg runs in CI, so this build
+      # and its smoke are the only Windows check.
+      - name: Build runtime binary
+        working-directory: packages/${{ inputs.package }}
+        shell: pwsh
+        env:
+          MIX_ENV: prod
+          BURRITO_TARGET: windows
+        run: |
+          zig version
+          mix local.hex --force
+          mix local.rebar --force
+          mix deps.get --only prod
+          mix release $env:PACKAGE --overwrite
+
+      # The payments NIFs answer with no key, and a linked crash exits 1. The
+      # embedded boot and launcher-kill smokes are bash and run on Linux and
+      # macOS only.
+      - name: Smoke raxol run
+        if: inputs.run-smoke
+        shell: pwsh
+        working-directory: packages/raxol_cli/test/smoke
+        run: |
+          $bin = "$env:GITHUB_WORKSPACE\packages\raxol_cli\burrito_out\raxol_cli_windows.exe"
+          & $bin run nif_check.exs
+          if ($LASTEXITCODE -ne 0) { Write-Error "nif_check.exs exited $LASTEXITCODE"; exit 1 }
+          & $bin run linked_crash.exs
+          if ($LASTEXITCODE -ne 1) { Write-Error "linked_crash.exs exited $LASTEXITCODE, expected 1"; exit 1 }
+          exit 0
+
+      - name: Upload binary
+        if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.package }}-windows-x86_64
+          path: packages/${{ inputs.package }}/burrito_out/${{ inputs.package }}_windows.exe
+          if-no-files-found: error

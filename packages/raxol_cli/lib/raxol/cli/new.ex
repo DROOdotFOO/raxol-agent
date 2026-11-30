@@ -13,9 +13,34 @@ defmodule Raxol.CLI.New do
   # kept in step by hand.
   @reserved ~w(raxol elixir mix test lib config)
 
-  @doc "Generate a new app under `./<name>`, returning an exit code."
+  @help_flags ~w(--help -h)
+
+  @doc """
+  Generate a new app under `./<name>`, returning an exit code. A help flag
+  anywhere in `argv` prints the usage instead and creates nothing.
+  """
   @spec run([String.t()]) :: non_neg_integer()
-  def run([name | _]) when is_binary(name) do
+  def run(argv) when is_list(argv) do
+    if Enum.any?(argv, &(&1 in @help_flags)), do: usage(), else: scaffold(argv)
+  end
+
+  defp usage do
+    IO.puts("""
+    Usage: raxol new <app_name>
+
+    Options:
+      -h, --help    Show this help
+
+    Scaffolds a minimal Raxol counter app under ./<app_name>:
+    #{Enum.map_join(files("<app_name>", "<AppName>"), ", ", &elem(&1, 0))}.
+    The name must be snake_case, such as my_app. Building and running it
+    needs a local Elixir/Mix.
+    """)
+
+    0
+  end
+
+  defp scaffold([name | _]) when is_binary(name) do
     cond do
       not Regex.match?(@name_re, name) ->
         err("invalid app name #{inspect(name)} (use snake_case: my_app)")
@@ -36,15 +61,12 @@ defmodule Raxol.CLI.New do
     end
   end
 
-  def run(_), do: err("usage: raxol new <app_name> (requires local Elixir/Mix)")
+  defp scaffold(_), do: err("usage: raxol new <app_name> (requires local Elixir/Mix)")
 
   defp generate(name) do
     mod = Macro.camelize(name)
 
-    write(Path.join(name, "mix.exs"), mix_exs(name, mod))
-    write(Path.join([name, "lib", "#{name}.ex"]), app_ex(mod))
-    write(Path.join(name, ".formatter.exs"), formatter_exs())
-    write(Path.join(name, "README.md"), readme(name, mod))
+    for {path, contents} <- files(name, mod), do: write(Path.join(name, path), contents.())
 
     IO.puts("""
     Created #{name}/
@@ -56,6 +78,18 @@ defmodule Raxol.CLI.New do
     """)
 
     0
+  end
+
+  # Every file a new app gets, as {path under the app, template}. The usage
+  # text lists these paths, so the two cannot drift; a template is a function
+  # so that listing renders none of them.
+  defp files(name, mod) do
+    [
+      {"mix.exs", fn -> mix_exs(name, mod) end},
+      {Path.join("lib", "#{name}.ex"), fn -> app_ex(mod) end},
+      {".formatter.exs", &formatter_exs/0},
+      {"README.md", fn -> readme(name, mod) end}
+    ]
   end
 
   defp write(path, contents) do

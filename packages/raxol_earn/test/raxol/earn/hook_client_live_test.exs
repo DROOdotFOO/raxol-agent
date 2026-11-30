@@ -36,6 +36,7 @@ defmodule Raxol.Earn.HookClientLiveTest do
       JSONRPC.new(
         chains: %{8453 => rpc},
         private_key: pk,
+        nonce_server: AnvilHarness.nonce_server!(),
         fee_overrides: %{
           8453 => %{
             max_priority_fee_per_gas: 1_000_000_000,
