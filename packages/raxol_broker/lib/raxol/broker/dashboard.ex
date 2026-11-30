@@ -221,17 +221,16 @@ defmodule Raxol.Broker.Dashboard do
         %{model | focus: nil, status: "the focused approval is gone; nothing sent"}
 
       ask ->
-        result =
-          safe(fn ->
-            case decision do
-              :approve -> Executor.approve(model.executor, ask.group_id, model.operator)
-              :decline -> Executor.decline(model.executor, ask.group_id, model.operator)
-            end
-          end)
-
+        result = safe(fn -> decide(model, ask.group_id, decision) end)
         %{model | status: "#{decision} #{ask.intent.id}: #{describe(result)}"}
     end
   end
+
+  defp decide(model, group_id, :approve),
+    do: Executor.approve(model.executor, group_id, model.operator)
+
+  defp decide(model, group_id, :decline),
+    do: Executor.decline(model.executor, group_id, model.operator)
 
   defp describe({:ok, %{status: status}}), do: Atom.to_string(status)
   defp describe({:ok, :duplicate}), do: "duplicate"
