@@ -14,7 +14,7 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
   @moduletag :capture_log
   @day ~U[2026-10-02 04:00:00Z]
 
-  defp broker!(fake_opts \\ [], executor_opts \\ []) do
+  defp broker!(fake_opts, executor_opts \\ []) do
     ctx = Broker.journal!()
     :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
     fake = Fake.start(fake_opts)

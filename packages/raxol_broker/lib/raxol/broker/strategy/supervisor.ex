@@ -35,7 +35,7 @@ defmodule Raxol.Broker.Strategy.Supervisor do
 
   require Logger
 
-  alias Raxol.Broker.{Journal, Strategy}
+  alias Raxol.Broker.{Journal, Redact, Strategy}
   alias Raxol.Broker.Strategy.{Restorer, Runner}
 
   @spec start_link(keyword()) :: Supervisor.on_start()
@@ -68,12 +68,14 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   def add(%{"id" => id} = spec, opts \\ []) do
     journal = Keyword.get(opts, :journal, Journal)
 
-    with {:ok, _module, _model} <- Strategy.start(spec),
-         {:ok, specs} <- Journal.strategies(journal),
-         :ok <- not_added(specs, id),
-         :ok <- Journal.put_strategy(spec, journal) do
-      start_runner(supervisor(opts), spec)
-    end
+    update(journal, fn ->
+      with {:ok, _module, _model} <- Strategy.start(spec),
+           {:ok, specs} <- Journal.strategies(journal),
+           :ok <- not_added(specs, id),
+           :ok <- Journal.put_strategy(spec, journal) do
+        start_runner(supervisor(opts), spec)
+      end
+    end)
   end
 
   @doc """
@@ -84,10 +86,12 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   @spec stop(String.t(), keyword()) :: :ok | {:error, term()}
   def stop(id, opts \\ []) when is_binary(id) do
     journal = Keyword.get(opts, :journal, Journal)
+    update(journal, fn -> stop_added(journal, supervisor(opts), id) end)
+  end
 
+  defp stop_added(journal, sup, id) do
     with {:ok, specs} <- Journal.strategies(journal),
          true <- Enum.any?(specs, &(&1["id"] == id)) || {:error, {:not_added, id}} do
-      sup = supervisor(opts)
       for {pid, %{id: ^id}} <- running(sup), do: terminate(sup, pid)
       Journal.drop_strategy(id, journal)
     end
@@ -126,17 +130,15 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   """
   @spec restore(keyword()) :: :ok | {:error, term()}
   def restore(opts \\ []) do
-    with {:ok, specs} <- Journal.strategies(Keyword.get(opts, :journal, Journal)) do
-      sup = supervisor(opts)
+    journal = Keyword.get(opts, :journal, Journal)
+    update(journal, fn -> restore_added(journal, supervisor(opts)) end)
+  end
+
+  defp restore_added(journal, sup) do
+    with {:ok, specs} <- Journal.strategies(journal) do
       up = MapSet.new(running(sup), fn {_pid, info} -> info.id end)
 
-      for spec <- specs, not MapSet.member?(up, spec["id"]) do
-        with {:error, reason} <- start_runner(sup, spec) do
-          Logger.error(
-            "[Broker.Strategy] #{spec["id"]} not restored: #{inspect(reason, structs: false)}"
-          )
-        end
-      end
+      for spec <- specs, not MapSet.member?(up, spec["id"]), do: restore_runner(sup, spec)
 
       :ok
     end
@@ -169,6 +171,12 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   `[{pid, info}]` for each running runner, read from the registry (no runner
   is called); `[]` when the supervisor is not running. `info` is what the
   runner registered: `%{id, strategy, params, symbols, status}`.
+
+  A runner that has exited is left out. The registry drops its entry only
+  when its partition handles the runner's exit, which can be after
+  `stop/2` or `stop_all/1` has returned, so `list/1` would report a stopped
+  strategy as running and `restore/1` would leave it down. Registering a new
+  runner for that id already treats the dead one as gone.
   """
   @spec running(GenServer.server()) :: [{pid(), map()}]
   def running(sup \\ __MODULE__) do
@@ -177,6 +185,7 @@ defmodule Raxol.Broker.Strategy.Supervisor do
     if Process.whereis(registry) do
       registry
       |> Registry.select([{{:_, :"$1", :"$2"}, [], [{{:"$1", :"$2"}}]}])
+      |> Enum.filter(fn {pid, _info} -> Process.alive?(pid) end)
       |> Enum.sort_by(fn {_pid, info} -> info.id end)
     else
       []
@@ -189,6 +198,15 @@ defmodule Raxol.Broker.Strategy.Supervisor do
 
   defp runners(sup), do: :"#{sup}.Runners"
 
+  # Keep the journal check, mutation and runner transition together on this
+  # node. The lock also works for offline tasks with no strategy supervisor.
+  defp update(journal, fun) do
+    case :global.trans({{__MODULE__, journal}, self()}, fun, [node()]) do
+      :aborted -> {:error, :strategy_update_aborted}
+      result -> result
+    end
+  end
+
   defp terminate(sup, pid) do
     _ = DynamicSupervisor.terminate_child(runners(sup), pid)
     :ok
@@ -196,6 +214,15 @@ defmodule Raxol.Broker.Strategy.Supervisor do
 
   defp not_added(specs, id) do
     if Enum.any?(specs, &(&1["id"] == id)), do: {:error, {:already_added, id}}, else: :ok
+  end
+
+  defp restore_runner(sup, spec) do
+    with {:error, reason} <- start_runner(sup, spec) do
+      Logger.error(
+        "[Broker.Strategy] #{spec["id"]} not restored: " <>
+          inspect(Redact.collapse(reason), structs: false)
+      )
+    end
   end
 
   defp start_runner(sup, spec) do

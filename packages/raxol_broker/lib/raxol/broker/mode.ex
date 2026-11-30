@@ -150,18 +150,18 @@ defmodule Raxol.Broker.Mode do
       quotes = Feed.quotes(body)
 
       Enum.reduce_while(symbols, {:ok, %{}}, fn symbol, {:ok, acc} ->
-        case Map.fetch(quotes, symbol) do
-          {:ok, %{last: last}} ->
-            if Decimal.gt?(last, cap),
-              do: {:halt, {:error, {:quote_above_cap, symbol, last, cap}}},
-              else: {:cont, {:ok, Map.put(acc, symbol, last)}}
-
-          :error ->
-            {:halt, {:error, {:no_quote, symbol}}}
-        end
+        check_quote(Map.fetch(quotes, symbol), symbol, cap, acc)
       end)
     end
   end
+
+  defp check_quote({:ok, %{last: last}}, symbol, cap, acc) do
+    if Decimal.gt?(last, cap),
+      do: {:halt, {:error, {:quote_above_cap, symbol, last, cap}}},
+      else: {:cont, {:ok, Map.put(acc, symbol, last)}}
+  end
+
+  defp check_quote(:error, symbol, _cap, _acc), do: {:halt, {:error, {:no_quote, symbol}}}
 
   defp quote_body(client, symbols) do
     case Response.body(Client.call(client, "get_equity_quotes", %{"symbols" => symbols})) do
