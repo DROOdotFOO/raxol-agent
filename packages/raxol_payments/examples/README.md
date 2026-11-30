@@ -6,7 +6,7 @@ map and the recommended order.
 
 Run everything from `packages/raxol_payments/`.
 
-## 0. See the whole surface (no funds, no network, one command)
+## 0. See the whole surface (no funds, no network)
 
 **`agent_payment_tour.exs`** answers "what can an agent pay with, and who picks
 the rail?" before you follow any single rail end to end. It prints the payment
@@ -19,7 +19,8 @@ It mounts `Raxol.Payments.EchoServer` as a Req plug rather than over a socket,
 so unlike step 1 it needs no second terminal.
 
 ```bash
-MIX_ENV=test mix run examples/agent_payment_tour.exs
+mix compile    # once, about a minute: the build prints here, not in the tour
+mix run examples/agent_payment_tour.exs
 ```
 
 ## 0b. Understand the two privacy modes (no funds, no network)
@@ -42,7 +43,7 @@ is public under every design. An agent that must not reveal an amount cannot
 use either mode today.
 
 ```bash
-MIX_ENV=test mix run examples/privacy_modes.exs
+mix run examples/privacy_modes.exs
 ```
 
 ## 1. Rehearse the pay-stack (no funds, no network)
@@ -56,6 +57,18 @@ mix raxol_payments.echo --port 4002      # terminal A: start the echo server
 mix run examples/preflight.exs           # terminal B: run against it
 ```
 
+**You need no key.** Leave `PREFLIGHT_WALLET_KEY` unset and the script
+generates a throwaway key for the run. A key you do set must be a throwaway
+too: against the default echo server (Base mainnet) the script signs a real
+USDC transfer authorization, valid until the challenge's `validBefore`.
+Nothing is broadcast. For a signature worth nothing, start the echo server on
+Base Sepolia:
+
+```bash
+mix raxol_payments.echo --port 4002 --network eip155:84532 \
+  --asset 0x036cbd53842c5426634e7929541ec2318f3dcf7e
+```
+
 ## 2. Walk the launch path (no funds, in-process sim)
 
 **`crosschain_stealth_payment.exs`** is the private cross-chain flow an agent
@@ -65,7 +78,7 @@ authorized before signing), poll to settlement. Every step goes through the same
 in-process Xochi sim, so it spends nothing.
 
 ```bash
-MIX_ENV=test mix run examples/crosschain_stealth_payment.exs
+mix run examples/crosschain_stealth_payment.exs
 ```
 
 ## 3. Graduate to live (MOVES REAL FUNDS)
