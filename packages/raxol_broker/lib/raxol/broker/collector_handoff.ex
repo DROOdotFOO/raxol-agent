@@ -19,21 +19,23 @@ defmodule Raxol.Broker.CollectorHandoff do
 
   @spec quiesce(Path.t(), pid(), keyword()) :: :quiesced | :blocked | :ignored
   def quiesce(directory, root, opts \\ []) do
-    with {:ok, request} <- request(directory) do
-      client = Keyword.get(opts, :client, Client)
-      journal = Keyword.get(opts, :journal, Journal)
+    case request(directory) do
+      {:ok, request} ->
+        client = Keyword.get(opts, :client, Client)
+        journal = Keyword.get(opts, :journal, Journal)
 
-      status =
-        try do
-          drain(root, client, journal)
-        catch
-          :exit, _reason -> :blocked
-        end
+        status =
+          try do
+            drain(root, client, journal)
+          catch
+            :exit, _reason -> :blocked
+          end
 
-      publish(directory, request, status)
-      status
-    else
-      _invalid -> :ignored
+        publish(directory, request, status)
+        status
+
+      {:error, _reason} ->
+        :ignored
     end
   end
 
@@ -93,39 +95,48 @@ defmodule Raxol.Broker.CollectorHandoff do
   defp drain(root, client, journal) do
     children = Supervisor.which_children(root)
 
-    if Enum.all?(children, fn {_id, _pid, _kind, modules} ->
-         is_list(modules) and modules != [] and Enum.all?(modules, &(&1 in @allowed))
-       end) do
-      client_pid = GenServer.whereis(client)
-      journal_pid = GenServer.whereis(journal)
-
-      try do
-        :ok = :sys.suspend(root, 5_000)
-
-        if is_pid(client_pid) and GenServer.whereis(client) == client_pid and
-             owns?(children, client_pid, Client) and owns?(children, journal_pid, Journal) do
-          try do
-            :ok = :sys.suspend(client_pid, 5_000)
-            state = :sys.get_state(client_pid, 5_000)
-
-            if state.status == :ready and is_nil(state.unpersisted) and
-                 Mode.current(journal) == :disarmed do
-              :ok = Supervisor.stop(root, :normal, :infinity)
-              :quiesced
-            else
-              :blocked
-            end
-          after
-            resume(client_pid)
-          end
-        else
-          :blocked
-        end
-      after
-        resume(root)
-      end
+    if Enum.all?(children, &allowed_child?/1) do
+      drain_owned(root, children, client, journal)
     else
       :blocked
+    end
+  end
+
+  defp allowed_child?({_id, _pid, _kind, modules}),
+    do: is_list(modules) and modules != [] and Enum.all?(modules, &(&1 in @allowed))
+
+  defp drain_owned(root, children, client, journal) do
+    client_pid = GenServer.whereis(client)
+    journal_pid = GenServer.whereis(journal)
+
+    try do
+      :ok = :sys.suspend(root, 5_000)
+
+      if is_pid(client_pid) and GenServer.whereis(client) == client_pid and
+           owns?(children, client_pid, Client) and owns?(children, journal_pid, Journal) do
+        drain_client(root, client_pid, journal)
+      else
+        :blocked
+      end
+    after
+      resume(root)
+    end
+  end
+
+  defp drain_client(root, client_pid, journal) do
+    try do
+      :ok = :sys.suspend(client_pid, 5_000)
+      state = :sys.get_state(client_pid, 5_000)
+
+      if state.status == :ready and is_nil(state.unpersisted) and
+           Mode.current(journal) == :disarmed do
+        :ok = Supervisor.stop(root, :normal, :infinity)
+        :quiesced
+      else
+        :blocked
+      end
+    after
+      resume(client_pid)
     end
   end
 

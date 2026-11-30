@@ -142,12 +142,7 @@ defmodule Raxol.Broker.DailyBaseline do
 
       {:ok, nil} ->
         if Codec.capture_window?(day, now) and state.attempts < @attempts do
-          owner = self()
-
-          {pid, ref} =
-            spawn_monitor(fn -> send(owner, {:baseline_read, self(), fetch(state)}) end)
-
-          %{state | task: {pid, ref, now}, attempts: state.attempts + 1}
+          start_read(state, now)
         else
           tomorrow(state, now)
         end
@@ -155,6 +150,12 @@ defmodule Raxol.Broker.DailyBaseline do
       {:error, reason} ->
         failed(state, now, reason)
     end
+  end
+
+  defp start_read(state, now) do
+    owner = self()
+    {pid, ref} = spawn_monitor(fn -> send(owner, {:baseline_read, self(), fetch(state)}) end)
+    %{state | task: {pid, ref, now}, attempts: state.attempts + 1}
   end
 
   defp fetch(state) do

@@ -32,37 +32,45 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
     if Process.whereis(Journal) do
       kill(Journal, bound)
     else
-      {:ok, _apps} = Application.ensure_all_started(:raxol_broker)
-      journal_opts = if opts[:journal], do: [path: opts[:journal]], else: []
+      kill_from_shell(opts, bound)
+    end
+  end
 
-      # Unlinked: a refused writer lock must not exit this CLI before it
-      # can submit the halt marker. This temporary server is stopped below.
-      case GenServer.start(Journal, Keyword.put(journal_opts, :name, Journal), name: Journal) do
-        {:ok, pid} ->
-          try do
-            kill(Journal, bound)
-          after
-            GenServer.stop(pid)
-          end
+  defp kill_from_shell(opts, bound) do
+    {:ok, _apps} = Application.ensure_all_started(:raxol_broker)
+    journal_opts = if opts[:journal], do: [path: opts[:journal]], else: []
 
-        {:error, {:journal_open_failed, {:journal_locked, _holder}}} ->
-          case HaltRequest.request(Journal.path(journal_opts)) do
-            :ok ->
-              CLI.info("halt requested; new orders blocked; running broker polls within 100 ms")
-              CLI.info("cancellation is not confirmed; check the halt journal and Robinhood app")
+    # Unlinked: a refused writer lock must not exit this CLI before it
+    # can submit the halt marker. This temporary server is stopped below.
+    case GenServer.start(Journal, Keyword.put(journal_opts, :name, Journal), name: Journal) do
+      {:ok, pid} ->
+        try do
+          kill(Journal, bound)
+        after
+          GenServer.stop(pid)
+        end
 
-            {:error, reason} ->
-              Mix.raise(
-                "cannot submit halt request: #{inspect(reason)}; check " <>
-                  "#{HaltRequest.path(Journal.path(journal_opts))}: expected an empty " <>
-                  "owner-owned regular file, mode 0600, in a private directory; " <>
-                  "fix an unsafe marker from the owner's shell; cancellation is unconfirmed"
-              )
-          end
+      {:error, {:journal_open_failed, {:journal_locked, _holder}}} ->
+        submit_halt(journal_opts)
 
-        {:error, reason} ->
-          Mix.raise("cannot open the broker journal: #{inspect(reason)}")
-      end
+      {:error, reason} ->
+        Mix.raise("cannot open the broker journal: #{inspect(reason)}")
+    end
+  end
+
+  defp submit_halt(journal_opts) do
+    case HaltRequest.request(Journal.path(journal_opts)) do
+      :ok ->
+        CLI.info("halt requested; new orders blocked; running broker polls within 100 ms")
+        CLI.info("cancellation is not confirmed; check the halt journal and Robinhood app")
+
+      {:error, reason} ->
+        Mix.raise(
+          "cannot submit halt request: #{inspect(reason)}; check " <>
+            "#{HaltRequest.path(Journal.path(journal_opts))}: expected an empty " <>
+            "owner-owned regular file, mode 0600, in a private directory; " <>
+            "fix an unsafe marker from the owner's shell; cancellation is unconfirmed"
+        )
     end
   end
 

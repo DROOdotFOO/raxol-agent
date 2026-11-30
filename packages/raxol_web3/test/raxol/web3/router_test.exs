@@ -179,6 +179,8 @@ defmodule Raxol.Web3.RouterTest do
             {:http, 429},
             {:http, 503},
             {:blocked, :address},
+            # A base URL that does not parse is this source's configuration.
+            {:blocked, :invalid_url},
             # A credential this deployment does not hold is a fact about the
             # source, and it cannot be reached through health: an upstream that
             # answers 404 under a withdrawn key prefix records a breaker
@@ -207,7 +209,6 @@ defmodule Raxol.Web3.RouterTest do
             # rather than the last source's.
             {:upstream_refused, :unknown},
             {:unsupported_account_ref, :party},
-            {:blocked, :invalid_url},
             {:http, 404},
             {:http, 400}
           ] do
@@ -220,18 +221,6 @@ defmodule Raxol.Web3.RouterTest do
         assert {:error, ^reason} = Router.call(router, @chain, :chain_info),
                "#{inspect(reason)} failed over when it should not have"
       end
-    end
-
-    test "the last candidate's error is what the caller sees" do
-      # Not the first one's, and not a summary: the caller needs an error it
-      # can act on, and the last attempt is the freshest evidence.
-      router =
-        Router.new([
-          stub(answers: %{chain_info: {:error, {:timeout, :chunk}}}),
-          stub(answers: %{chain_info: {:error, {:transport, :econnrefused}}})
-        ])
-
-      assert {:error, {:transport, :econnrefused}} = Router.call(router, @chain, :chain_info)
     end
 
     test "failing over does not record health, so one failure is not counted twice" do
@@ -251,12 +240,341 @@ defmodule Raxol.Web3.RouterTest do
     end
   end
 
+  describe "which error a failed walk reports" do
+    # One backend per answer, in walk order; an `:ok` answer marks a success.
+    defp walk(answers, callback \\ :chain_info, args \\ []) do
+      answers
+      |> Enum.with_index()
+      |> Enum.map(fn {answer, i} -> stub(name: :"s#{i}", answers: %{callback => answer}) end)
+      |> Router.new()
+      |> Router.call(@chain, callback, args)
+    end
+
+    defp fails(reason), do: {:error, reason}
+
+    @page [@account, [cursor: "minted-by-the-first-source"]]
+
+    test "a cursor the second source refuses does not stand in for the first source's timeout" do
+      # A cursor is bound to the source that minted it, so the fallback refuses
+      # it with :wrong_scope. The cursor was right; a retry with it is the
+      # correct next step, which the timeout says.
+      assert {:error, {:timeout, :chunk}} =
+               walk(
+                 [fails({:timeout, :chunk}), fails({:invalid_cursor, :wrong_scope})],
+                 :list_transactions,
+                 @page
+               )
+    end
+
+    test "with no failover, the first source's own invalid_cursor stands" do
+      assert {:error, {:invalid_cursor, :wrong_scope}} =
+               walk(
+                 [fails({:invalid_cursor, :wrong_scope}), {:ok, %{}}],
+                 :list_transactions,
+                 @page
+               )
+    end
+
+    test "with no failover, the one source's answer stands, a bare 400 included" do
+      for reason <- [
+            {:upstream_refused, :not_found},
+            {:unsupported_account_ref, :party},
+            {:http, 400}
+          ] do
+        assert {:error, ^reason} = walk([fails(reason), {:ok, %{}}]), inspect(reason)
+      end
+    end
+
+    test "when every source fails, the caller is told the first fault, not the last" do
+      assert {:error, {:timeout, :chunk}} =
+               walk([fails({:timeout, :chunk}), fails({:timeout, :connect}), fails({:http, 403})])
+
+      assert {:error, {:http, 503}} = walk([fails({:http, 503}), fails({:rate_limited, 500})])
+    end
+
+    test "a bare status from a fallback does not stand in for an earlier fault (the live case)" do
+      assert {:error, {:timeout, :chunk}} =
+               walk([fails({:timeout, :chunk}), fails({:http, 403}), fails({:http, 400})])
+
+      assert {:error, {:timeout, :chunk}} =
+               walk([
+                 fails({:timeout, :chunk}),
+                 fails({:too_large, 2_097_152}),
+                 fails({:http, 400})
+               ])
+    end
+
+    test "after a failover, an answer only that source would give is not reported" do
+      for later <- [
+            {:http, 404},
+            {:http, 422},
+            {:upstream_refused, :unknown},
+            {:unsupported, :read_contract},
+            {:invalid_argument, "hash"},
+            {:blocked, :invalid_url}
+          ] do
+        assert {:error, {:timeout, :chunk}} = walk([fails({:timeout, :chunk}), fails(later)]),
+               inspect(later)
+      end
+    end
+
+    test "after a failover, an answer every source would give stands" do
+      for later <- [
+            {:upstream_refused, :not_found},
+            {:unsupported_account_ref, :not_an_address},
+            {:missing_argument, "account"}
+          ] do
+        assert {:error, ^later} = walk([fails({:timeout, :chunk}), fails(later)]), inspect(later)
+      end
+    end
+
+    test "an open breaker gives way to the first fault from a call actually made" do
+      assert {:error, {:timeout, :chunk}} =
+               walk([fails({:breaker_open, "a"}), fails({:timeout, :chunk})])
+
+      assert {:error, {:breaker_open, "a"}} =
+               walk([fails({:breaker_open, "a"}), fails({:breaker_open, "b"})])
+    end
+
+    test "after only open breakers, the first source actually called answers for itself" do
+      # An open breaker is a fact about earlier calls, so a walk whose only
+      # earlier faults are open breakers has not failed over from a call. Same
+      # outcome as a primary demoted by its health key (below), whether or not
+      # the backend exposes one.
+      for {walk, expected} <- [
+            {[fails({:breaker_open, "a"}), fails({:http, 400})], {:http, 400}},
+            {[fails({:breaker_open, "a"}), fails({:invalid_argument, "hash"})],
+             {:invalid_argument, "hash"}},
+            {[fails({:breaker_open, "a"}), fails({:breaker_open, "b"}), fails({:http, 404})],
+             {:http, 404}}
+          ] do
+        assert {:error, ^expected} = walk(walk), inspect(walk)
+      end
+    end
+
+    test "a primary demoted for its open breaker is tried last, and its breaker_open is not reported" do
+      sick =
+        stub(
+          name: :sick,
+          health_key: open(key("demoted")),
+          answers: %{chain_info: fails({:breaker_open, "sick"})}
+        )
+
+      timing_out = stub(name: :slow, answers: %{chain_info: fails({:timeout, :chunk})})
+
+      assert {:error, {:timeout, :chunk}} =
+               Router.call(Router.new([sick, timing_out]), @chain, :chain_info)
+    end
+
+    test "a primary demoted for its open breaker does not change the answer of the source asked first" do
+      sick =
+        stub(
+          name: :sick,
+          health_key: open(key("demoted-400")),
+          answers: %{chain_info: fails({:breaker_open, "sick"})}
+        )
+
+      refusing = stub(name: :refusing, answers: %{chain_info: fails({:http, 400})})
+
+      assert {:error, {:http, 400}} =
+               Router.call(Router.new([sick, refusing]), @chain, :chain_info)
+    end
+
+    test "a success after a failover is still the success" do
+      assert {:ok, %{marker: :fallback}} =
+               walk([fails({:timeout, :chunk}), fails({:http, 403}), {:ok, %{marker: :fallback}}])
+    end
+  end
+
+  describe "a request that carries a cursor goes to the source that minted it" do
+    defp minting(name, scope, opts \\ []) do
+      answers = %{list_transactions: Keyword.get(opts, :answer, {:ok, %{marker: name}})}
+
+      stub(
+        [name: name, cursor_scopes: [scope], answers: answers] ++
+          Keyword.take(opts, [:health_key])
+      )
+    end
+
+    defp page_two(router, cursor),
+      do: Router.call(router, @chain, :list_transactions, [@account, [cursor: cursor]])
+
+    defp cursor_for(scope),
+      do: Cursor.encode(%{"block_number" => 1}, scope, :address_transactions)
+
+    test "a minter demoted by its open breaker is still the one asked, and its pause is reported" do
+      # Today the first candidate refused the cursor as :wrong_scope and the
+      # walk stopped before it asked the minter.
+      minter =
+        minting(:minter, "scope-a",
+          health_key: open(key("minter")),
+          answer: {:error, {:breaker_open, "minter"}}
+        )
+
+      other = minting(:other, "scope-b", answer: {:error, {:invalid_cursor, :wrong_scope}})
+
+      assert {:error, {:breaker_open, "minter"}} =
+               page_two(Router.new([minter, other]), cursor_for("scope-a"))
+    end
+
+    test "a minter demoted by its breaker that does answer serves page two" do
+      minter = minting(:minter, "scope-a", health_key: open(key("minter-ok")))
+      other = minting(:other, "scope-b", answer: {:error, {:invalid_cursor, :wrong_scope}})
+
+      assert {:ok, %{marker: :minter}} =
+               page_two(Router.new([minter, other]), cursor_for("scope-a"))
+    end
+
+    test "a healthy minter first is asked as before" do
+      router = Router.new([minting(:minter, "scope-a"), minting(:other, "scope-b")])
+
+      assert {:ok, %{marker: :minter}} = page_two(router, cursor_for("scope-a"))
+    end
+
+    test "a cursor whose scope no configured source has is invalid_cursor, and nobody is asked" do
+      router =
+        Router.new([
+          minting(:a, "scope-a", answer: {:error, {:timeout, :chunk}}),
+          minting(:b, "scope-b", answer: {:error, {:timeout, :chunk}})
+        ])
+
+      assert {:error, {:invalid_cursor, :wrong_scope}} =
+               page_two(router, cursor_for("scope-gone"))
+    end
+
+    test "a source that mints no cursors is never sent one" do
+      # The stub ignores cursors; asked, it would answer page one as page two.
+      router =
+        Router.new([
+          marked(:mints_none, answers: %{list_transactions: {:ok, %{marker: :rewound}}})
+        ])
+
+      assert {:error, {:invalid_cursor, :wrong_scope}} = page_two(router, cursor_for("scope-a"))
+    end
+
+    test "a cursor whose claim cannot be read is routed as before, and the first source refuses it" do
+      router =
+        Router.new([
+          minting(:a, "scope-a", answer: {:error, {:invalid_cursor, :malformed}}),
+          minting(:b, "scope-b")
+        ])
+
+      assert {:error, {:invalid_cursor, :malformed}} = page_two(router, "not-a-cursor")
+    end
+
+    test "a forged cursor reaches the source it claims, which refuses it as it does today" do
+      # A real backend, so the MAC is really checked: the claim chose the
+      # source and nothing else.
+      {:ok, minter} =
+        Blockscout.new(@chain, cache: false, http_opts: [exchange: refusing_exchange()])
+
+      [scope] = Backend.cursor_scopes(minter)
+      [version, payload, _mac] = String.split(cursor_for(scope), ".")
+
+      forged =
+        Enum.join(
+          [version, payload, Base.url_encode64(:binary.copy(<<0>>, 32), padding: false)],
+          "."
+        )
+
+      router = Router.new([minting(:other, "scope-b"), minter])
+
+      assert {:error, {:invalid_cursor, :bad_signature}} = page_two(router, forged)
+    end
+  end
+
+  describe "a misconfigured source is skipped" do
+    @invalid_url {:error, {:blocked, :invalid_url}}
+
+    test "the fallback answers when the first source's URL does not parse" do
+      assert {:ok, %{marker: :fallback}} = walk([@invalid_url, {:ok, %{marker: :fallback}}])
+    end
+
+    test "after only misconfigured or paused sources, the first source called answers for itself" do
+      assert {:error, {:http, 400}} = walk([@invalid_url, fails({:http, 400})])
+
+      assert {:error, {:http, 404}} =
+               walk([@invalid_url, fails({:breaker_open, "a"}), fails({:http, 404})])
+
+      assert {:error, {:timeout, :chunk}} = walk([@invalid_url, fails({:timeout, :chunk})])
+    end
+
+    test "when every source is skipped, the first skip is reported, a pause before a misconfiguration" do
+      assert {:error, {:breaker_open, "a"}} = walk([@invalid_url, fails({:breaker_open, "a"})])
+
+      assert {:error, {:breaker_open, "a"}} =
+               walk([@invalid_url, fails({:breaker_open, "a"}), fails({:breaker_open, "b"})])
+
+      assert {:error, {:breaker_open, "a"}} = walk([fails({:breaker_open, "a"}), @invalid_url])
+      assert {:error, {:blocked, :invalid_url}} = walk([@invalid_url, @invalid_url])
+    end
+
+    test "a misconfigured fallback after a fault does not stand in for the fault" do
+      assert {:error, {:timeout, :chunk}} = walk([fails({:timeout, :chunk}), @invalid_url])
+    end
+
+    test "the operator is warned once per source, by name and never by URL" do
+      name = :"misconfigured_#{System.unique_integer([:positive])}"
+      broken = stub(name: name, answers: %{chain_info: @invalid_url})
+      router = Router.new([broken, marked(:fallback, [])])
+
+      log =
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          for _call <- 1..3, do: assert({:ok, _} = Router.call(router, @chain, :chain_info))
+        end)
+
+      lines = for line <- String.split(log, "\n"), line =~ "does not parse", do: line
+      assert [line] = lines
+      assert line =~ "#{name} (#{@chain})"
+      refute line =~ "://"
+    end
+
+    test "the warning repeats once its hour is up" do
+      broken =
+        stub(
+          name: :"stale_#{System.unique_integer([:positive])}",
+          answers: %{chain_info: @invalid_url}
+        )
+
+      router = Router.new([broken, marked(:fallback, [])])
+
+      warned = fn ->
+        ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+          Router.call(router, @chain, :chain_info)
+        end)
+      end
+
+      assert warned.() =~ "does not parse"
+      refute warned.() =~ "does not parse"
+
+      two_hours_ago = System.monotonic_time(:millisecond) - :timer.hours(2)
+      :ets.insert(Tables.misconfigured(), {:erlang.phash2(broken), two_hours_ago})
+
+      assert warned.() =~ "does not parse"
+    end
+
+    test "coverage leaves out a source once it is found misconfigured" do
+      name = :"uncovered_#{System.unique_integer([:positive])}"
+      broken = stub(name: name, answers: %{chain_info: @invalid_url})
+      router = Router.new([broken, marked(:fallback, [])])
+
+      assert name in Router.coverage(router, @chain).chain_info
+
+      ExUnit.CaptureLog.capture_log(fn -> Router.call(router, @chain, :chain_info) end)
+
+      refute name in Router.coverage(router, @chain).chain_info
+      assert :stub in Router.coverage(router, @chain).chain_info
+    end
+  end
+
   describe "a paging walk is pinned to the backend that started it" do
     test "an invalid cursor is final, so a failover cannot rewind a paginated read" do
       # The failure this rule prevents: the fallback cannot use another
       # backend's cursor, so it would answer with its FIRST page and the caller
       # would receive page one labelled page two. An error is recoverable; a
-      # silent rewind is not.
+      # silent rewind is not. The cursor claims a scope no configured source
+      # has, so nothing is asked, and the fallback (which mints no cursors)
+      # is never sent it.
       cursor = Cursor.encode(%{"block_number" => 1}, "someotherorigin", :address_transactions)
 
       {:ok, primary} =

@@ -118,28 +118,13 @@ loads. Run these from your project, in this order.
 
 ## Policy
 
-Initialize a policy with explicit monetary caps:
-
 ```sh
 mix raxol.broker.init --max-notional 1000 --daily-cap 5000
 ```
 
-The command writes `broker.policy.exs` in the current directory. If either flag
-is omitted, it prompts only when connected to a real terminal; noninteractive
-use must supply both flags. A prompt accepts the entered line with surrounding
-whitespace trimmed; end of input (EOF) fails with a `Mix.Error` and writes
-nothing.
-
-The generated policy has all fourteen required keys. `Raxol.Broker.PolicyFile.new/2`
-is the single constructor for it: given the two required caps it returns
-`{:ok, policy}` with every default filled in, or `{:error, reason}`:
-
-```elixir
-{:ok, policy} =
-  Raxol.Broker.PolicyFile.new(Decimal.new("1000"), Decimal.new("5000"))
-```
-
-The rendered file is:
+This writes `broker.policy.exs` (mode 0600) in the current directory. It prompts for a missing
+flag only on a real terminal, and never replaces an existing file.
+`Raxol.Broker.PolicyFile.new/2` builds the same policy from the two caps:
 
 ```elixir
 [
@@ -162,51 +147,25 @@ The rendered file is:
 
 | Key | Accepted value |
 | --- | --- |
-| `max_notional_per_order` | A `Decimal` strictly greater than zero. This cap is required and cannot be `:unset`. |
-| `daily_notional_cap` | A `Decimal` strictly greater than zero. This cap is required and cannot be `:unset`. |
-| `max_position_weight` | `:unset`, or a `Decimal` greater than zero and less than or equal to one. |
-| `order_types` | A nonempty, duplicate-free list containing only the approved atoms `:market`, `:limit`, `:stop_limit` and `:stop_market`. |
-| `options` | A boolean. |
-| `advanced_orders` | A boolean. |
-| `after_hours_market` | A boolean. |
-| `symbols_allow` | `:unset`, or a nonempty, duplicate-free list of uppercase symbol strings such as `"AAPL"` or `"BRK.B"`. |
-| `symbols_deny` | A duplicate-free list of uppercase symbol strings; may be empty. |
-| `max_orders_per_minute` | `:unset`, or an integer from `1` to `10_000`. |
-| `drawdown_halt` | `:unset`, or a `Decimal` greater than zero and less than or equal to one: the share of the start-of-day value today's loss may reach. |
-| `llm_ask_above` | `:unset`, or a `Decimal` strictly greater than zero. |
-| `ask_timeout` | An integer number of milliseconds from `1` to `4_294_967_295`; the generated default is `300_000` (five minutes). |
-| `dead_man_timeout` | `:off`, or an integer number of milliseconds from `1` to `4_294_967_295`: the longest silence from every heartbeat before strategies pause; the generated default is `86_400_000` (24 hours). |
+| `max_notional_per_order`, `daily_notional_cap` | A `Decimal` > 0. Required, never `:unset`. |
+| `max_position_weight` | `:unset`, or a `Decimal` in (0, 1]. |
+| `order_types` | A nonempty, duplicate-free subset of `:market`, `:limit`, `:stop_limit`, `:stop_market`. |
+| `options`, `advanced_orders`, `after_hours_market` | A boolean. |
+| `symbols_allow` | `:unset`, or a nonempty, duplicate-free list of uppercase symbols. |
+| `symbols_deny` | A duplicate-free list of uppercase symbols, possibly empty. |
+| `max_orders_per_minute` | `:unset`, or an integer in 1..10_000. |
+| `drawdown_halt` | `:unset`, or a `Decimal` in (0, 1]: the share of start-of-day value today's loss may reach. |
+| `llm_ask_above` | `:unset` (every model-originated order asks), or a `Decimal` > 0. |
+| `ask_timeout` | Milliseconds in 1..4_294_967_295. The generated default is `300_000` (five minutes). |
+| `dead_man_timeout` | `:off`, or milliseconds in 1..4_294_967_295. The generated default is 24 hours. |
 
-`:unset` means that the corresponding optional threshold is not configured and
-its rule abstains, except `llm_ask_above`, where `:unset` asks for every
-model-originated order. It is valid only for the optional keys; it never
-satisfies either required notional cap.
+Every key is required. The file is parsed as data and never evaluated. Only these literals and
+`Decimal.new("...")` are accepted. Anything else, an oversized file or invalid UTF-8 fails
+closed. `PolicyFile.load/1` refuses symlinks and any file that
+`Raxol.Agent.OperatorFile.trusted?/1` rejects (it must be owned by this account, with no group or
+other write bit, in a safe parent directory).
 
-A policy file written before `dead_man_timeout` existed fails to load with
-`{:missing_key, :dead_man_timeout}`; add the key.
-
-Policy files are data, not executable Elixir. The loader size-bounds the file,
-parses it with existing atoms only, and accepts only the keyword-list literals
-shown by this schema. Decimal values must use the exact
-`Decimal.new("...")` form. Other calls, variables, operators, any other alias,
-`throw`, `exit`, and side effects are rejected without being executed. Invalid,
-malformed, or oversized policies fail closed, and a file that is not valid
-UTF-8 returns `{:error, {:parse_error, path, :invalid_utf8}}`.
-
-Before parsing, the loader rejects symlinks and applies the trust rules of
-`Raxol.Agent.OperatorFile.trusted?/1`: the file must be a regular file owned by
-the account the VM runs as, with no group- or other-write bit, in a parent
-directory that meets the same owner and mode rule or is sticky. Otherwise
-loading returns `{:error, {:untrusted_file, path, reason}}`. A missing file or
-a directory returns the missing-file or non-regular-file error instead.
-
-Initialization renders and validates the complete policy before touching the
-destination. It creates a same-directory staging file with mode 0600 before
-writing to it, writes and syncs it, then applies the same file and directory
-trust checks before publishing the final name atomically without replacement.
-An unsafe destination directory is refused without leaving a policy or staging
-file. An existing file or symlink is left unchanged, and the staging file is
-removed after successful publication or an ordinary error.
+Policy files created before `dead_man_timeout` require that key before they will load.
 
 ## Evaluating an order
 
@@ -217,35 +176,19 @@ Raxol.Broker.Policy.evaluate(intent, %Raxol.Broker.Policy.Context{policy: policy
 # => {:allow, intent} | {:ask, [{rule_id, prompt}]} | {:deny, {rule_id, detail}}
 ```
 
-`Raxol.Broker.Intent` constructors validate model-supplied input and return
-`{:error, reason}` instead of raising; `:provenance` (`:strategy`, `:llm`,
-`:human` or `{:untrusted, source}`) is required. `Raxol.Broker.Policy.evaluate/2`
-reads only the intent and its `Raxol.Broker.Policy.Context` (portfolio value,
-positions, quotes, today's notional, orders in the last minute, market session,
-review warnings) and does no I/O. Its rules run through
-`Raxol.Agent.Authorization.Engine`: any DENY wins, otherwise any ASK, otherwise
-ALLOW. `Policy.rule_ids/0` lists the stable rule ids in evaluation order; the
-`Raxol.Broker.Policy` moduledoc describes each rule.
+`evaluate/2` is pure and runs its rules through `Raxol.Agent.Authorization.Engine`: any deny wins,
+then any ask. Caps are inclusive. A missing context field denies, untrusted provenance always
+asks, and cancels are always allowed. `Policy.rule_ids/0` lists the rules in order.
 
-Caps are inclusive. A rule that needs a context field left `nil` denies; an
-invalid policy or a context field of the wrong type denies before any rule
-runs. Untrusted provenance always asks. Cancels are always allowed.
-
-Caller data crosses one boundary, `Raxol.Broker.Plain`: binaries, atoms,
-integers, proper lists and tuples, non-struct maps, decimals (a
-coefficient of at most 40 digits and an exponent in -40..40) and
-`DateTime`s, checked by pattern matching only, so no caller protocol
-implementation (Enumerable, Inspect, String.Chars) ever runs on it.
-`Intent.normalize/1` and `Policy.Context.normalize/1` rebuild each struct
-from plain fields, and the executor, the journal and `Policy.evaluate/2`
-each normalize caller data before using it. `evaluate/2` denies non-plain
-data with `{:intent, reason}` or `{:context, reason}`.
+Caller data crosses one boundary, `Raxol.Broker.Plain`, which checks terms by pattern matching
+only, so no caller protocol implementation ever runs. `Intent.normalize/1` and
+`Policy.Context.normalize/1` rebuild the structs from plain fields.
 
 ## Executor
 
-`Raxol.Broker.Executor` is the one path every order takes: policy, the
-order's `review_*` tool, policy again with the review's warnings, then
-`placing` and the order tool, each step journaled before the next.
+`Raxol.Broker.Executor` is the only path an order can take: policy, the order's `review_*` tool,
+policy again with the review's warnings, then `placing` and the order tool. Each step is
+journaled before the next one runs.
 
 ```elixir
 {:ok, policy} = Raxol.Broker.PolicyFile.load("broker.policy.exs")
@@ -255,15 +198,7 @@ children = [
    executor: [session: mcp_client_spec, account_number: "...", policy: policy]}
 ]
 
-executor = Raxol.Broker.Executor
-
-{:ok, intent} =
-  Raxol.Broker.Intent.limit(:buy, "AAPL", qty, price,
-    provenance: :strategy,
-    id: "dip-2026-10-02"
-  )
-
-case Raxol.Broker.Executor.run(executor, intent, context) do
+case Raxol.Broker.Executor.run(Raxol.Broker.Executor, intent, context) do
   {:ok, %{status: status, journaled: true}} -> {:sent, status}
   {:ok, %{journaled: false, journal_error: reason}} -> {:sent_unrecorded, reason}
   {:ok, :duplicate} -> :already_placed
@@ -273,29 +208,12 @@ case Raxol.Broker.Executor.run(executor, intent, context) do
 end
 ```
 
-Under `Raxol.Broker.Supervisor` the executor starts after the journal and
-restarts with it (`:rest_for_one`); the new executor closes any group the
-old one left open, including parked ASKs. The supervisor always binds the
-executor to its own journal: an `:executor` `:journal` naming another one
-makes `start_link/1` return `{:error, {:journal_mismatch, given}}`.
+Answer an ask with `approve/3`, `decline/3` or `close/3`. Approval re-reads the counters and
+re-runs the policy.
 
-The executor's `init` touches only the journal: it validates its options,
-prepares the MCP session without connecting (a live session still fails
-start), resolves and monitors the journal, claims it, and closes the groups
-left open. The session connects after `init`, without blocking the
-executor. Until it is ready, `run/3` and `approve/3` return
-`{:error, :port_not_ready}` and open nothing;
-`Raxol.Broker.Executor.await_port(executor, timeout \\ 30_000)` returns
-`:ok` once it is; a timeout above 4_294_000_000 ms is
-`{:error, {:invalid_timeout, :await_port, timeout}}`. When the connection
-fails, the session client dies while connecting, or the session dies, the
-executor stays up, logs it and reconnects after a backoff (`:reconnect_ms`,
-default 1 s, doubling to 60 s, reset once ready). A down endpoint therefore
-never restarts the executor and cannot exhaust the supervisor's restart
-budget, and nothing needs restarting by hand. A port that drops after the
-review but before the place closes the group as `port_not_ready` without
-writing `placing`, and a re-run of the same intent places once the port is
-back.
+The executor fills the risk context from its own read tools. Missing required data fails
+closed. Daily notional resets at midnight in New York. A drawdown denial disarms the
+broker and pauses runners until a fresh arm.
 
 `Raxol.Broker.Executor.child_spec/1` sets `shutdown` to the place timeout
 plus 5 s (35 s with the defaults), or to the `:shutdown` start option, a
@@ -686,9 +604,11 @@ unreadable emit timestamps are journaled dispatched as `"expired"` and
 never reach the executor. Configure `:max_age_ms` and a zero-arity UTC
 `:clock` through `Strategy.Supervisor`. Idempotency still prevents duplicates.
 
-Adding and stopping are journaled, so the broker starts every added
-strategy when it starts. The task acts on the broker running in its own VM
-(`iex -S mix`) when there is one, and otherwise opens the journal itself;
+Adding and stopping are journaled. With `:strategies` configured, the broker
+restores every added strategy when it starts. Stopping terminates the runner,
+and any intent already handed to the executor may still complete. The task
+acts on the broker running in its own VM (`iex -S mix`) when there is one
+and otherwise opens the journal itself;
 the journal's writer lock refuses it while the broker runs in another
 process.
 
@@ -712,98 +632,29 @@ children = [
 
 ## Decision journal
 
-`Raxol.Broker.Journal` records every order decision in one hash-chained
-journal per install, `~/.raxol/broker/journal` (override with
-`$RAXOL_BROKER_JOURNAL` or the `:path` option). Start it through
-`Raxol.Broker.Supervisor` (`:rest_for_one`, journal first), passing journal
-options under `:journal`. Group records are written only by the process
-holding the journal's claim, the executor, so callers go through
-`Raxol.Broker.Executor`; the sequence below is what it writes.
+`Raxol.Broker.Journal` is a hash-chained journal at `~/.raxol/broker/journal` (or
+`$RAXOL_BROKER_JOURNAL`), with directories 0700 and files 0600. Each decision is a group: the
+intent, a snapshot of the context, the verdicts, the review, any approval, `placing`, and one
+terminal record. `placing` is the write-ahead point: the journal prices the order and refuses one
+it cannot price. Every record is synced before the call returns.
 
-Each Writer call has a deadline, `:write_deadline` (default 60 s). A write
-that misses it may still land, so the journal never reports it as an
-error: it kills the Writer and stops with `{:writer_stalled, ms}`, and the
-executor stops with it. The kill does not promise that nothing lands, since
-a dirty IO NIF already running can finish the write after it. Both
-restart, and recovery reads what reached disk: a `placing` that landed closes as `crash_outcome_unknown` and keeps
-counting, and one that did not leaves its group closed as
-`crash_before_verdict`. A fsync slower than the deadline costs a restart;
-in exchange a dead disk cannot hang every order and cancel behind it.
+On start the journal verifies its chain. A damaged journal answers every call with
+`{:error, {:journal_damaged, offset}}`. A group left open by a crash closes as
+`crash_before_verdict` (no `placing`) or `crash_outcome_unknown` (it keeps counting).
 
-```elixir
-children = [{Raxol.Broker.Supervisor, journal: []}]
+An order counts toward `today_notional/2` and `orders_last_minute/2` from its `placing` record
+until a `:failed` response.
 
-{:ok, group} = Raxol.Broker.Journal.open_group(intent, context)
-:ok = Raxol.Broker.Journal.append_to_group(group, {:verdict, :pre_review, Policy.evaluate(intent, context)})
-:ok = Raxol.Broker.Journal.append_to_group(group, {:review, review_response})
-:ok = Raxol.Broker.Journal.append_to_group(group, {:verdict, :post_review, verdict})
-:ok = Raxol.Broker.Journal.append_to_group(group, {:approval, :approved, "operator"})
-:ok = Raxol.Broker.Journal.append_to_group(group, {:placing})
-# only now call place_*
-:ok = Raxol.Broker.Journal.append_to_group(group, {:order, :placed, order_response})
-```
+The chain has no key. It detects corruption and naive edits, but not someone who can rewrite the
+whole directory. A damaged journal cannot be repaired. To
+recover:
 
-A group is the intent, a snapshot of the policy context, each verdict, any
-human approval of an ASK, the review response, a `placing` record, and one
-terminal record: the order response (`:placed`, `:pending_approval`, `:failed`
-or `:unknown`), a DENY verdict, a declined approval, or `{:close, reason}`.
-`open_group/2` makes
-the intent durable before any review or order call; `append_group/1` writes a
-whole group as one contiguous run. Every record is synced before the call
-returns.
-
-`{:placing}` is the write-ahead point for the order call. The journal prices
-the order from the group's own intent and context (`Policy.notional/2`) and
-refuses an order it cannot price, so nothing unpriced can be sent. An order
-response is refused for a group with no `placing` record. Order and review
-responses are recorded as given, with floats written as decimal strings.
-
-Each record carries `prev_hash` and `hash` (SHA-256 of its canonical JSON),
-so changing, removing or truncating any committed record is detected. The
-journal directory is created mode 0700 and its files 0600, and a symlinked,
-foreign-owned or group- or other-writable directory is refused. On start the
-journal verifies the chain:
-
-  * A damaged journal answers every append and query with
-    `{:error, {:journal_damaged, offset}}`; `status/0` and `verify/0` name
-    the offset. No order can be sized against it.
-  * A group left open by a crash is closed before anything else is written.
-    Without a `placing` record it becomes DENY `crash_before_verdict`. With
-    one, the order call may have gone out, so it becomes
-    `crash_outcome_unknown` and keeps counting toward the caps.
-
-The chain has no key: it catches corruption and naive edits, not someone who
-can rewrite the whole directory.
-
-The policy context reads from an index built on start and kept current:
-
-```elixir
-{:ok, notional} = Raxol.Broker.Journal.today_notional(start_of_exchange_day_utc)
-{:ok, count} = Raxol.Broker.Journal.orders_last_minute(DateTime.utc_now())
-{:ok, pnl} = Raxol.Broker.Journal.realized_pnl_today(start_of_exchange_day_utc)
-```
-
-An order counts from the moment its `placing` record is written, at the
-notional recorded there, and stops counting only when its order response says
-`:failed`. Placed, in-flight and unknown-outcome orders all count; cancels,
-denials and groups that never reached `placing` do not. The live index and the
-one rebuilt at start agree. The caller chooses the day boundary.
-`realized_pnl_today/1` sums the realized P&L recorded with `append_fill/1`.
-
-### A damaged journal
-
-A damaged journal stops trading until an operator acts. There is no repair:
-the chain exists so history cannot be edited. To recover:
-
-1. Stop the broker and keep the damaged directory as evidence
+1. Stop the broker and move the directory aside as evidence
    (`mv ~/.raxol/broker/journal ~/.raxol/broker/journal.damaged-<date>`).
-2. Run `mix raxol.broker.replay --date <today> --journal <archived path>` to
-   see the offset of the first broken record.
-3. Do not trade again until the next exchange day. A new journal starts with
-   empty counters, so on the day of the move it knows nothing about orders
-   already placed: today's notional and order rate would start from zero.
-
-### Replay
+2. Run `mix raxol.broker.replay --date <today> --journal <archived path>` to find the first broken
+   offset.
+3. Don't trade for 24 hours. A new journal starts with empty counters, and the daily cap is a
+   rolling 24-hour window.
 
 ```sh
 mix raxol.broker.replay --date 2026-10-02 [--journal PATH] [--unredacted]
@@ -939,14 +790,13 @@ no live credentials. Child controllers and candidates are cleaned on failure too
 
 ## Fake server
 
-`Raxol.Broker.MCP.Fake` stands in for Robinhood's MCP server in tests, dry
-runs and backtests. It needs no account and opens no socket.
+`Raxol.Broker.MCP.Fake` is Robinhood's MCP server running in process, for tests, dry runs and
+backtests. It needs no account and opens no socket.
 
 ```elixir
 fake =
   Raxol.Broker.MCP.Fake.start(
     quotes: %{"AAPL" => "125.00"},
-    warnings: [],
     reject: ["GME"],
     order_states: ["queued", "confirmed", "filled"],
     faults: [{"place_equity_order", {:http, 429}}]
@@ -956,39 +806,19 @@ children = [
   {Raxol.Broker.Supervisor,
    executor: [session: Raxol.Broker.MCP.Fake.session(fake), account_number: "FAKE-0001", policy: policy]}
 ]
-
-Raxol.Broker.MCP.Fake.calls(fake)     # tools/call that reached it, with arguments
-Raxol.Broker.MCP.Fake.requests(fake)  # every exchange, :pending until it answers
-Raxol.Broker.MCP.Fake.orders(fake)
-
-{:ok, session} = Raxol.Broker.MCP.Client.start_link(Raxol.Broker.MCP.Fake.client_opts(fake))
 ```
 
-`client_opts/2` gives the read-only session a synthetic credential that can
-never refresh, so a dry run never reads your stored credential or reaches
-Robinhood's token endpoint (`mcp_opts/1` alone does not isolate it). That
-session retries a `429`, `502`, `503` or `504` with jittered doubling backoff
-(`:backoff` option), within the caller's timeout and never far enough to open
-its circuit breaker; the executor's order port never retries.
-
-`:accept` (or `Fake.accept/2`) limits the bearer tokens the Fake answers;
-any other gets the 401 Robinhood answers an invalid token. `forbid_calls/1`
-answers every `tools/call` 403, and `server/discover` always gets
-Robinhood's plain-text 400.
+`Fake.client_opts/2` gives a read-only session a synthetic credential that can never refresh, so a
+dry run never reads your stored credential.
 
 ## Tool catalog
 
-Every tool is classified from the frozen capture in
-`priv/robinhood/tools_list.json` (`Raxol.Broker.Tools.Catalog`): `:read`,
-`:review` (`review_*_order`, `preview_*_order`), `:write` (an explicit
-allowlist: `place_*_order`, `cancel_*_order`, `replace_*_order`, alert
-create/update) or `:unknown`. A tool the capture lacks, a write-shaped tool
-outside the allowlist, or a review or write tool whose schema changed on the
-live server is `:unknown`, and the executor and the read-only session refuse
-it. Each connect diffs the live list against the capture and logs the drift.
+`Raxol.Broker.Tools.Catalog` classifies each tool in `priv/robinhood/tools_list.json` as `:read`,
+`:review`, `:write` (an explicit allowlist) or `:unknown`. A tool missing from the capture, or a
+review or write tool whose schema changed on the live server, is `:unknown` and refused. Read tools
+are generated as typed functions (`Raxol.Broker.Tools.MarketData.get_equity_quotes/2`, and others).
 
-The read tools are generated as typed functions that validate arguments
-against the captured schema before sending:
+To refresh the capture:
 
 ```elixir
 {:ok, result} = Raxol.Broker.Tools.MarketData.get_equity_quotes(session, %{"symbols" => ["AAPL"]})
@@ -1063,45 +893,15 @@ order/cancel adapters are equity-only. Unknown tools remain refused.
 ```elixir
 :ok = Raxol.Broker.Login.run()
 {:ok, session} = Raxol.Broker.MCP.Client.start_link([])
-{:ok, tools} = Raxol.Broker.MCP.Client.list_tools(session)
 {:ok, result} = Raxol.Broker.MCP.Client.call(session, "get_accounts", %{})
 ```
 
-`Login.run/1` opens the browser on Robinhood's consent page and waits for the
-redirect on `http://127.0.0.1:<port>/callback`. The endpoints are pinned in
-`Raxol.Agent.Auth.Robinhood`; discovery metadata is fetched only to confirm
-them, and any difference stops the sign-in. The client registers itself
-(dynamic client registration, public client, PKCE S256), and the callback must
-carry the `state` it sent and `iss` equal to
-`https://agent.robinhood.com/mcp/trading`. The resulting credential is written
-encrypted; nothing is stored if any step fails.
+`Login.run/1` uses pinned endpoints, dynamic client registration, PKCE, and `state` and `iss`
+checks on a `127.0.0.1` callback. `Raxol.Broker.CredentialStore` writes the credential as an
+AES-256-GCM envelope to `~/.raxol/broker/robinhood.credential`. The key is kept in 1Password when
+`op` is installed, otherwise in the macOS keychain. On any other system the store refuses to write.
+Any process running as the same user can read the keychain item without a prompt: the keychain
+protects copies of `~/.raxol` that leave the machine, not the running account.
 
-### Credential at rest
-
-`Raxol.Broker.CredentialStore` keeps the credential in
-`~/.raxol/broker/robinhood.credential` (override with
-`$RAXOL_BROKER_CREDENTIAL`) as an AES-256-GCM envelope. The 256-bit key lives
-in 1Password when the `op` CLI is installed, otherwise in the macOS login
-keychain (service `raxol.broker.credential-key`, account `robinhood`). On any
-other system without `op` there is no key store, and the store returns
-`{:error, {:keychain_unavailable, :unsupported_os}}` instead of writing.
-
-The keychain item is created by `security`, so any process running as the
-same user can read it without a prompt. The keychain protects copies of
-`~/.raxol` that leave the machine (backups, dotfile sync), not the running
-account. The key is written over stdin and never appears in a process's
-arguments.
-
-### Session
-
-`Raxol.Broker.MCP.Client` is the only path to the MCP server. It refreshes the
-token shortly before it expires. On a 401 it refreshes once, however many
-callers are waiting, stores the rotated refresh token before using the new
-access token, and retries each request once. If the refreshed token is refused
-too, every call returns `{:error, :unauthorized}` until you sign in again; the
-session stops talking to the server but does not crash.
-
-Only the tools Robinhood marks read-only (`get_*`, `preview_scan`, `run_scan`,
-`search`) can be called. Orders, cancels, reviews, watchlist, alert and scan
-changes, and unknown names return `{:error, {:tool_denied, name}}` without a
-request, and `list_tools/1` lists only the allowed tools.
+`Raxol.Broker.MCP.Client` is the only path to the server. It refreshes the token before it expires,
+and on a 401 refreshes once and retries once. It calls only tools that Robinhood marks read-only.

@@ -281,24 +281,25 @@ defmodule Raxol.Broker.Dashboard do
     do: {%{model | status: "pick an approval with j/k first; nothing sent"}, []}
 
   defp answer(model, decision) do
-    cond do
-      ask = Enum.find(model.asks, &(&1.group_id == model.focus)) ->
+    case Enum.find(model.asks, &(&1.group_id == model.focus)) do
+      nil ->
+        {%{model | focus: nil, status: "the focused approval is gone; nothing sent"}, []}
+
+      ask ->
         model = %{model | status: "#{decision} #{ask.intent.id}: pending; outcome not yet known"}
 
         launch(model, :answer, fn ->
-          result =
-            case decision do
-              :approve -> Executor.approve(model.executor, ask.group_id, model.operator)
-              :decline -> Executor.decline(model.executor, ask.group_id, model.operator)
-            end
-
+          result = decide(model, ask.group_id, decision)
           {decision, ask.intent.id, result}
         end)
-
-      true ->
-        {%{model | focus: nil, status: "the focused approval is gone; nothing sent"}, []}
     end
   end
+
+  defp decide(model, group_id, :approve),
+    do: Executor.approve(model.executor, group_id, model.operator)
+
+  defp decide(model, group_id, :decline),
+    do: Executor.decline(model.executor, group_id, model.operator)
 
   defp describe({:ok, %{status: status}}), do: Atom.to_string(status)
   defp describe({:ok, :duplicate}), do: "duplicate"

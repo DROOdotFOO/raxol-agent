@@ -34,13 +34,7 @@ defmodule Raxol.Broker.HaltRequest do
     with :ok <- directory(journal_path) do
       case File.open(marker, [:write, :binary, :exclusive]) do
         {:ok, io} ->
-          result =
-            with :ok <- File.chmod(marker, 0o600),
-                 :ok <- :file.sync(io),
-                 do: trusted(marker)
-
-          closed = File.close(io)
-          if result == :ok, do: closed, else: result
+          sync_marker(marker, io)
 
         {:error, :eexist} ->
           trusted(marker)
@@ -49,6 +43,16 @@ defmodule Raxol.Broker.HaltRequest do
           {:error, reason}
       end
     end
+  end
+
+  defp sync_marker(marker, io) do
+    result =
+      with :ok <- File.chmod(marker, 0o600),
+           :ok <- :file.sync(io),
+           do: trusted(marker)
+
+    closed = File.close(io)
+    if result == :ok, do: closed, else: result
   end
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)

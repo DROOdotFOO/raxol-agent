@@ -39,7 +39,6 @@ defmodule Raxol.Web3.TestSupport.TLSEndpoint do
   # id-ce-subjectAltName
   @san_oid {2, 5, 29, 17}
 
-  @accept_timeout_ms 5_000
   @handshake_timeout_ms 5_000
   @recv_timeout_ms 5_000
 
@@ -77,12 +76,13 @@ defmodule Raxol.Web3.TestSupport.TLSEndpoint do
 
     pid = spawn_link(fn -> init(owner, ip, config, respond) end)
 
+    # Blocks on the listener's own report that `:ssl.listen/2` returned, not on
+    # a clock: on a starved runner that can take longer than any deadline worth
+    # writing. The listener is linked, so a listen that fails kills the test
+    # with its reason rather than leaving this receive waiting.
     receive do
       {:tls_endpoint_ready, ^pid, port} ->
         {:ok, %{pid: pid, port: port, cacerts: Keyword.fetch!(config, :cacerts)}}
-    after
-      @accept_timeout_ms ->
-        exit({:tls_endpoint_never_listened, pid})
     end
   end
 
@@ -123,8 +123,11 @@ defmodule Raxol.Web3.TestSupport.TLSEndpoint do
     end
   end
 
+  # Accepts for as long as the test lives. The listener is linked to the test
+  # process, so it stops with it; an accept deadline would only close a
+  # listener the test had not yet dialled on a slow runner.
   defp accept_one(lsock, owner, respond) do
-    case :ssl.transport_accept(lsock, @accept_timeout_ms) do
+    case :ssl.transport_accept(lsock, :infinity) do
       {:ok, tsock} -> handshake(tsock, owner, respond)
       {:error, _reason} -> :stop
     end
