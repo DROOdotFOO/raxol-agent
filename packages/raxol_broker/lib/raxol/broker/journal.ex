@@ -93,12 +93,13 @@ defmodule Raxol.Broker.Journal do
 
   @recent 20
   @event_types ~w(emit dispatch strategy mode halt resolve)
+  @observation_types ~w(reconcile_issue)
   # Halt reasons that pause the strategy runners, and the pause they set;
   # and the reasons that end one, written only by `record_resume/2`.
   @pauses %{"drawdown_halt" => :drawdown_halt, "dead_man_pause" => :dead_man}
   @resumes %{"dead_man_resume" => :dead_man}
   @types ~w(intent context verdict review approval placing order close fill day_baseline) ++
-           @event_types
+           @event_types ++ @observation_types
   @phases [:pre_review, :post_review]
   @order_statuses [:placed, :pending_approval, :failed, :unknown]
   @decisions [:approved, :declined]
@@ -180,7 +181,8 @@ defmodule Raxol.Broker.Journal do
   @doc "Capture the armed generation for a broker attempt."
   @spec placement_generation(server(), map()) :: reference() | nil
   def placement_generation(server, binding) do
-    with {:ok, generation} <- arm_generation(server),
+    with false <- binding["session_binding"] == "unverified",
+         {:ok, generation} <- arm_generation(server),
          false <- halt_pending?(server),
          {:ok, :armed, record} <- mode(server),
          true <- bound_arm?(server, record),
@@ -706,6 +708,18 @@ defmodule Raxol.Broker.Journal do
     GenServer.call(server, {:resolve, Codec.term(fields)}, :infinity)
   end
 
+  @doc "Replace the claimant's session, carrying an arm only across a proven refresh."
+  @spec replace_session(map(), map(), boolean(), server()) :: :ok | {:error, term()}
+  def replace_session(previous, next, continuous?, server) do
+    GenServer.call(server, {:replace_session, previous, next, continuous?}, :infinity)
+  end
+
+  @doc "Persist ambiguous proposal identity without resolving or freeing the group."
+  @spec record_approval_ambiguity(group_id(), server()) :: :ok | {:error, term()}
+  def record_approval_ambiguity(group_id, server) do
+    GenServer.call(server, {:approval_ambiguity, group_id}, :infinity)
+  end
+
   defp baseline_value(table, key) do
     case :ets.lookup(table, key) do
       [{_key, value}] -> value
@@ -749,6 +763,27 @@ defmodule Raxol.Broker.Journal do
 
   def handle_call(_request, _from, %{status: status} = state) when status != :ok,
     do: {:reply, {:error, refusal(status)}, state}
+
+  def handle_call({:replace_session, previous, next, continuous?}, {caller, _}, state) do
+    with :ok <- claimant(state, caller, nil),
+         ^previous <- executor_authorization(state.table) do
+      replace_session_binding(state, previous, next, continuous?)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+      _ -> {:reply, {:error, :executor_configuration_mismatch}, state}
+    end
+  end
+
+  def handle_call({:approval_ambiguity, id}, {caller, _}, state) do
+    with :ok <- claimant(state, caller, id),
+         [{{:unresolved, ^id}, %{"status" => "pending_approval"} = entry}] <-
+           :ets.lookup(state.table, {:unresolved, id}) do
+      persist_approval_ambiguity(state, id, entry)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+      _ -> {:reply, {:error, :unknown_approval}, state}
+    end
+  end
 
   def handle_call(:open_groups, _from, state) do
     ids = state.open |> Enum.sort_by(fn {_id, group} -> group.seq end) |> Enum.map(&elem(&1, 0))
@@ -848,6 +883,51 @@ defmodule Raxol.Broker.Journal do
       {:reply, :ok, state}
     else
       {:error, reason} -> refuse(state, reason)
+    end
+  end
+
+  defp persist_approval_ambiguity(state, _id, %{
+         "reconcile_issue" => "ambiguous_approval_identity"
+       }),
+       do: {:reply, :ok, state}
+
+  defp persist_approval_ambiguity(state, id, _entry) do
+    record = %{
+      "kind" => "broker",
+      "type" => "reconcile_issue",
+      "at" => iso(state.clock.()),
+      "group_id" => id,
+      "reason" => "ambiguous_approval_identity"
+    }
+
+    case write(state, [record]) do
+      {:ok, _offsets} ->
+        Index.event(state.table, record)
+        {:reply, :ok, state}
+
+      {:error, reason} ->
+        refuse(state, reason)
+    end
+  end
+
+  defp replace_session_binding(state, previous, next, continuous?) do
+    generation = placement_generation(state.table, previous)
+    :ets.insert(state.table, {:executor_authorization, next})
+
+    case {continuous?, generation, mode(state.table)} do
+      {true, generation, {:ok, :armed, record}} when is_reference(generation) ->
+        fields = Map.merge(record, next) |> Map.put("session_transition", "refresh")
+        append_event_record(state, "mode", fields)
+
+      {_, _, {:ok, :armed, _record}} ->
+        append_event_record(state, "mode", %{
+          "mode" => "disarmed",
+          "reason" => "credential_changed",
+          "by" => "executor"
+        })
+
+      _ ->
+        {:reply, :ok, state}
     end
   end
 

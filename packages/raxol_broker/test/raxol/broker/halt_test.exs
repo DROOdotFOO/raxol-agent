@@ -75,12 +75,12 @@ defmodule Raxol.Broker.HaltTest do
     assert_receive {:DOWN, ^ref, :process, ^hook, _}, 5_000
   end
 
-  defp order_page(orders) do
+  defp order_page(orders, cursor \\ nil) do
     {:result,
      %{
        "isError" => false,
        "content" => [
-         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders})}
+         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders, "next" => cursor})}
        ]
      }}
   end
@@ -334,6 +334,30 @@ defmodule Raxol.Broker.HaltTest do
                orders: {:error, {:incomplete, [^id], _}},
                results: [%{id: ^id, kind: :cancel, outcome: "placed"}]
              } = kill!(ctx)
+    end
+
+    test "orders on a page with an unreadable continuation are still cancelled" do
+      ctx = broker!()
+      :placed = place!(ctx, "usable-page")
+      [%{"order_id" => id}] = Fake.orders(ctx.fake)
+
+      Fake.on_call(ctx.fake, "get_equity_orders", fn
+        %{"state" => "queued"} ->
+          order_page([%{"order_id" => id, "state" => "queued"}], false)
+
+        _ ->
+          :answer
+      end)
+
+      assert %{
+               complete: false,
+               orders:
+                 {:error,
+                  {:incomplete, [^id], [{"get_equity_orders", "queued", :unreadable_cursor}]}},
+               results: [%{kind: :cancel, id: ^id, outcome: "placed"}]
+             } = kill!(ctx)
+
+      assert Journal.halt_pending?(ctx.journal)
     end
 
     test "a second kill sends again a cancel the first could not confirm" do

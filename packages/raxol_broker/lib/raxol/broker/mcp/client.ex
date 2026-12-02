@@ -61,6 +61,7 @@ defmodule Raxol.Broker.MCP.Client do
   require Logger
 
   alias Raxol.Agent.Auth.Credential
+  alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Session
   alias Raxol.Broker.CredentialStore
   alias Raxol.Broker.MCP.Client.{Backoff, Refresh, State}
@@ -87,10 +88,10 @@ defmodule Raxol.Broker.MCP.Client do
     GenServer.start_link(__MODULE__, opts, gen_opts)
   end
 
-  @doc "The connected session's registration fingerprint and whether it uses Robinhood."
-  @spec registration(GenServer.server()) :: {:ok, String.t(), boolean()} | {:error, term()}
-  def registration(server) do
-    GenServer.call(server, :registration)
+  @doc "The authenticated bearer fingerprint and whether the connection is the in-process Fake."
+  @spec arm_session(GenServer.server()) :: {:ok, String.t(), boolean()} | {:error, term()}
+  def arm_session(server) do
+    GenServer.call(server, :arm_session)
   catch
     :exit, _reason -> {:error, :client_down}
   end
@@ -191,12 +192,18 @@ defmodule Raxol.Broker.MCP.Client do
 
   def handle_call(:live_tools, _from, state), do: {:reply, {:error, :not_connected}, state}
 
-  def handle_call(:registration, _from, %State{status: :ready} = state) do
-    real? = URI.parse(state.config.url).host == URI.parse(Session.url()).host
-    {:reply, {:ok, Session.registration(state.credential), real?}, state}
+  def handle_call(:arm_session, _from, %State{status: :ready} = state) do
+    %{url: url, mcp: opts} = state.config
+
+    if Session.armable?(url, opts) do
+      fake? = Fake.session?(url, opts)
+      {:reply, {:ok, Session.fingerprint(state.credential, fake?), fake?}, state}
+    else
+      {:reply, {:error, :unverified_arming_session}, state}
+    end
   end
 
-  def handle_call(:registration, _from, state), do: {:reply, {:error, :not_connected}, state}
+  def handle_call(:arm_session, _from, state), do: {:reply, {:error, :not_connected}, state}
 
   def handle_call({:list_tools, _timeout}, _from, %State{status: :unauthorized} = state),
     do: {:reply, {:error, :unauthorized}, state}

@@ -315,6 +315,20 @@ defmodule Raxol.Broker.MCP.Fake do
     |> Enum.map(&order_view/1)
   end
 
+  @doc false
+  @spec session?(term(), keyword()) :: boolean()
+  def session?(@url, opts) do
+    with false <- Keyword.has_key?(opts, :command),
+         false <- Keyword.has_key?(opts, :transport),
+         exchange when is_function(exchange, 3) <- opts[:exchange] do
+      :erlang.fun_info(exchange, :module) == {:module, __MODULE__}
+    else
+      _ -> false
+    end
+  end
+
+  def session?(_url, _opts), do: false
+
   @doc """
   A sandbox `Raxol.Broker.Executor.Port.MCP.start/2` spec reaching this Fake,
   with the pooled concurrency `Raxol.Broker.Session.spec/2` gives Robinhood.

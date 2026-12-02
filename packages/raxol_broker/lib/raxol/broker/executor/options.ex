@@ -172,7 +172,7 @@ defmodule Raxol.Broker.Executor.Options do
   defp fetch_session(opts) do
     case {Keyword.get(opts, :session), Keyword.has_key?(opts, :credential)} do
       {spec, _live} when is_list(spec) and spec != [] -> {:ok, spec}
-      {nil, true} -> {:ok, []}
+      {spec, true} when spec in [nil, []] -> {:ok, []}
       _ -> {:error, :session_required}
     end
   end

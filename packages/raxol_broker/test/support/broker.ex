@@ -51,7 +51,7 @@ defmodule Raxol.Broker.Test.Broker do
       Journal.executor_authorization(journal) ||
         Map.merge(Journal.authorization("FAKE-0001", policy()), %{
           "fixture_arm" => true,
-          "registration" => nil
+          "session_binding" => nil
         })
 
     {:ok, generation} = Journal.arm_generation(journal)

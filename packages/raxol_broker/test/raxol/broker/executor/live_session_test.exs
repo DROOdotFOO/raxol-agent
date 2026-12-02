@@ -6,8 +6,8 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
   use ExUnit.Case, async: true
 
   alias Raxol.Agent.Auth.Credential
-  alias Raxol.Broker.{CredentialStore, Executor, Intent, Journal, Session}
-  alias Raxol.Broker.MCP.Fake
+  alias Raxol.Broker.{CredentialStore, Executor, Intent, Journal, Mode, Session}
+  alias Raxol.Broker.MCP.{Client, Fake}
   alias Raxol.Broker.Policy.Context
   alias Raxol.Broker.Test.{AuthServer, Broker, Fixtures, MemoryKeys}
 
@@ -153,6 +153,128 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
     assert place!(executor, "after-sign-in") == {:error, :not_armed}
     :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     assert {:ok, %{status: :placed}} = place!(executor, "after-arm")
+  end
+
+  test "a proven refresh carries the arm to the rotated bearer and across restart", ctx do
+    executor = executor!(ctx)
+    :ok = Broker.arm!(ctx.journal)
+    {:ok, :armed, before} = Journal.mode(ctx.journal)
+
+    Fake.accept(ctx.fake, [ctx.refreshed["access_token"]])
+    refresh_executor(executor, :refresh)
+    assert :ok = Executor.await_port(executor)
+
+    assert {:ok, :armed, %{"session_transition" => "refresh"} = after_refresh} =
+             Journal.mode(ctx.journal)
+
+    refute before["session_binding"] == after_refresh["session_binding"]
+    assert {:ok, %{status: :placed}} = place!(executor, "rotated")
+    GenServer.stop(executor)
+    assert {:ok, %{status: :placed}} = place!(executor!(ctx), "rotated-restart")
+  end
+
+  test "same registration replacement needs a fresh arm on takeover and on startup", ctx do
+    executor = executor!(ctx)
+    :ok = Broker.arm!(ctx.journal)
+    {:ok, old} = CredentialStore.fetch(ctx.store)
+    first = %{old | access_token: "replacement-session-one"}
+    :ok = CredentialStore.put(first, ctx.store)
+    Fake.accept(ctx.fake, [first.access_token])
+
+    refresh_executor(executor, :replacement)
+    assert :ok = Executor.await_port(executor)
+    assert {:error, :not_armed} = place!(executor, "replacement-takeover")
+    assert {:ok, :disarmed, %{"reason" => "credential_changed"}} = Journal.mode(ctx.journal)
+    assert AuthServer.refresh_count(ctx.auth) == 0
+
+    :ok = Broker.arm!(ctx.journal)
+    GenServer.stop(executor)
+    next = %{old | access_token: "replacement-session-two"}
+    :ok = CredentialStore.put(next, ctx.store)
+    Fake.accept(ctx.fake, [next.access_token])
+    assert {:error, :not_armed} = place!(executor!(ctx), "replacement-on-start")
+    assert Fake.calls(ctx.fake, "place_") == []
+  end
+
+  test "matching managed sessions arm with explicit consent", ctx do
+    {:ok, credential} = CredentialStore.fetch(ctx.store)
+    fake = Fake.start(accept: [credential.access_token], trade_approvals: true)
+    executor = executor!(%{ctx | fake: fake})
+    client = start_supervised!({Client, Fake.client_opts(fake, credential: credential)})
+    assert {:ok, _} = Client.list_tools(client)
+
+    assert {:ok, _} =
+             Mode.arm(
+               journal: ctx.journal,
+               client: client,
+               account: "FAKE-0001",
+               policy_path: Broker.policy_file!(ctx.base),
+               confirm: fn _ -> "ARM" end
+             )
+
+    assert {:ok, %{status: :pending_approval}} = place!(executor, "confirmed-session")
+  end
+
+  test "a read client presenting a different bearer cannot arm the executor", ctx do
+    executor = executor!(ctx)
+    {:ok, old} = CredentialStore.fetch(ctx.store)
+    other = %{old | access_token: "separate-client-session"}
+    Fake.accept(ctx.fake, [old.access_token, other.access_token])
+    client = start_supervised!({Client, Fake.client_opts(ctx.fake, credential: other)})
+    assert {:ok, _} = Client.list_tools(client)
+
+    assert {:error, :executor_configuration_mismatch} =
+             Mode.arm(
+               journal: ctx.journal,
+               client: client,
+               account: "FAKE-0001",
+               policy_path: Broker.policy_file!(ctx.base),
+               confirm: fn _ -> flunk("unexpected prompt") end
+             )
+
+    assert {:error, :not_armed} = place!(executor, "unchecked-bearer")
+  end
+
+  test "a raw live session is usable for cleanup but has no placement authorization", ctx do
+    Fake.accept(ctx.fake, nil)
+    executor = Broker.executor!(ctx.journal, ctx.fake)
+    :ok = Broker.arm!(ctx.journal)
+    assert {:ok, %{status: :placed}} = place!(executor, "before-session-replacement")
+    [%{"order_id" => order_id}] = Fake.orders(ctx.fake)
+    GenServer.stop(executor)
+
+    session = Fake.session(ctx.fake)
+    exchange = session[:exchange]
+
+    raw =
+      Keyword.put(session, :exchange, fn vetted, request, opts ->
+        exchange.(vetted, request, opts)
+      end)
+
+    executor = Broker.executor!(ctx.journal, ctx.fake, mode: :live, session: raw)
+    client = start_supervised!({Client, Fake.client_opts(ctx.fake)})
+    assert {:ok, _} = Client.list_tools(client)
+
+    assert {:error, :unverified_arming_session} =
+             Mode.arm(
+               journal: ctx.journal,
+               client: client,
+               account: "FAKE-0001",
+               policy_path: Broker.policy_file!(ctx.base),
+               confirm: fn _ -> flunk("unexpected prompt") end
+             )
+
+    assert {:error, :not_armed} = place!(executor, "unverified-session")
+    {:ok, cancel} = Intent.cancel(order_id, provenance: :human)
+    assert {:ok, %{status: :placed}} = Executor.run(executor, cancel, %Context{})
+  end
+
+  defp refresh_executor(executor, origin) do
+    :erlang.trace(executor, true, [:receive])
+    send(executor, :refresh_due)
+    assert_receive {:trace, ^executor, :receive, {_ref, {:ok, %Credential{}, ^origin}}}, 5_000
+    :erlang.trace(executor, false, [:receive])
+    :sys.get_state(executor)
   end
 
   test "a refresh takes over a newer credential another session stored", ctx do

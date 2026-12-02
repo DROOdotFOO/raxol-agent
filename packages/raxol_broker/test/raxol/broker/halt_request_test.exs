@@ -128,6 +128,73 @@ defmodule Raxol.Broker.HaltRequestTest do
     assert Journal.halt_pending?(ctx.journal)
   end
 
+  test "a still-open acknowledged order keeps the marker until a clean sweep" do
+    ctx = Broker.journal!()
+    fake = Fake.start(trade_approvals: true)
+    executor = Broker.executor!(ctx.journal, fake)
+    :ok = Broker.arm!(ctx.journal)
+
+    for _ <- 1..2 do
+      {:ok, intent} =
+        Intent.limit(:buy, "AAPL", Broker.d("1"), Broker.d("125"), provenance: :human)
+
+      assert {:ok, %{status: :pending_approval}} = Executor.run(executor, intent, %Context{})
+    end
+
+    [first, _pending] = Fake.approvals(fake)
+    :ok = Fake.resolve_approval(fake, first["approval_id"], "approved")
+    [%{"order_id" => id} = open_order] = Fake.orders(fake)
+
+    Fake.on_call(fake, "get_equity_orders", fn
+      %{"state" => "queued"} ->
+        {:result,
+         %{
+           "isError" => false,
+           "content" => [
+             %{"type" => "text", "text" => Jason.encode!(%{"orders" => [open_order]})}
+           ]
+         }}
+
+      _ ->
+        :answer
+    end)
+
+    options = [
+      path: ctx.path,
+      journal: ctx.journal,
+      executor: executor,
+      strategies: :no_strategies
+    ]
+
+    worker = start_supervised!({HaltRequest, options})
+    :erlang.trace(worker, true, [:receive])
+    :ok = HaltRequest.request(ctx.path)
+    send(worker, :poll)
+
+    assert_receive {:trace, ^worker, :receive,
+                    {:halt_result, _, {:ok, %{complete: false} = summary}}},
+                   5_000
+
+    assert {:error, {:incomplete, [^id], [{:orders_still_open_after_cleanup, [^id]}]}} =
+             summary.orders
+
+    assert Enum.map(summary.results, & &1.outcome) == ["placed", "placed"]
+    assert %{task: nil} = :sys.get_state(worker)
+    assert File.exists?(HaltRequest.path(ctx.path))
+    assert Journal.halt_pending?(ctx.journal)
+    assert Fake.calls(fake, "cancel_") == ["cancel_equity_order"]
+
+    stop_supervised!(HaltRequest)
+    Fake.on_call(fake, "get_equity_orders", fn _ -> :answer end)
+    worker = start_supervised!({HaltRequest, options})
+    :erlang.trace(worker, true, [:receive])
+    assert_receive {:trace, ^worker, :receive, {:halt_result, _, {:ok, %{complete: true}}}}, 5_000
+    :sys.get_state(worker)
+    refute File.exists?(HaltRequest.path(ctx.path))
+    refute Journal.halt_pending?(ctx.journal)
+    assert Fake.calls(fake, "cancel_") == ["cancel_equity_order"]
+  end
+
   test "a refused final journal write cannot acknowledge or remove the marker" do
     ctx = Broker.journal!()
     fake = Fake.start()

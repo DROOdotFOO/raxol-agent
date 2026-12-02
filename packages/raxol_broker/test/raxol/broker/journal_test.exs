@@ -16,7 +16,7 @@ defmodule Raxol.Broker.JournalTest do
     start!(opts)
     journal = opts[:name]
     context = context()
-    binding = Map.put(Journal.authorization("FAKE-0001", context.policy), "registration", nil)
+    binding = Map.put(Journal.authorization("FAKE-0001", context.policy), "session_binding", nil)
     :ok = Journal.claim(journal, binding)
     {:ok, generation} = Journal.arm_generation(journal)
     :ok = Journal.record_armed(binding, journal, generation)

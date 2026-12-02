@@ -142,6 +142,26 @@ defmodule Raxol.Broker.Journal.Index do
 
   def event(table, %{
         "kind" => "broker",
+        "type" => "reconcile_issue",
+        "group_id" => id,
+        "reason" => "ambiguous_approval_identity"
+      }) do
+    key = {:unresolved, id}
+
+    case :ets.lookup(table, key) do
+      [{^key, entry}] ->
+        :ets.insert(
+          table,
+          {key, Map.put(entry, "reconcile_issue", "ambiguous_approval_identity")}
+        )
+
+      _ ->
+        true
+    end
+  end
+
+  def event(table, %{
+        "kind" => "broker",
         "type" => "resolve",
         "group_id" => id,
         "resolution" => resolution

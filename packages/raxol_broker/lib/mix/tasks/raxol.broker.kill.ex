@@ -84,8 +84,11 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
       {:ok, summary} ->
         report(summary)
 
-        if summary.complete and is_nil(Journal.halt_incomplete(journal)),
-          do: clear_marker(journal)
+        if summary.complete and is_nil(Journal.halt_incomplete(journal)) do
+          clear_marker(journal)
+        else
+          Mix.raise("halt incomplete; check the journal and Robinhood app")
+        end
 
       {:error, summary} ->
         report(summary)
@@ -108,8 +111,8 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
     CLI.info("orders: #{listed(summary.orders)}  approvals: #{listed(summary.approvals)}")
     Enum.each(summary.results, &CLI.info("#{&1.kind} #{&1.id}: #{&1.outcome}"))
 
-    if not summary.complete,
-      do: CLI.info("halt incomplete; arming remains blocked after a durable disarm")
+    if not summary.complete and summary.disarmed == :ok,
+      do: CLI.info("arming remains blocked by the durable halt fence")
   end
 
   defp listed({:ok, ids}), do: Integer.to_string(length(ids))

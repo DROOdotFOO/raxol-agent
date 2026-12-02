@@ -134,6 +134,7 @@ defmodule Raxol.Broker.Executor do
     Policy
   }
 
+  alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Session
   alias Raxol.Broker.Journal.Codec
   alias Raxol.Broker.Policy.{Context, ContextBuilder}
@@ -270,7 +271,8 @@ defmodule Raxol.Broker.Executor do
          {:ok, client_spec} <- prepare_port(config),
          {:ok, journal_ref} <- monitor_journal(config.journal),
          binding = configured_binding(config),
-         :ok <- safe(fn -> Journal.claim(config.journal, binding) end) do
+         :ok <- safe(fn -> Journal.claim(config.journal, binding) end),
+         :ok <- invalidate_replaced_session(config.journal, binding) do
       state = base_state(config, client_spec, journal_ref)
       close_orphans(state)
       {:ok, state, {:continue, :connect}}
@@ -294,16 +296,34 @@ defmodule Raxol.Broker.Executor do
   defp configured_binding(config) do
     fields = Journal.authorization(config.account, config.policy)
 
-    registration =
-      case config.credential do
-        %{credential: credential} -> Session.registration(credential)
-        nil -> nil
-      end
-
     Map.merge(fields, %{
-      "registration" => registration,
+      "session_binding" => session_binding(config),
       "customer_approval_guard" => config.require_customer_approval
     })
+  end
+
+  defp session_binding(%{session: session, credential: nil}) do
+    if Fake.session?(session[:url], session),
+      do: nil,
+      else: "unverified"
+  end
+
+  defp session_binding(%{session: session, credential: %{credential: credential}}) do
+    url = Keyword.get(session, :url, Session.url())
+
+    if Session.armable?(url, session),
+      do: Session.fingerprint(credential, Fake.session?(url, session)),
+      else: "unverified"
+  end
+
+  defp invalidate_replaced_session(journal, %{"session_binding" => next}) do
+    with {:ok, :armed, %{"session_binding" => previous} = record} when previous != next <-
+           Journal.mode(journal),
+         true <- Journal.bound_arm?(journal, record) do
+      safe(fn -> Mode.disarm("credential_changed", journal: journal, by: "executor") end)
+    else
+      _ -> :ok
+    end
   end
 
   # The claim lives in the journal's memory, so a journal restart drops it.
@@ -668,19 +688,21 @@ defmodule Raxol.Broker.Executor do
   defp start_refresh(%{credential: nil} = state), do: state
 
   defp start_refresh(%{credential: held} = state) do
-    task = Task.async(fn -> Session.refresh(held.credential, held.store, held.auth) end)
+    task =
+      Task.async(fn -> Session.refresh_with_origin(held.credential, held.store, held.auth) end)
+
     %{state | refresh: task}
   end
 
-  defp refreshed(state, {:ok, credential}), do: use_credential(state, credential)
+  defp refreshed(state, {:ok, credential, origin}), do: use_credential(state, credential, origin)
 
-  defp refreshed(state, {:unpersisted, credential, reason}) do
+  defp refreshed(state, {:unpersisted, credential, reason, origin}) do
     Logger.error(
       "[Broker.Executor] refreshed, but the rotated credential could not be stored " <>
         "(#{inspect(collapse(reason), structs: false)}); it is used until this executor stops"
     )
 
-    use_credential(state, credential)
+    use_credential(state, credential, origin)
   end
 
   # Robinhood refusing the refresh token means the grant is gone: disarm,
@@ -711,12 +733,12 @@ defmodule Raxol.Broker.Executor do
   defp rejected?(:no_refresh_token), do: true
   defp rejected?(_transient), do: false
 
-  defp use_credential(state, credential) do
+  defp use_credential(state, credential, origin) do
     refreshed = %{state | credential: %{state.credential | credential: credential}}
     binding = configured_binding(refreshed)
 
     with {:ok, client_spec} <- prepare_port(refreshed),
-         :ok <- update_binding(state, binding) do
+         :ok <- update_binding(state, credential, binding, origin) do
       %{refreshed | client_spec: client_spec, binding: binding}
       |> schedule_refresh()
       |> restart_port()
@@ -730,12 +752,15 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  defp update_binding(%{binding: binding}, binding), do: :ok
+  defp update_binding(state, credential, binding, origin) do
+    old_subject = state.credential.credential.user_uuid
+    new_subject = credential.user_uuid
+    same_subject? = is_nil(old_subject) or is_nil(new_subject) or old_subject == new_subject
+    custom_refresh? = Keyword.has_key?(state.credential.auth, :http_fn)
+    fake? = Fake.session?(state.session[:url], state.session)
+    continuous? = origin == :refresh and same_subject? and (not custom_refresh? or fake?)
 
-  defp update_binding(state, binding) do
-    with :ok <- safe(fn -> Journal.claim(state.journal, binding) end) do
-      safe(fn -> Mode.disarm("credential_changed", journal: state.journal, by: "executor") end)
-    end
+    safe(fn -> Journal.replace_session(state.binding, binding, continuous?, state.journal) end)
   end
 
   # A review in flight finishes on the old session first.
@@ -1335,6 +1360,17 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
+  defp commit_resolution(
+         journal,
+         {:unresolved, %{reason: :ambiguous_approval_identity} = failure},
+         {resolved, failures}
+       ) do
+    case safe(fn -> Journal.record_approval_ambiguity(failure.group_id, journal) end) do
+      :ok -> {resolved, [failure | failures]}
+      {:error, reason} -> {resolved, [Map.put(failure, :journal_error, reason) | failures]}
+    end
+  end
+
   defp commit_resolution(_journal, {:unresolved, failure}, {resolved, failures}),
     do: {resolved, [failure | failures]}
 
@@ -1473,7 +1509,7 @@ defmodule Raxol.Broker.Executor do
     {unique, repeated} = Enum.split_with(identified, &(counts[&1["approval_id"]] == 1))
 
     missing ++
-      Enum.map(repeated, &resolution_failure(&1, :ambiguous_approval_id)) ++
+      Enum.map(repeated, &resolution_failure(&1, :ambiguous_approval_identity)) ++
       (unique
        |> Enum.chunk_every(@approvals_per_call)
        |> Enum.flat_map(&resolve_pending_chunk(state, &1, bound)))
@@ -1508,14 +1544,25 @@ defmodule Raxol.Broker.Executor do
   defp index_approval(_row, indexed), do: indexed
 
   defp resolve_approval(entry, approvals, account) do
-    case approvals[entry["approval_id"]] do
-      [approval] ->
-        if account_matches?(approval, account),
-          do: approval_resolution(entry, approval),
-          else: [resolution_failure(entry, :unverified_approval_account)]
+    id = entry["approval_id"]
 
-      _ ->
-        [resolution_failure(entry, :unverified_approval)]
+    case approvals[id] do
+      [approval] -> resolve_approval_row(entry, approval, account, id)
+      nil -> [resolution_failure(entry, :unverified_approval)]
+      _ -> [resolution_failure(entry, :ambiguous_approval_identity)]
+    end
+  end
+
+  defp resolve_approval_row(entry, approval, account, id) do
+    cond do
+      row_identity(approval, "approval_id") != id ->
+        [resolution_failure(entry, :ambiguous_approval_identity)]
+
+      not account_matches?(approval, account) ->
+        [resolution_failure(entry, :unverified_approval_account)]
+
+      true ->
+        approval_resolution(entry, approval)
     end
   end
 
@@ -1593,7 +1640,9 @@ defmodule Raxol.Broker.Executor do
         attempted = Map.new(first.results, &{{&1.kind, &1.id}, true})
         cancels = halt_intents(orders, :cancel, attempted)
         results = first.results ++ send_halt_orders(state, bound, cancels)
-        orders = merge_listings(first.orders, orders, [])
+        lingering = Enum.filter(listed_ids(orders), &Map.has_key?(attempted, {:cancel, &1}))
+        errors = if lingering == [], do: [], else: [{:orders_still_open_after_cleanup, lingering}]
+        orders = merge_listings(first.orders, orders, errors)
         approvals = merge_listings(first.approvals, approvals, pending_approval_errors(approvals))
         {:reply, {:ok, %{orders: orders, approvals: approvals, results: results}}, state}
 

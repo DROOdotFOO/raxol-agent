@@ -41,7 +41,7 @@ defmodule Raxol.Broker.Executor.Read do
     end
   end
 
-  @doc "Read a listing and retain successfully decoded earlier pages for safe cleanup."
+  @doc "Read a listing and retain successfully decoded rows for safe cleanup."
   @spec listing_partial(
           Port.t() | nil,
           Catalog.session(),
@@ -62,7 +62,7 @@ defmodule Raxol.Broker.Executor.Read do
     do: {:error, flatten(acc), {:too_many_pages, tool}}
 
   defp pages(port, tool, args, keys, timeout, left, acc, seen) do
-    case Response.page(Port.call(port, tool, args, timeout), keys) do
+    case Response.page_partial(Port.call(port, tool, args, timeout), keys) do
       {:ok, items, nil} ->
         {:ok, flatten([items | acc])}
 
@@ -81,6 +81,9 @@ defmodule Raxol.Broker.Executor.Read do
             [next | seen]
           )
         end
+
+      {:error, items, reason} ->
+        {:error, flatten([items | acc]), reason}
 
       {:error, reason} ->
         {:error, flatten(acc), reason}

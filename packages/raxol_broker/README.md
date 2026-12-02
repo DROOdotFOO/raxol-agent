@@ -411,7 +411,7 @@ A person answers an ASK later with `approve(executor, token, "name")`,
   connected the executor stays up and refuses with
   `{:error, :port_not_ready}` until it reconnects.
 * **Armed or disarmed.** Ordinary orders need an arm for the journal,
-  account, policy and, for Robinhood, the OAuth registration. Disarmed
+  account, policy and, for Robinhood, the authenticated bearer session. Disarmed
   intents fetch no context and close `not_armed`. A fresh arm starts a
   new generation. The journal checks that generation and the halt fence
   when accepting `placing`. Once that append is accepted, the send is
@@ -461,6 +461,10 @@ Mix.Task.rerun("raxol.broker.arm", ["--account", account])
 Mix.Task.rerun("raxol.broker.disarm")
 ```
 
+In-process Mix tasks discover the default registered broker names. For a
+custom-named deployment, call the broker APIs with the explicit journal,
+executor and client names.
+
 A shell process cannot open the writer while the broker owns it. In IEx,
 an explicit `--journal` on a task that uses the running writer must match
 its directory. Replay and evidence read an explicitly selected path directly.
@@ -489,14 +493,19 @@ confirmation shows whether Robinhood's own trade approvals are on
 (`human_must_approve_trades`), and the `armed` record keeps it. Only the
 owner can change that setting, in the app. `disarm` writes a `disarmed`
 record unconditionally.
-The checked policy, pinned account and OAuth registration must match the
-executor configuration. The journal commits the arm only if its generation
-still matches and neither a halt marker nor an incomplete halt blocks it.
+The checked policy, pinned account and authenticated bearer must match the
+executor configuration. Use the broker's managed credential on both live
+connections. A raw or unverified live session is ineligible for arming.
+The journal commits the arm only if its generation still matches and
+neither a halt marker nor an incomplete halt blocks it.
 Restarting with the same configuration preserves a bound arm. Historical
 arms without a complete binding, a journal restored to a different
 directory, a changed account or policy, a change to the customer-approval
-guard, and a new OAuth registration require fresh confirmation. Token rotation within the
-same registration preserves the binding.
+guard, and replacement by a different bearer require fresh confirmation.
+A refresh performed on the executor's current credential can carry the
+arm to the rotated bearer. When the executor takes over a different stored
+bearer without that continuity evidence, it disarms even if the OAuth
+registration is unchanged.
 An off setting refuses with `{:approvals_off, account}` before confirmation
 and writes nothing; an unreadable setting also refuses.
 
@@ -613,7 +622,9 @@ and the app, rerun `Mix.Task.rerun("raxol.broker.kill")` in the owning IEx VM
 for a fresh sweep. Only a durably complete sweep clears the fence.
 Unsafe marker files must be repaired from the owner's shell. Without a
 running executor, the CLI records disarm and an incomplete halt. The
-`--bound` override applies to a kill run from the owning VM.
+`--bound` override applies to a kill run from the owning VM. An incomplete
+in-process sweep exits with a Mix error. A cross-shell request can exit
+successfully after marker submission while cleanup is still pending.
 
 `Raxol.Broker.Heartbeat` is the dead-man switch: with no beat within the
 policy's `dead_man_timeout` (24 hours by default, `:off` to disable) it

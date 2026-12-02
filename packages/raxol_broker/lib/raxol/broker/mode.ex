@@ -62,7 +62,8 @@ defmodule Raxol.Broker.Mode do
   @spec current(Journal.server()) :: :armed | :disarmed
   def current(journal \\ Journal) do
     with false <- Journal.halt_pending?(journal),
-         {:ok, :armed, %{"policy_digest" => _} = record} <- Journal.mode(journal),
+         {:ok, :armed, %{"policy_digest" => _, "session_binding" => session} = record}
+         when session != "unverified" <- Journal.mode(journal),
          true <- Journal.bound_arm?(journal, record),
          binding = Journal.executor_authorization(journal),
          true <- is_nil(binding) or Map.take(record, Map.keys(binding)) == binding do
@@ -130,12 +131,11 @@ defmodule Raxol.Broker.Mode do
     current = Journal.executor_authorization(journal)
     basic = Journal.authorization(account, policy)
 
-    with {:ok, registration, real?} <- Client.registration(client) do
-      compare_registration? = real? or is_binary(current && current["registration"])
-
+    with {:ok, fingerprint, fake?} <- Client.arm_session(client),
+         {:ok, session_binding} <- arm_binding(current, fingerprint, fake?) do
       binding =
         Map.merge(basic, %{
-          "registration" => if(compare_registration?, do: registration),
+          "session_binding" => session_binding,
           "customer_approval_guard" =>
             current != nil and current["customer_approval_guard"] == true
         })
@@ -145,6 +145,15 @@ defmodule Raxol.Broker.Mode do
         else: {:error, :executor_configuration_mismatch}
     end
   end
+
+  defp arm_binding(%{"session_binding" => "unverified"}, _fingerprint, _fake?),
+    do: {:error, :unverified_arming_session}
+
+  defp arm_binding(current, _fingerprint, true)
+       when is_nil(current) or :erlang.map_get("session_binding", current) == nil,
+       do: {:ok, nil}
+
+  defp arm_binding(_current, fingerprint, _fake?), do: {:ok, fingerprint}
 
   defp policy(path) do
     case PolicyFile.load(path) do

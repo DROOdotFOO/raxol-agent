@@ -26,11 +26,23 @@ defmodule Raxol.Broker.Response do
   @spec page({:ok, map()} | {:error, term()}, [String.t()]) ::
           {:ok, list(), String.t() | nil} | {:error, term()}
   def page(result, keys) do
+    case page_partial(result, keys) do
+      {:error, _items, reason} -> {:error, reason}
+      other -> other
+    end
+  end
+
+  @doc "Retain decoded rows if only cursor validation fails."
+  @spec page_partial({:ok, map()} | {:error, term()}, [String.t()]) ::
+          {:ok, list(), String.t() | nil} | {:error, term()} | {:error, list(), term()}
+  def page_partial(result, keys) do
     with {:ok, decoded} <- decoded(result),
          body = unwrap(decoded),
-         {:ok, items} <- listed(body, keys),
-         {:ok, next} <- cursor(Enum.uniq([body, decoded])) do
-      {:ok, items, next}
+         {:ok, items} <- listed(body, keys) do
+      case cursor(Enum.uniq([body, decoded])) do
+        {:ok, next} -> {:ok, items, next}
+        {:error, reason} -> {:error, items, reason}
+      end
     end
   end
 

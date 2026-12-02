@@ -153,6 +153,22 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
     assert run(ctx, "unmatchable") == {:ok, :duplicate}
   end
 
+  test "unreadable continuation cannot prove absence from otherwise usable rows" do
+    ctx = broker!([faults: [{"place_equity_order", {:http, 503}}]], reconcile_min_age_ms: 0)
+    assert {:ok, %{status: :unknown}} = run(ctx, "pending-next-page")
+    ref = Raxol.Broker.Executor.Place.ref_id("another-order")
+
+    Fake.on_call(ctx.fake, "get_equity_orders", fn _ ->
+      listed_orders([%{"order_id" => "ord-known", "ref_id" => ref}], false)
+    end)
+
+    assert {:error, %{resolved: [], failures: [%{reason: {:orders, :unreadable_cursor}}]}} =
+             Executor.reconcile(ctx.executor)
+
+    assert Decimal.equal?(notional(ctx), d("250"))
+    assert {:ok, :duplicate} = run(ctx, "pending-next-page")
+  end
+
   test "a resolution write refusal leaves the reservation across restart" do
     ctx = broker!([faults: [{"place_equity_order", {:http, 503}}]], reconcile_min_age_ms: 0)
     assert {:ok, %{status: :unknown}} = run(ctx, "journal-refusal")
@@ -182,12 +198,12 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
     assert {:ok, [%{"intent_id" => "journal-refusal"}]} = Journal.unresolved(ctx.journal)
   end
 
-  defp listed_orders(orders) do
+  defp listed_orders(orders, cursor \\ nil) do
     {:result,
      %{
        "isError" => false,
        "content" => [
-         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders})}
+         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders, "next" => cursor})}
        ]
      }}
   end
@@ -233,6 +249,48 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
       )
 
     assert approval["detail"]["order_id"] =~ "ord-"
+  end
+
+  test "conflicting approval aliases stay durably unresolved and reserved after restart" do
+    ctx = broker!(trade_approvals: true)
+    assert {:ok, %{status: :pending_approval}} = run(ctx, "pending-correlation")
+    [%{"approval_id" => id}] = Fake.approvals(ctx.fake)
+
+    Fake.on_call(ctx.fake, "get_trade_approvals", fn _ ->
+      decoded = %{
+        "approvals" => [
+          %{"approval_id" => "different-proposal", "id" => id, "state" => "declined"}
+        ]
+      }
+
+      {:result,
+       %{
+         "isError" => false,
+         "content" => [
+           %{"type" => "text", "text" => Jason.encode!(decoded)}
+         ]
+       }}
+    end)
+
+    assert {:error, %{resolved: [], failures: [%{reason: :ambiguous_approval_identity}]}} =
+             Executor.reconcile(ctx.executor)
+
+    assert {:ok, [%{"reconcile_issue" => "ambiguous_approval_identity"}]} =
+             Journal.unresolved(ctx.journal)
+
+    assert Decimal.equal?(notional(ctx), d("250"))
+
+    GenServer.stop(ctx.executor)
+    GenServer.stop(ctx.journal)
+    Broker.start_journal!(ctx.journal_opts)
+
+    assert {:ok, [%{"reconcile_issue" => "ambiguous_approval_identity"}]} =
+             Journal.unresolved(ctx.journal)
+
+    assert Decimal.equal?(notional(ctx), d("250"))
+    executor = Broker.executor!(ctx.journal, ctx.fake)
+    assert {:ok, :duplicate} = run(%{ctx | executor: executor}, "pending-correlation")
+    assert Enum.count(Broker.records(ctx.path), &(&1["type"] == "reconcile_issue")) == 1
   end
 
   test "resolutions survive a journal restart" do
