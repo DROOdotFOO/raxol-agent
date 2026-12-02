@@ -89,7 +89,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     ]
 
   alias Raxol.Payments.Actions.SpendGate
-  alias Raxol.Payments.{Checkpoint, Failure, Poll}
+  alias Raxol.Payments.{Checkpoint, Failure, Ledger, Poll}
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Xochi.{ReadTokenStore, SettlementState, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.IntentStatus
@@ -325,7 +325,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp reconcile_terminal(%{composition_budget: {ref, identity, agent}} = ctx, _id, status) do
     if (Map.get(ctx, :agent_id, :unknown) == agent and ctx[:ledger]) &&
-         Raxol.Payments.Ledger.identity(ctx.ledger) == identity do
+         Ledger.identity(ctx.ledger) == identity do
       ctx = Map.put(ctx, :ledger_identity, identity)
 
       disposition =

@@ -1,8 +1,8 @@
 defmodule Raxol.Payments.Ramp.CompositionTest do
   use ExUnit.Case, async: true
   alias Raxol.Payments.{Checkpoint, Failure, Ledger, Ramp, Ramps, SpendingPolicy}
-  alias Raxol.Payments.Test.ExecuteXochiIntentCase, as: XochiFixture
   alias Raxol.Payments.Ramp.Composition
+  alias Raxol.Payments.Test.ExecuteXochiIntentCase, as: XochiFixture
 
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @arb "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
