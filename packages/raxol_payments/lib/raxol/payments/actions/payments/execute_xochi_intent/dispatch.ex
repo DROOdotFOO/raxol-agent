@@ -108,6 +108,13 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
         dispatch.now
       )
 
+    # A composition uses absence to prove an interrupted attempt never
+    # submitted. Its dispatch evidence must survive ordinary checkpoint sweeps.
+    record =
+      if payment.context[:retain_dispatch_checkpoint] == true,
+        do: Map.delete(record, :expires_at),
+        else: record
+
     case Checkpoint.put_new(payment.store, payment.key, record) do
       :ok ->
         bind_owner(dispatch)

@@ -73,13 +73,81 @@ defmodule Raxol.Payments.Ramp.Composition do
           do: next_route_attempt(record),
           else: record
 
-      :ok = Checkpoint.put(context.checkpoint, key(id), put_in(record[leg].state, :in_doubt))
+      run_leg(id, record, leg, action, context)
+    else
+      _ -> {:error, :leg_not_ready}
+    end
+  end
+
+  defp run_leg(id, record, :xochi, :approve, context) do
+    # Until consent returns, the existing parent state is sufficient proof that
+    # the child was never called. Keep the attempt until dispatch is possible.
+    if safe(fn -> confirm_route(record, context) end) == :approve do
+      run_dispatched(id, record, :xochi, :approve, context)
+    else
+      updated = put_in(record.xochi.state, :failed)
+      with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
+    end
+  end
+
+  defp run_leg(id, record, leg, action, context) do
+    if action == :status and record[leg].state == :in_doubt and
+         undispatched?(id, record, leg, context) do
+      updated = put_in(record[leg].state, :ready)
+      with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
+    else
+      run_dispatched(id, record, leg, action, context)
+    end
+  end
+
+  defp run_dispatched(id, record, leg, action, context) do
+    record =
+      if action == :approve,
+        do:
+          put_in(
+            record[leg],
+            Map.put(record[leg], :checkpointed_child, checkpointed?(leg, context))
+          ),
+        else: record
+
+    pending = put_in(record[leg].state, :in_doubt)
+
+    with :ok <- Checkpoint.put(context.checkpoint, key(id), pending) do
       result = safe(fn -> dispatch(id, record, leg, action, context) end)
       updated = apply_result(record, leg, result)
       updated = execution_failure(id, updated, leg, action, result, context)
       with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
-    else
-      _ -> {:error, :leg_not_ready}
+    end
+  end
+
+  defp checkpointed?(:xochi, context),
+    do: Map.get(context, :execute_api, ExecuteXochiIntent) == ExecuteXochiIntent
+
+  defp checkpointed?(:peer, context),
+    do:
+      Map.get(context, :peer_api, Ramps) == Ramps and
+        Map.get(context.peer_context, :ramp_provider, Raxol.Payments.Ramp.Peer) ==
+          Raxol.Payments.Ramp.Peer
+
+  defp undispatched?(id, record, :xochi, context) do
+    record.xochi[:checkpointed_child] == true and is_nil(record.xochi.operation) and
+      Checkpoint.fetch(context.checkpoint, route_key(id, record.xochi.attempt)) == :error
+  end
+
+  defp undispatched?(_, record, :peer, context) do
+    record.peer[:checkpointed_child] == true and
+      peer_not_dispatched?(context.checkpoint, record.peer.operation)
+  end
+
+  defp peer_not_dispatched?(store, operation) do
+    onramp = Checkpoint.fetch(store, "peer_onramp:" <> operation)
+    maker = Checkpoint.fetch(store, "peer_maker:" <> operation)
+
+    case {onramp, maker} do
+      {:error, :error} -> true
+      {{:ok, %{phase: :pre_dispatch}}, :error} -> true
+      {:error, {:ok, %{initializing: true}}} -> true
+      _ -> false
     end
   end
 
@@ -120,20 +188,26 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp execute_route(record, clean, context) do
-    confirm = Map.fetch!(clean, :on_confirm)
     clean = Map.put(clean, :on_confirm, fn _, _ -> :approve end)
     api = Map.get(context, :execute_api, ExecuteXochiIntent)
-    amount = Decimal.new(1, String.to_integer(record.plan.atomic), -record.plan.decimals)
 
     params =
       Map.take(record.plan.route, @fields)
-      |> Map.put(:amount, Decimal.to_string(amount, :normal))
+      |> Map.put(:amount, Decimal.to_string(route_amount(record), :normal))
 
-    case confirm.(amount, "xochi") do
-      :approve -> api.run(params, clean)
-      _ -> {:error, :approval_required}
-    end
+    clean =
+      if api == ExecuteXochiIntent,
+        do: Map.put(clean, :retain_dispatch_checkpoint, true),
+        else: clean
+
+    api.run(params, clean)
   end
+
+  defp confirm_route(record, context),
+    do: context.xochi_context.on_confirm.(route_amount(record), "xochi")
+
+  defp route_amount(record),
+    do: Decimal.new(1, String.to_integer(record.plan.atomic), -record.plan.decimals)
 
   defp poll_route(record, clean, context) do
     operation = record.xochi.operation || recover_reference(clean)
@@ -278,7 +352,7 @@ defmodule Raxol.Payments.Ramp.Composition do
   defp leg_state(record, :xochi), do: record.xochi.state
 
   defp view(record) do
-    peer = %{record.peer | state: peer_state(record)}
+    peer = %{Map.delete(record.peer, :checkpointed_child) | state: peer_state(record)}
     states = [peer.state, record.xochi.state]
 
     state =
@@ -302,12 +376,15 @@ defmodule Raxol.Payments.Ramp.Composition do
 
     %{
       peer: peer,
-      xochi: record.xochi,
+      xochi: Map.delete(record.xochi, :checkpointed_child),
       state: state,
-      peer_history: Map.get(record, :peer_history, []),
-      xochi_history: Map.get(record, :xochi_history, [])
+      peer_history: history(record, :peer_history),
+      xochi_history: history(record, :xochi_history)
     }
   end
+
+  defp history(record, key),
+    do: Enum.map(Map.get(record, key, []), &Map.delete(&1, :checkpointed_child))
 
   defp bound?(plan, context) do
     preview = context.peer_context.preview
@@ -369,14 +446,9 @@ defmodule Raxol.Payments.Ramp.Composition do
               :capability_changed,
               :session_conflict
             ] do
-    operation = record.peer.operation
-
-    with :error <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
-         :error <- Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation) do
-      put_in(record.peer.state, :ready)
-    else
-      _ -> record
-    end
+    if peer_not_dispatched?(context.checkpoint, record.peer.operation),
+      do: put_in(record.peer.state, :ready),
+      else: record
   end
 
   defp execution_failure(_, record, _, _, _, _), do: record

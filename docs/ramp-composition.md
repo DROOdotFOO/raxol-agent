@@ -9,7 +9,9 @@ proof/session material, provider order handles or raw responses in these maps.
 Call `Composition.create(id, plan, context)` with these plan fields:
 
 - `direction`: `"onramp"` or `"offramp"`.
-- `peer_operation`: widget-minted public operation reference.
+- `peer_operation`: the operation ID from the Peer preview. Onramp previews use
+  the widget-facing operation ID issued by the Peer adapter. Offramp previews generate
+  a maker operation ID locally.
 - `recipient`: connected wallet address and Peer intent recipient.
 - `atomic`, `decimals`: canonical positive atomic string and registered source
   decimals for the independent Xochi route.
@@ -20,7 +22,10 @@ Call `Composition.create(id, plan, context)` with these plan fields:
   `recipient_meta_address`, `min_to_amount`, `slippage_bps`.
 
 The Peer context contains the single-leg `Ramp.Preview` and `Ramp.Intent`,
-spending policy and trusted runtime dependencies. The Xochi context contains its
+spending policy and trusted runtime dependencies. Set
+`peer_approval: %{quote_id: preview.quote_id, command: command}`. The command
+includes `expected_revision: "0"` and a unique `idempotency_key` for initial
+approval. Offramp also requires `approved: true`. The Xochi context contains its
 wallet, configuration, policy, ledger, principal and confirmation callback. A
 strict allowlist selects Xochi dependencies; Peer context is never merged in.
 Atomic values are converted exactly with Decimal for the existing action's
@@ -49,15 +54,25 @@ An in-doubt Xochi leg only polls its original intent, recovering a lost public
 reference from its existing dispatch checkpoint if necessary. A clean execute
 failure with no dispatch checkpoint, confirmed refund, or confirmed expiry
 allows a new `:approve`, with a new attempt key, fresh quote and separate consent.
-Previous attempts remain in `xochi_history`. Ambiguous failures stay in doubt.
+Previous attempts remain in `xochi_history`. If Xochi confirmation was
+interrupted before the child call, a new approval can request fresh consent
+immediately. For an interrupted built-in handoff, use
+`Composition.advance(id, leg, :status, context)` to check the persisted child
+state. When it proves no dispatch was possible, the leg returns to `:ready`.
+Ambiguous failures stay in doubt.
 Peer resume delegates to its existing recovery API without repeating Xochi.
+If a maker operation proves its deposit was never submitted, a renewed quote
+can retain the same operation. Put the fresh preview in `peer_context`, then
+set `peer_context.action_ref` to `"recover_peer"` and include the new
+`quote_id`, current revision, fresh idempotency key and `approved: true` in
+`peer_context.command` for a separately approved `:resume`.
 After confirmed terminal Peer failure, obtain a fresh preview/public reference
 for the same amount and wallet, update `peer_context` and `peer_approval`, call
 `Composition.retry_peer(id, new_operation, context)`, then separately approve
 that Peer leg. The prerequisite and previous `peer_history` receipts remain.
 
-Keep original preview/intent terms available for recovery. Missing dispatch
-evidence remains conservatively in doubt and requires operator reconciliation;
-checkpoint expiry does not prove non-submission. Production requires durable
+Keep original preview/intent terms available for recovery. Retain active child
+checkpoints for the full recovery period. An expired or lost store cannot
+establish that a leg was undispatched. Production requires durable
 principal-scoped stores and shared locks across nodes. ETS unit tests protect
 process interruption only. No live mainnet payment is part of the unit suite.

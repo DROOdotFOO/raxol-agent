@@ -89,6 +89,24 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
          }}
   end
 
+  defmodule InterruptedCheckpoint do
+    alias Checkpoint.ETS
+
+    defdelegate fetch(table, key), to: ETS
+    defdelegate put_new(table, key, record), to: ETS
+
+    def put(table, key, record) do
+      :ok = ETS.put(table, key, record)
+
+      if Process.get(:interrupt_composition, false) and
+           String.starts_with?(key, "ramp_composition:") do
+        Process.exit(self(), :kill)
+      end
+
+      :ok
+    end
+  end
+
   defp setup_plan(direction) do
     money = %{
       "atomic" => "500000",
@@ -242,6 +260,58 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     assert_received {:peer, :resume, "peer_1"}
     assert_received {:xochi_execute, _, _}
     refute_received {:xochi_execute, _, _}
+  end
+
+  test "interrupted route confirmation allows fresh consent without dispatching" do
+    {plan, c} = setup_plan("offramp")
+    assert {:ok, _} = Composition.create("c", plan, c)
+    owner = self()
+
+    interrupted =
+      put_in(c.xochi_context.on_confirm, fn _, _ ->
+        send(owner, :prompting)
+
+        receive do
+          :continue -> :approve
+        end
+      end)
+
+    {pid, ref} = spawn_monitor(fn -> Composition.advance("c", :xochi, :approve, interrupted) end)
+    assert_receive :prompting
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+    assert {:ok, %{xochi: %{state: :ready, attempt: 0}}} = Composition.status("c", c)
+
+    assert {:ok, %{xochi: %{state: :pending, attempt: 1}}} =
+             Composition.advance("c", :xochi, :approve, c)
+
+    assert_received {:approval, "xochi"}
+    assert_received {:xochi_execute, _, _}
+  end
+
+  test "built-in handoffs recover only when the child proves no dispatch" do
+    for {direction, leg, adapter} <- [
+          {"offramp", :xochi, :execute_api},
+          {"onramp", :peer, :peer_api}
+        ] do
+      {plan, c} = setup_plan(direction)
+      {_, table} = c.checkpoint
+      c = c |> Map.delete(adapter) |> Map.put(:checkpoint, {InterruptedCheckpoint, table})
+      assert {:ok, _} = Composition.create("c", plan, c)
+
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.put(:interrupt_composition, true)
+          Composition.advance("c", leg, :approve, c)
+        end)
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert {:ok, unsure} = Composition.status("c", c)
+      assert unsure[leg].state == :in_doubt
+      assert {:error, :leg_not_ready} = Composition.advance("c", leg, :approve, c)
+      assert {:ok, recovered} = Composition.advance("c", leg, :status, c)
+      assert recovered[leg].state == :ready
+    end
   end
 
   test "interrupted route reconciles original reference without execution or approval" do
