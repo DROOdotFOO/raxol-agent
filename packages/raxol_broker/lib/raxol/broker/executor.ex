@@ -356,6 +356,7 @@ defmodule Raxol.Broker.Executor do
       credential: config.credential,
       refresh: nil,
       refresh_timer: nil,
+      pending_session: nil,
       restart_port: false,
       client_spec: client_spec,
       port: nil,
@@ -500,6 +501,9 @@ defmodule Raxol.Broker.Executor do
 
   def handle_info(:refresh_due, state),
     do: {:noreply, start_refresh(%{state | refresh_timer: nil})}
+
+  def handle_info(:retry_session_transition, %{pending_session: {credential, origin}} = state),
+    do: {:noreply, use_credential(state, credential, origin)}
 
   def handle_info({:ask_timeout, group_id}, state),
     do: {:noreply, ask_timed_out(state, group_id)}
@@ -654,7 +658,15 @@ defmodule Raxol.Broker.Executor do
   @impl GenServer
   def format_status(status) do
     status
-    |> Secret.redact_status([:key, :client_spec, :account, :session, :credential, :binding])
+    |> Secret.redact_status([
+      :key,
+      :client_spec,
+      :account,
+      :session,
+      :credential,
+      :binding,
+      :pending_session
+    ])
     |> Map.new(fn
       {:reason, reason} -> {:reason, collapse(reason)}
       {:message, message} -> {:message, shape(message)}
@@ -684,6 +696,7 @@ defmodule Raxol.Broker.Executor do
 
   # The refresh grant and the store run in a task: the store's key provider
   # and the auth options are caller code.
+  defp start_refresh(%{pending_session: {_credential, _origin}} = state), do: state
   defp start_refresh(%{refresh: %Task{}} = state), do: state
   defp start_refresh(%{credential: nil} = state), do: state
 
@@ -739,7 +752,7 @@ defmodule Raxol.Broker.Executor do
 
     with {:ok, client_spec} <- prepare_port(refreshed),
          :ok <- update_binding(state, credential, binding, origin) do
-      %{refreshed | client_spec: client_spec, binding: binding}
+      %{refreshed | client_spec: client_spec, binding: binding, pending_session: nil}
       |> schedule_refresh()
       |> restart_port()
     else
@@ -748,9 +761,19 @@ defmodule Raxol.Broker.Executor do
           "[Broker.Executor] refreshed session refused: #{inspect(collapse(reason), structs: false)}"
         )
 
-        state
+        retry_session_transition(state, credential, origin, reason)
     end
   end
+
+  # Retain the already-rotated credential and its proof. A failed retry
+  # falls back to the supervisor, which starts from durable state.
+  defp retry_session_transition(%{pending_session: nil} = state, credential, origin, _reason) do
+    Process.send_after(self(), :retry_session_transition, 1_000)
+    %{state | pending_session: {credential, origin}}
+  end
+
+  defp retry_session_transition(_state, _credential, _origin, reason),
+    do: exit({:credential_transition_failed, collapse(reason)})
 
   defp update_binding(state, credential, binding, origin) do
     old_subject = state.credential.credential.user_uuid
@@ -1008,6 +1031,8 @@ defmodule Raxol.Broker.Executor do
   defp authorization(_state, %Intent{kind: kind, provenance: :human})
        when kind in [:cancel, :decline],
        do: :cleanup
+
+  defp authorization(%{pending_session: {_credential, _origin}}, _intent), do: nil
 
   defp authorization(state, _intent),
     do: Journal.placement_generation(state.journal, state.binding)

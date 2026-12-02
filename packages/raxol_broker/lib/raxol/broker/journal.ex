@@ -912,8 +912,17 @@ defmodule Raxol.Broker.Journal do
 
   defp replace_session_binding(state, previous, next, continuous?) do
     generation = placement_generation(state.table, previous)
-    :ets.insert(state.table, {:executor_authorization, next})
+    result = session_transition(state, next, continuous?, generation)
 
+    case result do
+      {:reply, :ok, _state} -> :ets.insert(state.table, {:executor_authorization, next})
+      _failure -> :ok
+    end
+
+    result
+  end
+
+  defp session_transition(state, next, continuous?, generation) do
     case {continuous?, generation, mode(state.table)} do
       {true, generation, {:ok, :armed, record}} when is_reference(generation) ->
         fields = Map.merge(record, next) |> Map.put("session_transition", "refresh")

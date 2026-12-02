@@ -173,6 +173,50 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
     assert {:ok, %{status: :placed}} = place!(executor!(ctx), "rotated-restart")
   end
 
+  test "a refused refresh append fences placement and retries the same rotation", ctx do
+    executor = executor!(ctx)
+    :ok = Broker.arm!(ctx.journal)
+    assert {:ok, %{status: :placed}} = place!(executor, "before-refresh-refusal")
+    [%{"order_id" => order_id}] = Fake.orders(ctx.fake)
+    before = Journal.executor_authorization(ctx.journal)
+    %{handle: %{writer: writer}} = :sys.get_state(ctx.journal)
+
+    refusal =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", from, {:append_many, [%{"session_transition" => "refresh"}]}} ->
+            GenServer.reply(from, {:error, :simulated_write_refusal})
+        end
+      end)
+
+    :sys.replace_state(ctx.journal, &put_in(&1.handle.writer, refusal))
+    Fake.accept(ctx.fake, [ctx.refreshed["access_token"]])
+    refresh_executor(executor, :refresh)
+
+    assert %{pending_session: {%Credential{}, :refresh}} = :sys.get_state(executor)
+    assert Journal.executor_authorization(ctx.journal) == before
+    assert {:ok, :armed, %{"session_binding" => previous}} = Journal.mode(ctx.journal)
+    assert previous == before["session_binding"]
+    :sys.replace_state(ctx.journal, &put_in(&1.handle.writer, writer))
+
+    assert {:error, :not_armed} = place!(executor, "during-transition")
+    :erlang.trace(executor, true, [:receive])
+    assert_receive {:trace, ^executor, :receive, :retry_session_transition}, 5_000
+    assert [] == Executor.parked(executor)
+    assert %{pending_session: nil, binding: binding} = :sys.get_state(executor)
+    assert binding == Journal.executor_authorization(ctx.journal)
+    assert {:ok, :armed, %{"session_binding" => next}} = Journal.mode(ctx.journal)
+    assert next == binding["session_binding"]
+    refute next == previous
+    assert :ok = Executor.await_port(executor)
+    assert AuthServer.refresh_count(ctx.auth) == 1
+
+    :ok = Mode.disarm("operator", journal: ctx.journal)
+    {:ok, cancel} = Intent.cancel(order_id, provenance: :human)
+    assert {:ok, %{status: :placed}} = Executor.run(executor, cancel, %Context{})
+    assert [%{"state" => "cancelled"}] = Fake.orders(ctx.fake)
+  end
+
   test "same registration replacement needs a fresh arm on takeover and on startup", ctx do
     executor = executor!(ctx)
     :ok = Broker.arm!(ctx.journal)
