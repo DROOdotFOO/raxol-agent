@@ -235,13 +235,15 @@ defmodule Raxol.Payments.Ramp.PeerMakerTest do
     assert Enum.sort(Map.keys(saved)) ==
              Enum.sort([
                :approval,
+               :budget_agent,
                :owner,
                :reviewed_terms,
                :operation_ref,
                :revision,
                :idempotency_key,
                :snapshot,
-               :pending_action_ref
+               :pending_action_ref,
+               :pending_budget
              ])
 
     assert {:ok, _} = Ramp.encode(snapshot)

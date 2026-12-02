@@ -21,7 +21,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   No runtime wallet keys or signatures are accepted by this API.
   """
   alias Raxol.Payments.Actions.SpendGate
-  alias Raxol.Payments.Checkpoint
+  alias Raxol.Payments.{Checkpoint, Ledger}
   alias Raxol.Payments.Ramp
   alias Raxol.Payments.Ramp.Peer.{LiveIO, Mapping}
   alias Raxol.Payments.Ramp.Recovery
@@ -39,6 +39,9 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   defp approve_locked(operation, quote, command, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
       {:ok, %{owner: owner}} when owner != context.wallet_principal ->
+        {:error, :operation_not_found}
+
+      {:ok, %{budget_agent: agent}} when agent != context.budget_agent ->
         {:error, :operation_not_found}
 
       {:ok, %{initializing: true} = record} ->
@@ -122,9 +125,14 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     end
   end
 
-  defp check_owner(%{owner: owner}, %{wallet_principal: owner}), do: :ok
-  defp check_owner(%{owner: _}, _), do: {:error, :operation_not_found}
-  defp check_owner(_, _), do: :ok
+  defp check_owner(record, context) do
+    owner = context.wallet_principal
+    agent = context[:agent_id]
+
+    if Map.get(record, :owner, owner) == owner and Map.get(record, :budget_agent, agent) == agent,
+      do: :ok,
+      else: {:error, :operation_not_found}
+  end
 
   defp recover_current(operation, command, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
@@ -187,6 +195,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
           approval: approval(quote, command),
           initializing: true,
           initial_total: preview.pay["atomic"],
+          budget_agent: context.budget_agent,
           owner: context.wallet_principal,
           reviewed_terms: reviewed_terms(preview, intent)
         })
@@ -245,6 +254,8 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     reserved =
       previous
       |> Map.drop([:initializing, :initial_total])
+      |> Map.put_new(:budget_agent, context[:agent_id])
+      |> Map.put(:pending_budget, pending_budget(action, context))
       |> Map.merge(record(operation, revision, command.idempotency_key, pending, context))
 
     # Until the mapping has this pending ref, it represents a request that has
@@ -260,6 +271,11 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
         if result == :replayed, do: {:ok, previous.snapshot}, else: Recovery.conflict(previous)
     end
   end
+
+  defp pending_budget(:create_deposit, %{ledger: ledger}) when not is_nil(ledger),
+    do: Ledger.identity(ledger)
+
+  defp pending_budget(_, _), do: :none
 
   defp save_review(record, :create_deposit, %{preview: preview, intent: intent}),
     do: Map.put(record, :reviewed_terms, reviewed_terms(preview, intent))
@@ -302,7 +318,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
     with {:ok, plan} <- io(context, :prepare, [operation, action, terms, mapping]),
          :ok <- wallet(context, :validate, [plan, Map.put(terms, :action, action)]),
-         :ok <- authorize(action, terms.amount, pending, context) do
+         :ok <- authorize(action, terms.amount, pending, budget_context(record, context)) do
       case wallet(context, :request, [operation, pending, plan]) do
         :ok ->
           public = %{
@@ -336,7 +352,8 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
              SpendGate.authorize(cashout_budget(context), human,
                asset: {:token, 8453, @usdc},
                target: {:domain, "peer.xyz"},
-               reservation_ref: pending
+               reservation_ref: pending,
+               peer_budget: true
              ),
            do: :ok
     else
@@ -357,6 +374,9 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   defp reconcile(operation, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
       {:ok, %{owner: owner}} when owner != context.wallet_principal ->
+        {:error, :operation_not_found}
+
+      {:ok, %{budget_agent: agent}} when agent != context.budget_agent ->
         {:error, :operation_not_found}
 
       {:ok, %{initializing: true, snapshot: snapshot}} ->
@@ -409,14 +429,14 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   end
 
   defp reconciliation_result(operation, record, %{state: :reverted}, context) do
-    release_reservation(record, context)
+    :ok = release_reservation(record, context)
     snapshot = snapshot(operation, record.revision, "failed", [], context)
     closed = Recovery.close(%{record | snapshot: snapshot, pending_action_ref: nil})
     with :ok <- Checkpoint.put(context.checkpoint, key(operation), closed), do: {:ok, snapshot}
   end
 
   defp reconciliation_result(operation, record, %{state: :approval_confirmed}, context) do
-    release_reservation(record, context)
+    :ok = release_reservation(record, context)
 
     clear_pending(
       operation,
@@ -427,7 +447,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   end
 
   defp reconciliation_result(operation, record, %{state: :unsubmitted}, context) do
-    release_reservation(record, context)
+    :ok = release_reservation(record, context)
     {:ok, mapping} = Mapping.fetch_maker(context, operation)
 
     snapshot =
@@ -462,9 +482,17 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   end
 
   defp release_reservation(record, context) do
-    if record.pending_action_ref,
-      do: SpendGate.release_by_intent(class_context(context), record.pending_action_ref)
+    if record.pending_action_ref && record[:pending_budget] != :none,
+      do:
+        SpendGate.release_peer_by_intent(
+          class_context(budget_context(record, context)),
+          record.pending_action_ref
+        ),
+      else: :ok
   end
+
+  defp budget_context(record, context),
+    do: Map.put(context, :ledger_identity, record[:pending_budget])
 
   defp ready_to_deposit(operation, revision, context),
     do:
@@ -488,9 +516,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
              operation,
              Map.merge(mapping, Map.take(facts, [:deposit_id, :order_id]))
            ) do
-      if record.pending_action_ref do
-        :ok = SpendGate.forget_reservation(class_context(context), record.pending_action_ref)
-      end
+      :ok = forget_reservation(record, context)
 
       {state, actions} = normalized(facts)
       snapshot = snapshot(operation, record.revision, state, actions, context)
@@ -512,6 +538,17 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
       _ -> {:ok, record.snapshot}
     end
   end
+
+  defp forget_reservation(%{pending_action_ref: ref, pending_budget: id} = record, context)
+       when is_binary(ref) and is_binary(id),
+       do: SpendGate.forget_peer_by_intent(class_context(budget_context(record, context)), ref)
+
+  defp forget_reservation(%{pending_budget: :none}, _), do: :ok
+
+  defp forget_reservation(%{pending_action_ref: ref}, context) when is_binary(ref),
+    do: SpendGate.forget_reservation(class_context(context), ref)
+
+  defp forget_reservation(_, _), do: :ok
 
   defp valid_facts?(%{state: :confirmed} = facts, mapping) do
     amounts = Enum.map([:remaining, :unmatched, :filled, :withdrawn], &Map.get(facts, &1))
@@ -650,6 +687,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
   defp dependencies(context) do
     context
+    |> Map.put(:budget_agent, context[:agent_id])
     |> Map.put(:wallet_principal, wallet_principal(context[:user]))
     |> Map.put_new(:maker_io, {Raxol.Payments.Ramp.Peer.LiveIO, context})
     |> Map.put_new(:maker_wallet, {Raxol.Payments.Ramp.Peer.Wallet, context})
