@@ -28,8 +28,10 @@ defmodule Raxol.Payments.Ramp.Onramp do
 
   def resume(operation, action_ref, command, context) do
     locked(operation, context, fn ->
-      case Checkpoint.fetch(context.checkpoint, key(operation)) do
-        {:ok, record} -> resume_record(record, action_ref, command, context)
+      with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(operation)),
+           true <- owned?(record, context) do
+        resume_record(record, action_ref, command, context)
+      else
         _ -> {:error, :operation_not_found}
       end
     end)
@@ -38,12 +40,22 @@ defmodule Raxol.Payments.Ramp.Onramp do
   def status(operation, context) do
     locked(operation, context, fn ->
       case Checkpoint.fetch(context.checkpoint, key(operation)) do
-        {:ok, %{snapshot: %{terminal: true}} = record} -> result(record)
-        {:ok, record} -> reconcile(record, context)
+        {:ok, %{phase: :pre_dispatch} = record} -> pre_dispatch_status(record, context)
+        {:ok, record} -> status_record(record, context)
         _ -> {:error, :operation_not_found}
       end
     end)
   end
+
+  defp status_record(record, context) do
+    cond do
+      not owned?(record, context) -> {:error, :operation_not_found}
+      record.snapshot.terminal -> result(record)
+      true -> reconcile(record, context)
+    end
+  end
+
+  defp resume_record(%{phase: :pre_dispatch}, _, _, _), do: {:error, :approval_required}
 
   defp resume_record(record, ref, command, context) do
     if ref == record.action_ref and valid_command?(command) do
@@ -144,8 +156,14 @@ defmodule Raxol.Payments.Ramp.Onramp do
 
   defp replay(record, quote, command, context) do
     cond do
+      not owned?(record, context) ->
+        {:error, :operation_not_found}
+
       record.quote_id != quote or record.command != command ->
         Recovery.conflict(record)
+
+      record[:phase] == :pre_dispatch ->
+        retry_initial(record, context)
 
       record.dispatched or record.snapshot.terminal or record[:signal_verified] == true ->
         result(record)
@@ -158,54 +176,102 @@ defmodule Raxol.Payments.Ramp.Onramp do
   defp begin(operation, quote, command, context) do
     with {:ok, preview} <- valid_preview(operation, quote, context),
          true <- command[:expected_revision] == "0" and valid_command?(command),
+         {:ok, principal} <- principal(context),
          :ok <- Recovery.reserve(context, operation, "onramp"),
-         :new <- Recovery.claim(context, operation, {:approve, quote}, command),
-         :ok <- authorize(preview, context) do
-      start_approved(operation, quote, command, preview, context)
+         claim when claim in [:new, :replayed] <-
+           Recovery.claim(context, operation, {:approve, quote}, command),
+         :approve <- confirm(preview, context),
+         true <- unexpired?(preview, context) do
+      start_approved(operation, quote, command, preview, principal, context)
     else
       :conflict -> {:error, :session_conflict}
-      :replayed -> {:error, :session_conflict}
       _ -> {:error, :approval_required}
     end
   end
 
-  defp start_approved(operation, quote, command, preview, context) do
+  defp start_approved(operation, quote, command, preview, principal, context) do
     record = %{
       quote_id: quote,
       command: command,
+      principal: principal,
+      preview_digest: OnrampReads.digest(preview),
+      phase: :pre_dispatch,
       action_ref: "action_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false),
       stage: 0,
-      dispatched: true,
+      dispatched: false,
       snapshot: snapshot(operation, "1", "in_doubt", context)
     }
 
-    case reserve_dispatch(record, preview, context) do
-      :ok ->
-        finish_stage(record, widget(context, :intent_signaling, record.snapshot), context)
+    with :ok <- Checkpoint.put_new(context.checkpoint, key(operation), record) do
+      reserve_dispatch(record, preview, context)
+    end
+  end
+
+  defp retry_initial(record, context) do
+    operation = record.snapshot.operation_id
+
+    with {:ok, _} <- principal(context),
+         {:ok, preview} <- valid_preview(operation, record.quote_id, context),
+         true <- OnrampReads.digest(preview) == record.preview_digest do
+      reserve_dispatch(record, preview, context)
+    else
+      _ ->
+        release_pre_dispatch(record, context)
+        {:error, :approval_required}
+    end
+  end
+
+  defp pre_dispatch_status(record, context) do
+    if owned?(record, context) do
+      release_pre_dispatch(record, context)
+      {:error, :approval_required}
+    else
+      {:error, :operation_not_found}
+    end
+  end
+
+  defp release_pre_dispatch(record, context),
+    do: SpendGate.release_by_intent(context, record.action_ref)
+
+  defp reserve_dispatch(record, preview, context) do
+    operation = record.snapshot.operation_id
+    # The durable phase proves no widget call can have started. Clear any debit
+    # left by an interrupted attempt before enforcing the current policy.
+    release_pre_dispatch(record, context)
+
+    with :ok <- OnrampReads.reserve(context, operation, preview),
+         :ok <- authorize(preview, record.action_ref, context),
+         true <- unexpired?(preview, context) do
+      pending = %{record | dispatched: true, phase: :dispatched}
+
+      # A failed write can be ambiguous. Leave the debit indexed until the
+      # durable phase can be read again.
+      with :ok <- save(pending, context) do
+        finish_stage(pending, widget(context, :intent_signaling, pending.snapshot), context)
+      end
+    else
+      false ->
+        release_pre_dispatch(record, context)
+        {:error, :approval_required}
 
       error ->
-        SpendGate.release_by_intent(context, operation)
         error
     end
   end
 
-  defp reserve_dispatch(record, preview, context) do
-    operation = record.snapshot.operation_id
-
-    with true <- unexpired?(preview, context),
-         :ok <- OnrampReads.reserve(context, operation, preview),
-         :ok <- Checkpoint.put_new(context.checkpoint, key(operation), record) do
-      :ok
-    else
-      false -> {:error, :approval_required}
-      {:error, :capability_changed} = error -> error
-      _ -> {:error, :session_conflict}
-    end
-  rescue
-    _ -> {:error, :checkpoint_unavailable}
-  catch
-    _, _ -> {:error, :checkpoint_unavailable}
+  defp principal(%{policy: %SpendingPolicy{}, ledger: ledger, agent_id: agent} = context)
+       when ledger not in [nil, false] and
+              ((is_binary(agent) and byte_size(agent) > 0) or
+                 (is_atom(agent) and agent not in [nil, :unknown, true, false])) do
+    {:ok, {agent, context[:user]}}
   end
+
+  defp principal(_), do: {:error, :approval_required}
+
+  defp owned?(%{principal: principal}, context),
+    do: {context[:agent_id], context[:user]} == principal
+
+  defp owned?(_, _), do: true
 
   defp valid_preview(operation, quote, context) do
     with true <- context[:interaction_ready] == true,
@@ -233,25 +299,28 @@ defmodule Raxol.Payments.Ramp.Onramp do
       Coherence.address(asset) == "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   end
 
-  defp authorize(preview, %{policy: %SpendingPolicy{}, on_confirm: confirm} = context)
-       when is_function(confirm, 2) do
-    amount =
+  defp amount(preview),
+    do:
       Decimal.new(1, String.to_integer(preview.pay["atomic"]), -preview.pay["asset"]["decimals"])
 
-    # Require explicit consent even when the policy threshold would auto-approve.
-    with :approve <- confirm.(amount, "peer"),
-         {:ok, spend} <-
-           SpendGate.authorize(Map.put(context, :on_confirm, fn _, _ -> :approve end), amount,
-             asset: {:symbol, "USDC"},
-             target: {:domain, "peer"}
-           ) do
-      SpendGate.tag_reservation(context, preview.operation_id, spend)
-    else
+  defp confirm(preview, %{on_confirm: confirm}) when is_function(confirm, 2),
+    do: confirm.(amount(preview), "peer")
+
+  defp confirm(_, _), do: :deny
+
+  defp authorize(preview, reservation_ref, context) do
+    # The durable initial record already captures explicit consent.
+    case SpendGate.authorize(
+           Map.put(context, :on_confirm, fn _, _ -> :approve end),
+           amount(preview),
+           asset: {:symbol, "USDC"},
+           target: {:domain, "peer"},
+           reservation_ref: reservation_ref
+         ) do
+      {:ok, _} -> :ok
       _ -> {:error, :approval_required}
     end
   end
-
-  defp authorize(_, _), do: {:error, :approval_required}
 
   defp advance(%{stage: stage} = record, _) when stage >= 4, do: result(record)
 

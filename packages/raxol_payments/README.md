@@ -88,6 +88,13 @@ Onramp recovery binds the finalized signal to the approved quote and a
 five-minute approval window. The trusted runtime supplies the same private,
 principal-scoped checkpoint store for preview, approval, and recovery. The
 public actions expose the quote summary and the user wallet owns all signatures.
+Approval also requires a spending `:policy`, `:ledger` and stable `:agent_id`
+for per-request, session and lifetime limits. Keep the same ledger principal
+when restarting an interrupted caller. The bundled ETS ledger loses its
+accounting history when the ledger process or VM restarts.
+
+See the [Peer and Xochi composition guide](https://github.com/DROOdotFOO/raxol-agent/blob/main/docs/ramp-composition.md)
+for independent leg approvals and recovery.
 
 A `SIGNALED` intent cannot establish whether a later payment, proof, or
 submission widget stage ran when its response was lost. Such an operation

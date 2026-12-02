@@ -1,6 +1,6 @@
 defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
   use ExUnit.Case, async: false
-  alias Raxol.Payments.{ChainReader, Checkpoint, Ramp, Ramps, SpendingPolicy}
+  alias Raxol.Payments.{ChainReader, Checkpoint, Ledger, Ramp, Ramps, SpendingPolicy}
   alias Raxol.Payments.Ramp.Peer.{ABI, Indexer, LiveReads, Mapping, OnrampReads}
   @now ~U[2026-11-16 12:00:00Z]
   @owner "0x0000000000000000000000000000000000000001"
@@ -43,6 +43,8 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
       maker_indexer: indexer,
       user: @owner,
       checkpoint: Checkpoint.ETS.new(),
+      ledger: start_supervised!({Ledger, []}),
+      agent_id: :onramp_reads_test,
       policy: SpendingPolicy.unrestricted(),
       on_confirm: fn _, _ -> :approve end,
       widget: fn _, _, _ -> Map.get(tags, :widget_reply, :pending) end,
@@ -51,6 +53,32 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
     }
 
     c = preview(c)
+    if tags[:before_dispatch], do: %{c: c}, else: dispatched(c, state)
+  end
+
+  @tag before_dispatch: true
+  test "initial binding can resume with the same pristine mapping and reviewed terms", %{c: c} do
+    op = c.preview.operation_id
+    assert :ok = OnrampReads.reserve(c, op, c.preview)
+
+    assert {:error, :session_conflict} =
+             OnrampReads.track(c, op, %{intent_hash: ABI.hash("unregistered intent")})
+
+    path = :dets.info(:peer_onramp_reads, :filename) |> List.to_string()
+    :ok = stop_supervised(Mapping)
+    mapping = start_supervised!({Mapping, path: path, name: :peer_onramp_reads})
+    c = %{c | maker_mapping: mapping}
+
+    assert :ok = OnrampReads.reserve(c, op, c.preview)
+
+    assert {:error, :capability_changed} =
+             OnrampReads.reserve(c, op, %{c.preview | quote_id: "quote_changed"})
+
+    assert {:ok, pending} = Ramps.run(op, %{quote_id: c.preview.quote_id, command: command()}, c)
+    assert pending.peer["state"] == "in_doubt"
+  end
+
+  defp dispatched(c, state) do
     op = c.preview.operation_id
     intent = ABI.hash("synthetic intent")
     signal = ABI.hash("synthetic signal")

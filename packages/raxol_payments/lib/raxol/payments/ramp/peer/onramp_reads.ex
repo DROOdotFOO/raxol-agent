@@ -67,18 +67,12 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
          true <- quote.preview_digest == digest(preview),
          true <- LiveReads.same?(quote.owner, owner),
          :ok <-
-           Mapping.put(mapping, key(operation), %{
+           Mapping.insert_onramp(mapping, key(operation), %{
              owner: quote.owner,
              recipient: quote.recipient,
              total: quote.total
            }) do
-      approved_at = Map.get(context, :now, &DateTime.utc_now/0).() |> DateTime.to_unix()
-
-      Checkpoint.put_new(
-        context.checkpoint,
-        approval_key(operation),
-        Map.put(quote, :approved_at, approved_at)
-      )
+      bind_approval(context, operation, quote)
     else
       _ -> {:error, :capability_changed}
     end
@@ -87,7 +81,23 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
   def reserve(%{maker_mapping: _}, _, _), do: {:error, :capability_changed}
   def reserve(_, _, _), do: :ok
 
-  defp digest(preview) do
+  defp bind_approval(context, operation, quote) do
+    key = approval_key(operation)
+
+    case Checkpoint.fetch(context.checkpoint, key) do
+      {:ok, existing} ->
+        if Map.delete(existing, :approved_at) == quote,
+          do: :ok,
+          else: {:error, :capability_changed}
+
+      :error ->
+        approved_at = Map.get(context, :now, &DateTime.utc_now/0).() |> DateTime.to_unix()
+        Checkpoint.put_new(context.checkpoint, key, Map.put(quote, :approved_at, approved_at))
+    end
+  end
+
+  @doc false
+  def digest(preview) do
     :crypto.hash(:sha256, :erlang.term_to_binary(Ramp.to_wire(preview), [:deterministic]))
   end
 
@@ -97,7 +107,9 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
   @doc "Register only public protocol evidence from the authenticated trusted widget."
   def track(context, operation, hashes) do
     :global.trans({{__MODULE__, context.maker_mapping, operation}, self()}, fn ->
-      with {:ok, mapping} <- Mapping.fetch(context.maker_mapping, key(operation)),
+      with {:ok, record} <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
+           true <- record[:phase] != :pre_dispatch,
+           {:ok, mapping} <- Mapping.fetch(context.maker_mapping, key(operation)),
            true <- LiveReads.same?(mapping.owner, context.user),
            true <- map_size(hashes) > 0,
            true <- valid_hashes?(hashes, mapping) do

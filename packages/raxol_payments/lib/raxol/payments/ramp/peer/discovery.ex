@@ -38,6 +38,7 @@ defmodule Raxol.Payments.Ramp.Peer.Discovery do
          terms <- LiveReads.terms!(context, intent, rail),
          true <- revision(terms, "available") == revision,
          {pay, receive} <- amounts(intent, terms),
+         true <- renewal_amount?(operation, pay, context),
          true <- pay >= terms.minimum and pay <= terms.maximum and receive > 0 do
       Ramp.decode(%{
         "contract_version" => "ramp/1",
@@ -62,19 +63,28 @@ defmodule Raxol.Payments.Ramp.Peer.Discovery do
   end
 
   defp operation_ref(%{resume_operation_ref: operation} = context) do
-    {:ok, %{snapshot: %{peer: %{"state" => "action_required"}}}} =
+    {:ok, %{pending_action_ref: nil, snapshot: %{peer: %{"state" => "action_required"}}} = record} =
       Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation)
 
     {:ok, mapping} = Mapping.fetch_maker(context, operation)
 
     true =
-      mapping[:approval_confirmed] == true and is_nil(mapping[:deposit_id]) and
-        is_nil(mapping[:creation_tx_hash])
+      record[:initializing] != true and is_nil(mapping[:deposit_id]) and
+        is_nil(mapping[:creation_tx_hash]) and
+        (record[:deposit_unsubmitted] == true or mapping[:approval_confirmed] == true or
+           mapping[:pending_resolved] == true)
 
     operation
   end
 
   defp operation_ref(_), do: "op_" <> random()
+
+  defp renewal_amount?(operation, pay, %{resume_operation_ref: operation} = context) do
+    with {:ok, %{total: total}} <- Mapping.fetch_maker(context, operation),
+         do: total == Integer.to_string(pay)
+  end
+
+  defp renewal_amount?(_, _, _), do: true
 
   defp offer(intent, rail, context) do
     terms = LiveReads.terms!(context, intent, rail)

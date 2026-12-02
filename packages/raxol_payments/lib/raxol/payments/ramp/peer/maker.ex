@@ -38,6 +38,18 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
   defp approve_locked(operation, quote, command, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
+      {:ok, %{owner: owner}} when owner != context.wallet_principal ->
+        {:error, :operation_not_found}
+
+      {:ok, %{initializing: true} = record} ->
+        with true <- record.approval == approval(quote, command),
+             {:ok, preview, intent} <- deposit_review(operation, context),
+             true <- record.reviewed_terms == reviewed_terms(preview, intent) do
+          initialize_deposit(operation, preview, intent, record, command, context)
+        else
+          _ -> Recovery.conflict(record)
+        end
+
       {:ok, record} ->
         if record[:approval] == approval(quote, command),
           do: {:ok, record.snapshot},
@@ -67,6 +79,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
   defp recover_locked(operation, command, context) do
     with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(operation)),
+         :ok <- check_owner(record, context),
          true <- is_map(command) and command[:expected_revision] == record.revision do
       recover_current(operation, command, context)
     else
@@ -79,8 +92,15 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     end
   end
 
+  defp check_owner(%{owner: owner}, %{wallet_principal: owner}), do: :ok
+  defp check_owner(%{owner: _}, _), do: {:error, :operation_not_found}
+  defp check_owner(_, _), do: :ok
+
   defp recover_current(operation, command, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
+      {:ok, %{initializing: true}} ->
+        {:error, :approval_required}
+
       {:ok, %{snapshot: %{peer: %{"state" => "action_required"}}} = previous} ->
         with :ok <- command_valid(command, previous.revision),
              true <- command.idempotency_key != previous.idempotency_key,
@@ -133,20 +153,40 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
          :ok <- Recovery.reserve(context, operation, "offramp") do
       record =
         Map.merge(record(operation, "0", command.idempotency_key, nil, context), %{
-          snapshot: ready_to_deposit(operation, "0", context),
+          snapshot: snapshot(operation, "0", "in_doubt", ["check_status"], context),
           approval: approval(quote, command),
+          initializing: true,
+          owner: context.wallet_principal,
           reviewed_terms: reviewed_terms(preview, intent)
         })
 
-      with :ok <- Mapping.insert_maker(context, operation, %{total: preview.pay["atomic"]}),
-           :ok <- Checkpoint.put_new(context.checkpoint, key(operation), record) do
-        terms = %{amount: preview.pay["atomic"], preview: preview, intent: intent}
-        handoff(operation, :create_deposit, terms, record, command, context)
-      else
-        _ -> {:error, :session_conflict}
+      with :ok <- Checkpoint.put_new(context.checkpoint, key(operation), record) do
+        initialize_deposit(operation, preview, intent, record, command, context)
       end
     else
       _ -> {:error, :invalid_request}
+    end
+  end
+
+  defp initialize_deposit(operation, preview, intent, record, command, context) do
+    amount = preview.pay["atomic"]
+
+    case Mapping.insert_maker(context, operation, %{total: amount}) do
+      :ok ->
+        handoff(
+          operation,
+          :create_deposit,
+          %{amount: amount, preview: preview, intent: intent},
+          record,
+          command,
+          context
+        )
+
+      {:error, :exists} ->
+        {:error, :session_conflict}
+
+      error ->
+        error
     end
   end
 
@@ -172,7 +212,9 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     pending = "action_" <> Checkpoint.derive_key([owner, operation, revision, action])
 
     reserved =
-      Map.merge(previous, record(operation, revision, command.idempotency_key, pending, context))
+      previous
+      |> Map.delete(:initializing)
+      |> Map.merge(record(operation, revision, command.idempotency_key, pending, context))
 
     # Until the mapping has this pending ref, it represents a request that has
     # never reached the wallet. Persist it before consuming the command key.
@@ -283,6 +325,12 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
   defp reconcile(operation, context) do
     case Checkpoint.fetch(context.checkpoint, key(operation)) do
+      {:ok, %{owner: owner}} when owner != context.wallet_principal ->
+        {:error, :operation_not_found}
+
+      {:ok, %{initializing: true, snapshot: snapshot}} ->
+        {:ok, snapshot}
+
       {:ok, %{snapshot: %{terminal: true} = snapshot}} ->
         {:ok, snapshot}
 
@@ -364,7 +412,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
         ready_to_deposit(operation, record.revision, context)
       end
 
-    clear_pending(operation, record, snapshot, context)
+    clear_pending(operation, Map.put(record, :deposit_unsubmitted, true), snapshot, context)
   end
 
   defp reconciliation_result(operation, record, facts, context) do
@@ -571,9 +619,13 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
   defp dependencies(context) do
     context
+    |> Map.put(:wallet_principal, wallet_principal(context[:user]))
     |> Map.put_new(:maker_io, {Raxol.Payments.Ramp.Peer.LiveIO, context})
     |> Map.put_new(:maker_wallet, {Raxol.Payments.Ramp.Peer.Wallet, context})
   end
+
+  defp wallet_principal(owner) when is_binary(owner), do: String.downcase(owner)
+  defp wallet_principal(_), do: nil
 
   defp locked(operation, context, fun) do
     true = not is_nil(context[:checkpoint]) and not is_nil(context[:maker_mapping])

@@ -405,7 +405,80 @@ defmodule Raxol.Payments.Ramp.PeerLiveTest do
     assert repeat == snapshot
   end
 
-  for point <- [:before_reserve, :after_reserve, :after_claim, :after_mapping, :after_nonce_claim] do
+  test "maker approval retries after initial registration interruption", %{c: c} do
+    c = preview(c)
+    {_, table} = c.checkpoint
+    c = %{c | checkpoint: {CrashCheckpoint, table}}
+    op = c.preview.operation_id
+    key = "peer_maker:" <> op
+    cmd = %{approved: true, expected_revision: "0", idempotency_key: "initializing"}
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.put(CrashCheckpoint, fn
+          {:before_put, ^key, %{revision: "1"}} -> true
+          _ -> false
+        end)
+
+        Peer.approve(op, c.preview.quote_id, cmd, c)
+      end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    assert {:ok, %{initializing: true}} = Checkpoint.fetch(c.checkpoint, key)
+    assert {:ok, %{total: total}} = Mapping.fetch_maker(c, op)
+    assert total == c.preview.pay["atomic"]
+    refute_received :sign_requested
+
+    assert {:error, :session_conflict, _} =
+             Peer.approve(op, c.preview.quote_id, %{cmd | idempotency_key: "other"}, c)
+
+    assert {:ok, _} = Peer.approve(op, c.preview.quote_id, cmd, c)
+    assert_received :sign_requested
+    assert {:ok, _} = Peer.approve(op, c.preview.quote_id, cmd, c)
+    refute_received :sign_requested
+  end
+
+  test "an expired quote can be renewed after proven pre-submission cancellation", %{c: c} do
+    c = preview(c)
+    op = c.preview.operation_id
+    original = %{c.preview | expires_at: DateTime.to_iso8601(DateTime.add(@now, 1))}
+    c = %{c | preview: original}
+    cmd = %{approved: true, expected_revision: "0", idempotency_key: "cancel_before_submit"}
+
+    assert {:ok, ready} = Peer.approve(op, original.quote_id, cmd, c)
+    assert_received :sign_requested
+    assert ready.peer["state"] == "action_required"
+    {:ok, mapping} = Mapping.fetch_maker(c, op)
+    assert mapping[:approval_confirmed] != true
+
+    expired = %{c | now: fn -> DateTime.add(@now, 2) end}
+    retry = %{cmd | expected_revision: ready.revision, idempotency_key: "renewal"}
+    assert {:error, :invalid_request} = Peer.recover(op, "recover_peer", retry, expired)
+
+    renewal = Map.put(expired, :resume_operation_ref, op)
+    {:ok, [offer]} = Peer.capabilities(renewal)
+
+    assert {:ok, fresh} =
+             Peer.preview(renewal.intent, offer.offer_id, offer.capability_revision, renewal)
+
+    assert fresh.operation_id == op and fresh.quote_id != original.quote_id
+
+    fresh_context = %{expired | preview: fresh}
+    assert {:error, :invalid_request} = Peer.recover(op, "recover_peer", retry, fresh_context)
+    refute_received :sign_requested
+
+    assert {:ok, _} =
+             Peer.recover(
+               op,
+               "recover_peer",
+               Map.put(retry, :quote_id, fresh.quote_id),
+               fresh_context
+             )
+
+    assert_received :sign_requested
+  end
+
+  for point <- [:after_reserve, :after_claim, :after_mapping, :after_nonce_claim] do
     test "deposit approval recovers after a crash at #{point}", %{c: c, state: state} do
       c = preview(c)
       {_, table} = c.checkpoint
@@ -527,10 +600,8 @@ defmodule Raxol.Payments.Ramp.PeerLiveTest do
 
   defp assert_nonce_recovery(_, _, _, _), do: :ok
 
-  defp assert_reservation(:before_reserve, stored), do: assert(is_nil(stored.pending_action_ref))
   defp assert_reservation(_, stored), do: assert(is_binary(stored.pending_action_ref))
 
-  defp crash_at?({:before_put, key, %{revision: "1"}}, :before_reserve, key, _, _), do: true
   defp crash_at?({:after_put, key, %{revision: "1"}}, :after_reserve, key, _, _), do: true
   defp crash_at?({:after_insert, "peer_command:" <> _, _}, :after_claim, _, _, _), do: true
 

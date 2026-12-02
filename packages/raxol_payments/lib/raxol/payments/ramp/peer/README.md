@@ -22,7 +22,8 @@ The existing payment context must supply:
   existing atomic spending ledger. Reservations use the separate ledger account
   `{:peer_cashout, agent_id}`. Generic Xochi spending under `agent_id` neither
   consumes nor replenishes this class; a generic `policy` does not authorize
-  cash-out. Withdrawals conservatively reserve their reviewed amount too.
+  cash-out. Withdrawals require separate wallet confirmation and freshly
+  verified unmatched liquidity. The deposit spending policy applies to deposits.
 - `wallet`: an existing `Raxol.Payments.Wallet` module providing `address/0`,
   `chain_id/0`, `sign_hash/1`; this may be an external/hardware signer. This code
   never fetches or stores its private key.
@@ -69,11 +70,13 @@ confirmation. Only exact bounded USDC allowance is allowed.
 Insufficient allowance produces a separate `approve_usdc` transaction. After its
 finalized receipt, status exposes `action_required`; `recover_peer` with the
 current revision, a new idempotency key and explicit approval prepares the
-original deposit. If the old preview expired while approval finalized, request
-a fresh preview using `resume_operation_ref: original_operation` in trusted
-context and explicitly review that new quote. This reuse is allowed only after
-confirmed allowance approval and before any deposit submission. It never
-recreates an already submitted deposit.
+original deposit. If the preview expired, request a fresh preview with
+`resume_operation_ref: original_operation` in trusted context after status
+proves no deposit was submitted. Review the fresh terms, put the new preview
+in context and pass `%{approved: true, expected_revision: revision,
+idempotency_key: fresh_key, quote_id: fresh_preview.quote_id}` to
+`Peer.recover(operation, "recover_peer", command, context)`. Keep the same
+wallet and deposit amount. An uncertain submission remains status-only.
 
 The wallet reserves a nonce and durably saves the signed transaction's hash and
 expected calldata digest before broadcasting once. It never persists calldata,
@@ -91,8 +94,8 @@ stays in doubt. Withdrawal (`recover_peer` plus atomic `amount`, new key, curren
 revision and `approved: true`) cannot exceed fresh unmatched liquidity or fully
 close a deposit with active intents.
 
-The public checkpoint retains only operation ref, revision, idempotency key,
-sanitized snapshot and public pending-action ref. The separate private DETS
+The private checkpoint retains the operation and pending-action references,
+revision, idempotency key, sanitized snapshot, wallet binding and review digests. The separate private DETS
 mapping retains protocol IDs, atomic total, public transaction hashes/digests,
 owner binding and nonce claims. Uncertain handoffs retain spending reservations;
 there is no automatic refund or rebroadcast. The Xochi signed Mandate's existing

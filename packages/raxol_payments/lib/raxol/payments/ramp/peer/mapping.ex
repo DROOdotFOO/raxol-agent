@@ -43,6 +43,9 @@ defmodule Raxol.Payments.Ramp.Peer.Mapping do
     GenServer.call(context.maker_mapping, {:insert_maker, key, Map.put(value, :owner, owner)})
   end
 
+  def insert_onramp(server, operation, value),
+    do: GenServer.call(server, {:insert_onramp, operation, value})
+
   defp maker_key(%{user: owner}, operation) when is_binary(owner),
     do: {String.downcase(owner), operation}
 
@@ -97,14 +100,18 @@ defmodule Raxol.Payments.Ramp.Peer.Mapping do
   def handle_call({:insert_maker, {owner, operation} = key, value}, _from, table) do
     result =
       with true <- legacy_available?(table, operation, owner),
-           true <- :dets.insert_new(table, {key, clean(value)}) do
-        :dets.sync(table)
+           :ok <- insert_exact(table, key, value) do
+        :ok
       else
         false -> {:error, :exists}
         error -> error
       end
 
     {:reply, result, table}
+  end
+
+  def handle_call({:insert_onramp, key, value}, _from, table) do
+    {:reply, insert_exact(table, key, value), table}
   end
 
   def handle_call({:claim_nonce, owner, nonce, operation}, _from, table) do
@@ -132,6 +139,24 @@ defmodule Raxol.Payments.Ramp.Peer.Mapping do
       end
 
     {:reply, result, table}
+  end
+
+  defp insert_exact(table, key, value) do
+    value = clean(value)
+
+    case :dets.insert_new(table, {key, value}) do
+      true ->
+        :dets.sync(table)
+
+      false ->
+        case :dets.lookup(table, key) do
+          [{^key, ^value}] -> :dets.sync(table)
+          _ -> {:error, :exists}
+        end
+
+      error ->
+        error
+    end
   end
 
   defp clean(value) do

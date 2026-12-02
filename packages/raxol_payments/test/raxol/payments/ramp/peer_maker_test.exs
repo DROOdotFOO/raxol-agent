@@ -235,6 +235,7 @@ defmodule Raxol.Payments.Ramp.PeerMakerTest do
     assert Enum.sort(Map.keys(saved)) ==
              Enum.sort([
                :approval,
+               :owner,
                :reviewed_terms,
                :operation_ref,
                :revision,

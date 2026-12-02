@@ -9,6 +9,21 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     def reconcile(state, _operation), do: {:ok, state}
   end
 
+  defmodule InterruptedCheckpoint do
+    alias Checkpoint.ETS
+
+    defdelegate fetch(table, key), to: ETS
+    defdelegate put_new(table, key, record), to: ETS
+
+    def put(table, key, record) do
+      if Process.get(:interrupt_dispatch, false) and record[:phase] == :dispatched do
+        Process.exit(self(), :kill)
+      end
+
+      ETS.put(table, key, record)
+    end
+  end
+
   defp context do
     vectors =
       File.read!(Path.expand("../../../fixtures/ramp/conformance.json", __DIR__))
@@ -23,6 +38,8 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
 
     %{
       checkpoint: Checkpoint.ETS.new(),
+      ledger: start_supervised!(Supervisor.child_spec({Ledger, []}, id: make_ref())),
+      agent_id: :onramp_test,
       interaction_ready: true,
       policy: SpendingPolicy.unrestricted(),
       preview: %{preview | leg_order: ["peer"], expires_at: "2099-01-01T00:00:00Z"},
@@ -118,9 +135,9 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     assert {:error, :approval_required} = Onramp.approve(op, quote, command(), denied)
     expired = %{c | preview: %{c.preview | expires_at: "2020-01-01T00:00:00Z"}}
     assert {:error, :approval_required} = Onramp.approve(op, quote, command(), expired)
-    assert {:error, :approval_required} = Onramp.approve(op, "quote_changed", command(), c)
+    assert {:error, :session_conflict, _} = Onramp.approve(op, "quote_changed", command(), c)
 
-    assert {:error, :approval_required} =
+    assert {:error, :session_conflict, _} =
              Onramp.approve(op, quote, Map.put(command(), :unexpected, "value"), c)
   end
 
@@ -142,14 +159,12 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
 
   test "expiry during confirmation releases the undispatched reservation" do
     c = context()
-    ledger = start_supervised!({Ledger, table_name: :onramp_expiry_test})
     clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
     preview = %{c.preview | expires_at: "2026-11-16T12:01:00Z"}
 
     c =
       Map.merge(c, %{
         agent_id: :onramp_expiry,
-        ledger: ledger,
         now: fn -> Agent.get(clock, & &1) end,
         preview: preview,
         on_confirm: fn _, _ ->
@@ -163,8 +178,84 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
              Onramp.approve(preview.operation_id, preview.quote_id, command(), c)
 
     assert :error = Checkpoint.fetch(c.checkpoint, "peer_onramp:" <> preview.operation_id)
-    assert %{lifetime: total} = Ledger.get_totals(ledger, c.agent_id, c.policy)
+    assert %{lifetime: total} = Ledger.get_totals(c.ledger, c.agent_id, c.policy)
     assert Decimal.equal?(total, 0)
+  end
+
+  test "onramp enforces cumulative limits with a stable ledger principal" do
+    c = context()
+    op = c.preview.operation_id
+    quote = c.preview.quote_id
+
+    assert {:error, :approval_required} =
+             Onramp.approve(op, quote, command(), Map.delete(c, :ledger))
+
+    assert {:error, :approval_required} =
+             Onramp.approve(op, quote, command(), Map.delete(c, :agent_id))
+
+    amount =
+      Decimal.new(
+        1,
+        String.to_integer(c.preview.pay["atomic"]),
+        -c.preview.pay["asset"]["decimals"]
+      )
+
+    for cap <- [:session_max, :lifetime_max] do
+      c = context()
+      c = %{c | policy: Map.put(c.policy, cap, amount)}
+      assert {:requires_user, _, _} = Onramp.approve(op, quote, command(), c)
+      other = %{c | preview: %{c.preview | operation_id: "op_other"}}
+      next = %{command() | idempotency_key: "second_operation"}
+      assert {:error, :approval_required} = Onramp.approve("op_other", quote, next, other)
+      assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, amount)
+    end
+  end
+
+  test "restart after debit reloads consent and accounts for only one dispatch" do
+    c = context()
+    {_, table} = c.checkpoint
+    owner = self()
+
+    c = %{
+      c
+      | checkpoint: {InterruptedCheckpoint, table},
+        on_confirm: fn _, _ ->
+          send(owner, :confirmed)
+          :approve
+        end,
+        widget: fn stage, _, _ ->
+          send(owner, stage)
+          :pending
+        end
+    }
+
+    op = c.preview.operation_id
+    quote = c.preview.quote_id
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:interrupt_dispatch, true)
+        Onramp.approve(op, quote, command(), c)
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+    assert_received :confirmed
+    refute_received :intent_signaling
+    total = Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime
+    assert Decimal.compare(total, 0) == :gt
+    assert {:error, :approval_required} = Onramp.status(op, c)
+    assert {:error, :approval_required} = Onramp.status(op, c)
+    assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, 0)
+
+    assert {:error, :operation_not_found} =
+             Onramp.approve(op, quote, command(), %{c | agent_id: :other})
+
+    assert {:ok, dispatched} = Onramp.approve(op, quote, command(), c)
+    assert_received :intent_signaling
+    assert {:ok, ^dispatched} = Onramp.approve(op, quote, command(), c)
+    refute_received :confirmed
+    refute_received :intent_signaling
+    assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, total)
   end
 
   test "widget release requires authoritative reconciliation for a terminal snapshot" do
