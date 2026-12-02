@@ -69,6 +69,9 @@ The sibling may use those funds while `xochi.accounting_pending` is true.
 Continue explicit Xochi `:status` until the original attempt's terminal
 receipt clears that flag. A delivered leg cannot be reapproved. Ordinary
 provider expiry keeps the debit and does not authorize another attempt.
+The `xochi.delivery` facts remain available alongside later status.
+A missing-intent response after verified delivery leaves accounting pending
+on the original charge until the provider supplies authoritative terminal evidence.
 For a completed onramp, explicit Peer `:status` can retry reservation-index
 retirement while keeping the confirmed outcome and charge.
 

@@ -117,6 +117,11 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       result
     end
 
+    def put(table, "ramp_composition:" <> _ = key, %{xochi: %{state: :completed}} = record) do
+      if Process.get(:interrupt_delivery, false), do: Process.exit(self(), :kill)
+      ETS.put(table, key, record)
+    end
+
     def put(table, key, record) do
       if record[:phase] == :dispatched and Process.get(:interrupt_onramp, false) do
         Process.exit(self(), :kill)
@@ -711,34 +716,89 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     {:ok, ledger} = Ledger.start_link(opts)
     provider = start_supervised!({Agent, fn -> "settling" end})
     token = String.duplicate("C", 43)
-    c = built_in_route(context, ledger, fn -> 0 end, delivery_fixture(provider, token))
+
+    c =
+      built_in_route(
+        context,
+        ledger,
+        fn -> Process.get(:receipt_now, 0) end,
+        delivery_fixture(provider, token)
+      )
 
     assert {:ok, _} = Composition.create("c", plan, c)
     assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :approve, c)
     assert_received :route_dispatched
 
-    assert {:ok, %{xochi: %{state: :completed, accounting_pending: true}}} =
-             Composition.advance("c", :xochi, :status, c)
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.put(:interrupt_delivery, true)
+        Composition.advance("c", :xochi, :status, c)
+      end)
 
-    assert_received {:owner_poll, "settling"}
-    assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :approve, c)
-    assert_received {:peer, :approve, _}
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    assert {:ok, %{xochi: %{state: :in_doubt}}} = Composition.status("c", c)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+
     attempt = Checkpoint.derive_key(["ramp-route", "c", 1])
+    assert {:ok, %{deadline: deadline}} = Checkpoint.fetch(c.checkpoint, attempt)
     assert Ledger.peer_reserved?(ledger, "route-agent", attempt)
 
     :ok = GenServer.stop(ledger)
     {:ok, restored} = Ledger.start_link(opts)
     recovered = put_in(c.xochi_context.ledger, restored)
+    Process.put(:receipt_now, deadline + 90_000)
+    assert :ok = Checkpoint.sweep_expired(c.checkpoint, deadline + 90_000)
+    Agent.update(provider, fn _ -> "missing" end)
+
+    expected = %{
+      settlement_confirmed: true,
+      legs_withheld: false,
+      settlement_type: "public",
+      settlement_chain_id: 8453
+    }
+
+    assert {:ok, %{xochi: %{state: :completed, accounting_pending: true, delivery: ^expected}}} =
+             Composition.advance("c", :xochi, :status, recovered)
+
+    assert_received {:owner_poll, "missing"}
+    assert :error = terminal_proof(recovered)
+    assert Ledger.peer_reserved?(restored, "route-agent", attempt)
+    assert Decimal.equal?(route_total(recovered), Decimal.new("0.5"))
+
+    assert {:ok, %{peer: %{state: :completed}}} =
+             Composition.advance("c", :peer, :approve, recovered)
+
+    assert_received {:peer, :approve, _}
+
+    assert {:ok, %{xochi: %{state: :completed, accounting_pending: true, delivery: ^expected}}} =
+             Composition.advance("c", :xochi, :status, recovered)
+
+    assert_received {:owner_poll, "missing"}
+    assert Ledger.peer_reserved?(restored, "route-agent", attempt)
+
     Agent.update(provider, fn _ -> "completed" end)
 
-    assert {:ok, %{state: :completed, xochi: %{state: :completed, accounting_pending: false}}} =
+    assert {:ok,
+            %{
+              state: :completed,
+              xochi: %{
+                state: :completed,
+                accounting_pending: false,
+                delivery: ^expected,
+                receipt: %{
+                  settlement_chain_id: 8453,
+                  settlement_type: "public",
+                  settlement_confirmed: true
+                }
+              }
+            }} =
              Composition.advance("c", :xochi, :status, recovered)
 
     assert_received {:owner_poll, "completed"}
     refute Ledger.peer_reserved?(restored, "route-agent", attempt)
     assert Decimal.equal?(route_total(recovered), Decimal.new("0.5"))
 
-    assert {:ok, %{status: :completed, settlement_type: "public"} = proof} =
+    assert {:ok, %{status: :completed, settlement_type: nil} = proof} =
              terminal_proof(recovered)
 
     assert Map.keys(proof) |> Enum.sort() ==
@@ -813,17 +873,34 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
           assert Plug.Conn.get_req_header(conn, "x-xochi-read-token") == [token]
           send(self(), {:owner_poll, status})
 
-          Req.Test.json(conn, %{
-            "intent_id" => "int_1",
-            "status" => status,
-            "settlement_type" => "public",
-            "settlement_chain_id" => 8453,
-            "settlement_confirmed" => status != "expired",
-            "substatus_message" => "synthetic provider note"
-          })
+          delivery_response(conn, status)
       end
     end
   end
+
+  defp delivery_response(conn, "missing") do
+    conn
+    |> Plug.Conn.put_resp_content_type("application/json")
+    |> Plug.Conn.send_resp(404, "{}")
+  end
+
+  defp delivery_response(conn, "settling") do
+    Req.Test.json(conn, %{
+      "intent_id" => "int_1",
+      "status" => "settling",
+      "settlement_type" => "public",
+      "settlement_chain_id" => 8453,
+      "settlement_confirmed" => true
+    })
+  end
+
+  defp delivery_response(conn, status),
+    do:
+      Req.Test.json(conn, %{
+        "intent_id" => "int_1",
+        "status" => status,
+        "substatus_message" => "synthetic note"
+      })
 
   defp terminal_proof(c),
     do:

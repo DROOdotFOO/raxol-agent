@@ -114,23 +114,49 @@ defmodule Raxol.Payments.Xochi.SettlementState do
     end
   end
 
-  @spec terminal(Checkpoint.store() | nil, String.t(), String.t() | nil, String.t(), integer()) ::
+  @spec terminal(
+          Checkpoint.store() | nil,
+          String.t(),
+          String.t() | nil,
+          String.t(),
+          integer(),
+          keyword()
+        ) ::
           {:ok, term()} | :error
-  def terminal(_store, _base_url, nil, _intent_id, _now), do: :error
+  def terminal(store, base_url, principal, intent_id, now, opts \\ [])
+  def terminal(_store, _base_url, nil, _intent_id, _now, _opts), do: :error
 
-  def terminal(store, base_url, principal, intent_id, now) do
+  def terminal(store, base_url, principal, intent_id, now, opts) do
     sweep(store, now)
 
     case Checkpoint.fetch(store, terminal_key(base_url, principal, intent_id)) do
       {:ok, %{kind: :xochi_terminal, principal: ^principal, result: result}} ->
-        with :ok <- ReadTokenStore.delete(store, base_url, principal, intent_id) do
-          {:ok, result}
-        end
+        deletion =
+          if opts[:retain_token] == true,
+            do: :ok,
+            else: ReadTokenStore.delete(store, base_url, principal, intent_id)
+
+        with :ok <- deletion, do: {:ok, result}
 
       _ ->
         :error
     end
   end
+
+  @doc false
+  def delivery_facts(%{settlement_confirmed: true, legs_withheld: false} = receipt) do
+    chain = receipt[:settlement_chain_id]
+    type = receipt[:settlement_type]
+
+    %{
+      settlement_confirmed: true,
+      legs_withheld: false,
+      settlement_chain_id: if(is_integer(chain) and chain in 1..9_007_199_254_740_991, do: chain),
+      settlement_type: if(type in ["public", "stealth", "shielded"], do: type)
+    }
+  end
+
+  def delivery_facts(_), do: nil
 
   @spec sweep(Checkpoint.store() | nil, integer()) :: :ok
   def sweep(store, now), do: Checkpoint.sweep_expired(store, now)
