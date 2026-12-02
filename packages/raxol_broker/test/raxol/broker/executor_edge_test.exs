@@ -86,14 +86,20 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
     test "a client that dies while connecting leaves the executor up", ctx do
       {:ok, dns} = Agent.start_link(fn -> :raise end)
       test_pid = self()
+      gate = make_ref()
       good = Fake.session(ctx.server)[:resolver]
 
       session =
         Keyword.put(Fake.session(ctx.server), :resolver, fn host, family ->
           case Agent.get(dns, & &1) do
             :raise ->
-              send(test_pid, :resolving)
-              raise "resolver blew up"
+              test_ref = Process.monitor(test_pid)
+              send(test_pid, {gate, self()})
+
+              receive do
+                {^gate, :raise} -> raise "resolver blew up"
+                {:DOWN, ^test_ref, :process, ^test_pid, _} -> exit(:shutdown)
+              end
 
             :ok ->
               good.(host, family)
@@ -103,15 +109,17 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       {:ok, executor} =
         Executor.start_link(executor_opts(ctx, session: session, reconnect_ms: 10))
 
-      assert_receive :resolving, 5_000
-      assert %{connect: %Task{}, port: {PortMCP, %{pid: client}}} = :sys.get_state(executor)
-      stop_and_wait(client)
-      # Handled the EXIT (a reconnect may already be under way) and still up.
-      assert %{port_status: status} = :sys.get_state(executor)
-      assert status != :ready
+      assert_receive {^gate, client}, 5_000
+      assert %{connect: %Task{}, port: {PortMCP, %{pid: ^client}}} = :sys.get_state(executor)
+      client_ref = Process.monitor(client)
 
+      # Permit the next attempt before crashing the first client.
       Agent.update(dns, fn _ -> :ok end)
+      send(client, {gate, :raise})
+      assert_receive {:DOWN, ^client_ref, :process, ^client, {%RuntimeError{}, _stack}}
       assert :ok = Executor.await_port(executor, 5_000)
+      assert %{port: {PortMCP, %{pid: replacement}}} = :sys.get_state(executor)
+      refute replacement == client
       :ok = Raxol.Broker.Test.Broker.bind_fixture_arm!(ctx.journal)
       assert Process.alive?(executor)
       assert {:ok, %{status: :placed}} = Executor.run(executor, limit("reborn"), context())
