@@ -1,4 +1,5 @@
 ExUnit.start()
+Code.require_file("support/peer_readiness.exs", __DIR__)
 
 # Fund-moving suites are ALWAYS excluded. They spend real mainnet USDC, so
 # the presence of an endpoint/key in the environment must not be enough to
