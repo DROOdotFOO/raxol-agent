@@ -493,8 +493,9 @@ The checked policy, pinned account and OAuth registration must match the
 executor configuration. The journal commits the arm only if its generation
 still matches and neither a halt marker nor an incomplete halt blocks it.
 Restarting with the same configuration preserves a bound arm. Historical
-arms without a complete binding, a changed account or policy, and a new
-OAuth registration require fresh confirmation. Token rotation within the
+arms without a complete binding, a journal restored to a different
+directory, a changed account or policy, a change to the customer-approval
+guard, and a new OAuth registration require fresh confirmation. Token rotation within the
 same registration preserves the binding.
 An off setting refuses with `{:approvals_off, account}` before confirmation
 and writes nothing; an unreadable setting also refuses.

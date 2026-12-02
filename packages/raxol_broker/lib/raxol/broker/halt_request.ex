@@ -86,7 +86,7 @@ defmodule Raxol.Broker.HaltRequest do
 
   @impl true
   def init(opts) do
-    marker = opts |> Keyword.fetch!(:path) |> path()
+    marker = opts |> Keyword.fetch!(:path) |> Path.expand() |> path()
 
     state = %{
       marker: marker,

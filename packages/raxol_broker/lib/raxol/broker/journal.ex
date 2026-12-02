@@ -152,8 +152,8 @@ defmodule Raxol.Broker.Journal do
   @doc "Identify the account and policy checked by arming."
   @spec authorization(String.t(), keyword()) :: map()
   def authorization(account, policy) do
-    digest = :crypto.hash(:sha256, :erlang.term_to_binary(Enum.sort(policy), [:deterministic]))
-    %{"account_number" => account, "policy_digest" => Base.encode16(digest, case: :lower)}
+    encoded = :erlang.term_to_binary(Enum.sort(policy), [:deterministic])
+    %{"account_number" => account, "policy_digest" => digest(encoded)}
   end
 
   @doc "The current executor's account and policy, if it has claimed this journal."
@@ -165,12 +165,25 @@ defmodule Raxol.Broker.Journal do
     end
   end
 
+  @doc "Whether the arm was recorded for this journal directory."
+  @spec bound_arm?(server(), map()) :: boolean()
+  def bound_arm?(server, record) do
+    case directory(server) do
+      path when is_binary(path) -> record["journal_digest"] == digest(path)
+      _ -> false
+    end
+  end
+
+  defp digest(bytes),
+    do: :sha256 |> :crypto.hash(bytes) |> Base.encode16(case: :lower)
+
   @doc "Capture the armed generation for a broker attempt."
   @spec placement_generation(server(), map()) :: reference() | nil
   def placement_generation(server, binding) do
     with {:ok, generation} <- arm_generation(server),
          false <- halt_pending?(server),
          {:ok, :armed, record} <- mode(server),
+         true <- bound_arm?(server, record),
          true <- Map.take(record, Map.keys(binding)) == binding,
          {:ok, ^generation} <- arm_generation(server) do
       generation
@@ -202,9 +215,10 @@ defmodule Raxol.Broker.Journal do
 
     with {:ok, deadline} <- write_deadline(opts),
          path when is_binary(path) <- path(opts) || {:error, :no_journal_path},
+         path = Path.expand(path),
          {:ok, handle} <- open_store(path) do
       table = Index.new(name)
-      :ets.insert(table, {:directory, Path.expand(path)})
+      :ets.insert(table, {:directory, path})
       :ets.insert(table, {:halt_request_path, Raxol.Broker.HaltRequest.path(path)})
       :ets.insert(table, {:arm_generation, make_ref()})
 
@@ -903,7 +917,10 @@ defmodule Raxol.Broker.Journal do
   defp append_arm(state, json, expected) do
     with {:ok, fields} when is_map(fields) <- Jason.decode(json),
          :ok <- check_arm_binding(fields, executor_authorization(state.table), expected) do
-      append_event_record(state, "mode", Map.put(fields, "mode", "armed"))
+      fields =
+        Map.merge(fields, %{"mode" => "armed", "journal_digest" => digest(directory(state.table))})
+
+      append_event_record(state, "mode", fields)
     else
       {:error, %Jason.DecodeError{}} -> {:reply, {:error, :invalid_event_fields}, state}
       {:ok, _} -> {:reply, {:error, :invalid_event_fields}, state}

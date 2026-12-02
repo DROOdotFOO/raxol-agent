@@ -63,6 +63,7 @@ defmodule Raxol.Broker.Mode do
   def current(journal \\ Journal) do
     with false <- Journal.halt_pending?(journal),
          {:ok, :armed, %{"policy_digest" => _} = record} <- Journal.mode(journal),
+         true <- Journal.bound_arm?(journal, record),
          binding = Journal.executor_authorization(journal),
          true <- is_nil(binding) or Map.take(record, Map.keys(binding)) == binding do
       :armed
@@ -131,7 +132,13 @@ defmodule Raxol.Broker.Mode do
 
     with {:ok, registration, real?} <- Client.registration(client) do
       compare_registration? = real? or is_binary(current && current["registration"])
-      binding = Map.put(basic, "registration", if(compare_registration?, do: registration))
+
+      binding =
+        Map.merge(basic, %{
+          "registration" => if(compare_registration?, do: registration),
+          "customer_approval_guard" =>
+            current != nil and current["customer_approval_guard"] == true
+        })
 
       if current in [nil, binding],
         do: {:ok, binding},
@@ -254,6 +261,7 @@ defmodule Raxol.Broker.Mode do
       "policy #{path}: max per order #{fields["max_notional_per_order"]}, " <>
         "daily cap #{fields["daily_notional_cap"]}",
       "journal verified",
+      "executor customer-approval guard: #{if fields["customer_approval_guard"], do: "on", else: "off"}",
       "client connected",
       "account #{fields["account_number"]} is the agentic account",
       "trade approvals in the Robinhood app: #{approvals} " <>

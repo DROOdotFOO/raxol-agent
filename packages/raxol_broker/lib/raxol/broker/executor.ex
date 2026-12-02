@@ -294,13 +294,16 @@ defmodule Raxol.Broker.Executor do
   defp configured_binding(config) do
     fields = Journal.authorization(config.account, config.policy)
 
-    case config.credential do
-      %{credential: credential} ->
-        Map.put(fields, "registration", Session.registration(credential))
+    registration =
+      case config.credential do
+        %{credential: credential} -> Session.registration(credential)
+        nil -> nil
+      end
 
-      nil ->
-        Map.put(fields, "registration", nil)
-    end
+    Map.merge(fields, %{
+      "registration" => registration,
+      "customer_approval_guard" => config.require_customer_approval
+    })
   end
 
   # The claim lives in the journal's memory, so a journal restart drops it.

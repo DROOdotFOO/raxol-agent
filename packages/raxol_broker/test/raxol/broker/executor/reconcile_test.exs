@@ -46,6 +46,25 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
     assert Fake.calls(other_fake, "place_") == []
   end
 
+  test "moving a journal preserves its history and requires a fresh arm" do
+    ctx = broker!([])
+    GenServer.stop(ctx.executor)
+    GenServer.stop(ctx.journal)
+
+    moved = Path.join(ctx.base, "restored-journal")
+    File.rename!(ctx.path, moved)
+    Broker.start_journal!(Keyword.put(ctx.journal_opts, :path, moved))
+    executor = Broker.executor!(ctx.journal, ctx.fake)
+
+    assert {:ok, :armed, _historical} = Journal.mode(ctx.journal)
+    assert {:error, :not_armed} = Executor.run(executor, limit("moved"), %Context{})
+    assert Fake.calls(ctx.fake, "place_") == []
+    :ok = Broker.arm!(ctx.journal)
+
+    assert {:ok, %{status: :placed}} =
+             Executor.run(executor, limit("moved-after-arm"), %Context{})
+  end
+
   test "historical arms require explicit rearming" do
     ctx = Broker.journal!()
 

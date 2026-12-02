@@ -128,6 +128,40 @@ defmodule Raxol.Broker.HaltRequestTest do
     assert Journal.halt_pending?(ctx.journal)
   end
 
+  test "a refused final journal write cannot acknowledge or remove the marker" do
+    ctx = Broker.journal!()
+    fake = Fake.start()
+    executor = Broker.executor!(ctx.journal, fake)
+
+    Fake.on_call(fake, "get_equity_orders", fn
+      %{"state" => "partially_filled"} ->
+        :sys.replace_state(ctx.journal, &%{&1 | status: {:error, :simulated_write_refusal}})
+        :answer
+
+      _ ->
+        :answer
+    end)
+
+    worker =
+      start_supervised!(
+        {HaltRequest,
+         path: ctx.path, journal: ctx.journal, executor: executor, strategies: :no_strategies}
+      )
+
+    :erlang.trace(worker, true, [:receive])
+    :ok = HaltRequest.request(ctx.path)
+    send(worker, :poll)
+
+    assert_receive {:trace, ^worker, :receive, {:halt_result, _, {:error, summary}}}, 5_000
+
+    assert %{complete: false, journal_error: {:journal_unavailable, :simulated_write_refusal}} =
+             summary
+
+    assert %{task: nil} = :sys.get_state(worker)
+    assert File.exists?(HaltRequest.path(ctx.path))
+    assert is_binary(Journal.halt_incomplete(ctx.journal))
+  end
+
   test "symlinks, shared directories and nonprivate markers are refused" do
     ctx = Broker.journal!()
     marker = HaltRequest.path(ctx.path)
