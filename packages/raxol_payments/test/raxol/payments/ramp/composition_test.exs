@@ -1050,66 +1050,159 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
              Composition.advance("c", :xochi, :status, c)
   end
 
-  test "a completed legacy parent requires fresh delivery before starting its sibling" do
+  for existing <- [:missing, :unversioned] do
+    test "indexed historical completion reverifies with #{existing} child evidence" do
+      {plan, context} = setup_plan("offramp")
+      ledger = start_supervised!({Ledger, []})
+      provider = start_supervised!({Agent, fn -> "settling" end})
+
+      c =
+        built_in_route(
+          context,
+          ledger,
+          fn -> 0 end,
+          delivery_fixture(provider, nil)
+        )
+
+      assert {:ok, _} = Composition.create("c", plan, c)
+      assert {:ok, _} = Composition.advance("c", :xochi, :approve, c)
+      assert {:ok, %{xochi: %{delivery: prior}}} = Composition.advance("c", :xochi, :status, c)
+      assert_received :route_dispatched
+      Agent.update(provider, fn _ -> "completed" end)
+
+      assert {:ok, %{xochi: %{accounting_pending: false}}} =
+               Composition.advance("c", :xochi, :status, c)
+
+      key = "ramp_composition:c"
+      {:ok, parent} = Checkpoint.fetch(c.checkpoint, key)
+
+      legacy =
+        update_in(
+          parent.xochi,
+          &(&1 |> Map.delete(:delivery_verified) |> Map.put(:accounting_pending, false))
+        )
+
+      :ok = Checkpoint.put(c.checkpoint, key, legacy)
+      ref = Checkpoint.derive_key(["ramp-route", "c", 1])
+
+      observation_key =
+        Checkpoint.derive_key([
+          :xochi_delivery,
+          "https://xochi.test",
+          "agent:route-agent",
+          ref,
+          "int_1"
+        ])
+
+      if unquote(existing) == :missing do
+        :ok = Checkpoint.delete(c.checkpoint, observation_key)
+      else
+        :ok = Checkpoint.put(c.checkpoint, observation_key, %{observation: prior})
+      end
+
+      assert {:ok, terminal_before} = terminal_proof(c)
+
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, c)
+
+      Agent.update(provider, fn _ -> {"public", nil} end)
+      assert {:ok, %{xochi: %{state: :completed}}} = Composition.advance("c", :xochi, :status, c)
+      assert_received {:owner_poll, {"public", nil}}
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+
+      Agent.update(provider, fn _ -> {"stealth", 8453} end)
+      assert {:ok, %{xochi: %{state: :completed}}} = Composition.advance("c", :xochi, :status, c)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+
+      Agent.update(provider, fn _ -> "settling" end)
+
+      assert {:ok, %{xochi: %{state: :completed, delivery: ^prior}}} =
+               Composition.advance("c", :xochi, :status, c)
+
+      assert {:ok, ^terminal_before} = terminal_proof(c)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :status, c)
+      assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :approve, c)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+      assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+      refute_received :route_dispatched
+    end
+  end
+
+  test "pre-marker completion waits for bound owner evidence and preserves started sibling status" do
     {plan, context} = setup_plan("offramp")
     ledger = start_supervised!({Ledger, []})
-    provider = start_supervised!({Agent, fn -> "settling" end})
-
-    c =
-      built_in_route(
-        context,
-        ledger,
-        fn -> 0 end,
-        delivery_fixture(provider, nil)
-      )
-
+    provider = start_supervised!({Agent, fn -> {"public", nil} end})
+    c = built_in_route(context, ledger, fn -> 0 end, delivery_fixture(provider, nil))
     assert {:ok, _} = Composition.create("c", plan, c)
-    assert {:ok, _} = Composition.advance("c", :xochi, :approve, c)
-    assert {:ok, %{xochi: %{delivery: prior}}} = Composition.advance("c", :xochi, :status, c)
-    assert_received :route_dispatched
-    Agent.update(provider, fn _ -> "completed" end)
+    {:ok, parent} = Checkpoint.fetch(c.checkpoint, "ramp_composition:c")
 
-    assert {:ok, %{xochi: %{accounting_pending: false}}} =
+    receipt = %{
+      intent_id: "int_1",
+      status: "completed",
+      settlement_confirmed: true,
+      settlement_chain_id: 8453,
+      settlement_type: "public"
+    }
+
+    # The integrated-base writer kept exactly these leg fields.
+    legacy = %{
+      parent
+      | xochi: %{state: :completed, operation: "int_1", receipt: receipt, attempt: 1}
+    }
+
+    :ok = Checkpoint.put(c.checkpoint, "ramp_composition:c", legacy)
+
+    assert {:error, :delivery_verification_required} =
+             Composition.advance("c", :peer, :approve, c)
+
+    assert {:error, :delivery_verification_required} =
              Composition.advance("c", :xochi, :status, c)
 
-    key = "ramp_composition:c"
-    {:ok, parent} = Checkpoint.fetch(c.checkpoint, key)
+    refute_received {:owner_poll, _}
 
-    legacy =
-      update_in(
-        parent.xochi,
-        &(&1 |> Map.delete(:delivery_verified) |> Map.put(:accounting_pending, false))
-      )
+    started = put_in(legacy.peer.state, :pending)
+    :ok = Checkpoint.put(c.checkpoint, "ramp_composition:started", started)
 
-    :ok = Checkpoint.put(c.checkpoint, key, legacy)
+    assert {:ok, %{peer: %{state: :completed}}} =
+             Composition.advance("started", :peer, :status, c)
+
+    assert_received {:peer, :status, "peer_1"}
+
     ref = Checkpoint.derive_key(["ramp-route", "c", 1])
 
-    observation_key =
-      Checkpoint.derive_key([
-        :xochi_delivery,
+    :ok =
+      Checkpoint.put(c.checkpoint, ref, %{
+        intent_id: "int_1",
+        status: :in_flight,
+        summary: receipt
+      })
+
+    :ok =
+      SettlementState.bind(
+        c.checkpoint,
         "https://xochi.test",
         "agent:route-agent",
-        ref,
-        "int_1"
-      ])
+        "int_1",
+        nil,
+        0,
+        dispatch_key: ref
+      )
 
-    :ok = Checkpoint.put(c.checkpoint, observation_key, %{observation: prior})
+    assert {:error, :delivery_verification_required} =
+             Composition.advance("c", :xochi, :status, c)
 
-    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
-    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, c)
+    assert_received {:owner_poll, {"public", nil}}
 
-    Agent.update(provider, fn _ -> {"stealth", 8453} end)
-    assert {:ok, %{xochi: %{state: :completed}}} = Composition.advance("c", :xochi, :status, c)
-    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+    assert {:error, :delivery_verification_required} =
+             Composition.advance("c", :peer, :approve, c)
 
     Agent.update(provider, fn _ -> "settling" end)
 
-    assert {:ok, %{xochi: %{state: :completed, delivery: ^prior}}} =
+    assert {:ok, %{xochi: %{state: :completed, delivery: %{settlement_chain_id: 8453}}}} =
              Composition.advance("c", :xochi, :status, c)
 
+    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :status, c)
     assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :approve, c)
-    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
-    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
     refute_received :route_dispatched
   end
 

@@ -108,7 +108,9 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp advance_locked(id, leg, action, context) do
     with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(id)),
-         true <- eligible?(record, leg) and bound?(record.plan, context),
+         true <- bound?(record.plan, context),
+         :ok <- historical_admission(record, leg, action),
+         true <- eligible?(record, leg),
          true <- reviewed_peer?(record, context),
          true <- action in [:approve, :resume, :status],
          true <- action_allowed?(record, leg, action, context) do
@@ -119,8 +121,25 @@ defmodule Raxol.Payments.Ramp.Composition do
 
       run_leg(id, record, leg, action, context)
     else
+      {:error, :delivery_verification_required} = error -> error
       _ -> {:error, :leg_not_ready}
     end
+  end
+
+  defp historical_admission(%{plan: %{direction: "offramp"}} = record, :peer, :approve) do
+    if legacy_delivery_required?(record),
+      do: {:error, :delivery_verification_required},
+      else: :ok
+  end
+
+  defp historical_admission(_, _, _), do: :ok
+
+  defp legacy_delivery_required?(record) do
+    route = record.xochi
+
+    route.state == :completed and record.peer.state == :ready and
+      not Map.has_key?(route, :budget) and route[:checkpointed_child] != false and
+      route[:delivery_verified] != true
   end
 
   defp action_allowed?(record, :xochi, :approve, _),
@@ -149,9 +168,10 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp bookkeeping?(record, :xochi, _),
     do:
-      Map.has_key?(record.xochi, :budget) and
-        (Map.get(record.xochi, :accounting_pending, true) or
-           (record.peer.state == :ready and record.xochi[:delivery_verified] != true))
+      legacy_delivery_required?(record) or
+        (Map.has_key?(record.xochi, :budget) and
+           (Map.get(record.xochi, :accounting_pending, true) or
+              (record.peer.state == :ready and record.xochi[:delivery_verified] != true)))
 
   defp bookkeeping?(record, :peer, context),
     do:
@@ -166,11 +186,9 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp run_leg(id, %{xochi: %{state: :completed}} = record, :xochi, :status, context) do
-    with :ok <- route_adapter_supported(record, context) do
-      result = safe(fn -> dispatch(id, record, :xochi, :status, context) end)
-      updated = apply_result(record, :xochi, result)
-      with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
-    end
+    if legacy_delivery_required?(record),
+      do: verify_legacy_delivery(id, record, context),
+      else: reconcile_route(id, record, context)
   end
 
   defp run_leg(id, %{peer: %{state: :completed}} = record, :peer, :status, context) do
@@ -186,6 +204,29 @@ defmodule Raxol.Payments.Ramp.Composition do
       else
         run_dispatched(id, record, leg, action, context)
       end
+    end
+  end
+
+  defp reconcile_route(id, record, context) do
+    with :ok <- route_adapter_supported(record, context) do
+      result = safe(fn -> dispatch(id, record, :xochi, :status, context) end)
+      updated = apply_result(record, :xochi, result)
+      with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
+    end
+  end
+
+  defp verify_legacy_delivery(id, record, context) do
+    route = record.xochi
+    ref = route_key(id, route.attempt)
+    scoped = Map.put(context.xochi_context, :checkpoint, context.checkpoint)
+
+    with {:ok, facts} <-
+           safe(fn -> PollXochiStatus.verify_legacy_delivery(scoped, route.operation, ref) end),
+         true <- SettlementState.spendable_delivery?(facts, record.plan.route) do
+      verified = route_receipt(route, route.operation, :completed, route.receipt || %{}, facts)
+      save_view(id, put_in(record.xochi, verified), context)
+    else
+      _ -> {:error, :delivery_verification_required}
     end
   end
 
@@ -580,10 +621,10 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp eligible?(record, :peer) do
     route = record.xochi
-    built_in = route[:checkpointed_child] == true or Map.has_key?(route, :budget)
+    custom = route[:checkpointed_child] == false and not Map.has_key?(route, :budget)
 
     route.state == :completed and
-      (not built_in or record.peer.state != :ready or route[:delivery_verified] == true)
+      (custom or record.peer.state != :ready or route[:delivery_verified] == true)
   end
 
   defp eligible?(record, :xochi), do: record.peer.state == :completed

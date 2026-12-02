@@ -162,21 +162,25 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     handle_result(result, context, principal, owner, intent_id, budget)
   end
 
+  @doc false
+  def verify_legacy_delivery(%{checkpoint: store, xochi_config: config} = ctx, id, ref) do
+    principal = SettlementState.principal(ctx)
+
+    with {:ok, %{dispatch_key: ^ref}} <-
+           SettlementState.owner(store, config.base_url, principal, id, now(ctx)),
+         {:ok, %{intent_id: ^id}} <- Checkpoint.fetch(store, ref),
+         facts when is_map(facts) <- fresh_delivery(%{timeout_ms: 0}, ctx, config, principal, id) do
+      {:ok, facts}
+    else
+      _ -> {:error, :delivery_verification_required}
+    end
+  end
+
   defp refresh_legacy_delivery(params, %{delivery_key: _} = ctx, config, principal, id) do
-    with :error <- read_delivery(ctx),
-         {:ok, %{state: :completed, operation: ^id}, _} <- composition_leg(ctx, id) do
-      opts = poll_opts(params, ctx, principal, id)
-
-      case Xochi.poll_status_timed(config, id, opts) do
-        {:ok, %IntentStatus{intent_id: ^id, status: :completed} = observed, _} ->
-          remember_status_delivery(ctx, observed)
-
-        {:error, {:timeout, %IntentStatus{intent_id: ^id} = observed}} ->
-          remember_status_delivery(ctx, observed)
-
-        _ ->
-          :ok
-      end
+    with {:ok, %{state: :completed, operation: ^id} = leg, route, :ready} <-
+           composition_leg(ctx, id),
+         false <- leg[:delivery_verified] == true or spendable_observation?(ctx, route) do
+      remember_delivery(ctx, fresh_delivery(params, ctx, config, principal, id))
     else
       _ -> :ok
     end
@@ -184,9 +188,26 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp refresh_legacy_delivery(_, _, _, _, _), do: :ok
 
-  defp remember_status_delivery(ctx, observed) do
-    facts = observed |> summary(0, 0) |> SettlementState.delivery_facts()
-    remember_delivery(ctx, facts)
+  defp spendable_observation?(ctx, route) do
+    case read_delivery(ctx) do
+      {:ok, facts} -> SettlementState.spendable_delivery?(facts, route)
+      :error -> false
+    end
+  end
+
+  defp fresh_delivery(params, ctx, config, principal, id) do
+    opts = poll_opts(params, ctx, principal, id)
+
+    case Xochi.poll_status_timed(config, id, opts) do
+      {:ok, %IntentStatus{intent_id: ^id, status: :completed} = observed, _} ->
+        observed |> summary(0, 0) |> SettlementState.delivery_facts()
+
+      {:error, {:timeout, %IntentStatus{intent_id: ^id} = observed}} ->
+        observed |> summary(0, 0) |> SettlementState.delivery_facts()
+
+      _ ->
+        nil
+    end
   end
 
   defp composition_leg(
@@ -195,11 +216,15 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
        )
        when is_binary(composition) do
     with {:ok,
-          %{plan: %{route: route}, xochi: %{attempt: attempt, budget: {^agent, ^identity}} = leg}} <-
+          %{
+            plan: %{route: route},
+            peer: %{state: peer_state},
+            xochi: %{attempt: attempt, budget: {^agent, ^identity}} = leg
+          }} <-
            Checkpoint.fetch(ctx.checkpoint, "ramp_composition:" <> composition),
          ^ref <- Checkpoint.derive_key(["ramp-route", composition, attempt]),
          true <- leg.operation in [nil, id] do
-      {:ok, leg, route}
+      {:ok, leg, route, peer_state}
     else
       _ -> :error
     end
@@ -209,14 +234,14 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp delivery_route(ctx, id) do
     case composition_leg(ctx, id) do
-      {:ok, _, route} -> route
+      {:ok, _, route, _} -> route
       :error -> %{}
     end
   end
 
   defp absence_safe?(%{delivery_key: key} = ctx, id) do
     Checkpoint.fetch(ctx.checkpoint, key) == :error and
-      match?({:ok, %{state: state}, _} when state != :completed, composition_leg(ctx, id))
+      match?({:ok, %{state: state}, _, _} when state != :completed, composition_leg(ctx, id))
   end
 
   defp absence_safe?(_, _), do: true

@@ -72,6 +72,14 @@ provider expiry keeps the debit and does not authorize another attempt.
 The `xochi.delivery` facts remain available alongside later status.
 A missing-intent response after verified delivery leaves accounting pending
 on the original charge until the provider supplies authoritative terminal evidence.
+A historical completion with unverified delivery cannot start a ready Peer
+sibling. Run explicit Xochi `:status` again until the owner view confirms
+the planned chain and settlement type. For attempts that predate reservation
+indexing, status needs the original owner binding and matching dispatch
+checkpoint. If either is missing or expired, `:delivery_verification_required`
+remains in effect and the operation needs independent reconciliation.
+The verification call preserves the historical accounting outcome and
+already-started sibling status remains available.
 For a completed onramp, explicit Peer `:status` can retry reservation-index
 retirement while keeping the confirmed outcome and charge.
 
