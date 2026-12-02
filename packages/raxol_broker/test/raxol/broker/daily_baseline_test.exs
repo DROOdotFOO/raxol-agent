@@ -31,7 +31,7 @@ defmodule Raxol.Broker.DailyBaselineTest do
     assert Journal.day_baseline("FAKE-0001", @day, ctx.journal) == {:ok, Broker.d("1000")}
     assert length(Broker.records(ctx.path)) == 1
 
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     executor =
       Broker.executor!(ctx.journal, fake,
@@ -73,7 +73,7 @@ defmodule Raxol.Broker.DailyBaselineTest do
     assert Fake.calls(fake, "get_") == []
     assert Journal.day_baseline("FAKE-0001", @day, ctx.journal) == {:ok, nil}
 
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     executor =
       Broker.executor!(ctx.journal, fake,
@@ -205,7 +205,7 @@ defmodule Raxol.Broker.DailyBaselineTest do
       fake = Fake.start(portfolio: portfolio("1000"))
       ctx = Broker.baseline_journal!(fake)
       Fake.portfolio(fake, body)
-      :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+      :ok = Broker.arm!(ctx.journal)
 
       executor =
         Broker.executor!(ctx.journal, fake,

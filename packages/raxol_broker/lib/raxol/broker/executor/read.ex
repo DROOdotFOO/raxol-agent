@@ -35,22 +35,57 @@ defmodule Raxol.Broker.Executor.Read do
   @spec listing(Port.t() | nil, Catalog.session(), String.t(), map(), [String.t()], timeout()) ::
           {:ok, list()} | {:error, term()}
   def listing(port, catalog, tool, args, keys, timeout) do
-    with :ok <- Catalog.permit(catalog, tool, :read),
-         do: pages(port, tool, args, keys, timeout, @max_pages, [])
-  end
-
-  defp pages(_port, tool, _args, _keys, _timeout, 0, _acc), do: {:error, {:too_many_pages, tool}}
-
-  defp pages(port, tool, args, keys, timeout, left, acc) do
-    case Response.page(Port.call(port, tool, args, timeout), keys) do
-      {:ok, items, nil} ->
-        {:ok, Enum.concat(Enum.reverse([items | acc]))}
-
-      {:ok, items, next} ->
-        pages(port, tool, Map.put(args, "cursor", next), keys, timeout, left - 1, [items | acc])
-
-      {:error, reason} ->
-        {:error, reason}
+    case listing_partial(port, catalog, tool, args, keys, timeout) do
+      {:ok, items} -> {:ok, items}
+      {:error, _items, reason} -> {:error, reason}
     end
   end
+
+  @doc "Read a listing and retain successfully decoded earlier pages for safe cleanup."
+  @spec listing_partial(
+          Port.t() | nil,
+          Catalog.session(),
+          String.t(),
+          map(),
+          [String.t()],
+          timeout()
+        ) ::
+          {:ok, list()} | {:error, list(), term()}
+  def listing_partial(port, catalog, tool, args, keys, timeout) do
+    case Catalog.permit(catalog, tool, :read) do
+      :ok -> pages(port, tool, args, keys, timeout, @max_pages, [], MapSet.new())
+      {:error, reason} -> {:error, [], reason}
+    end
+  end
+
+  defp pages(_port, tool, _args, _keys, _timeout, 0, acc, _seen),
+    do: {:error, flatten(acc), {:too_many_pages, tool}}
+
+  defp pages(port, tool, args, keys, timeout, left, acc, seen) do
+    case Response.page(Port.call(port, tool, args, timeout), keys) do
+      {:ok, items, nil} ->
+        {:ok, flatten([items | acc])}
+
+      {:ok, items, next} ->
+        if MapSet.member?(seen, next) do
+          {:error, flatten([items | acc]), :repeated_cursor}
+        else
+          pages(
+            port,
+            tool,
+            Map.put(args, "cursor", next),
+            keys,
+            timeout,
+            left - 1,
+            [items | acc],
+            MapSet.put(seen, next)
+          )
+        end
+
+      {:error, reason} ->
+        {:error, flatten(acc), reason}
+    end
+  end
+
+  defp flatten(pages), do: Enum.concat(Enum.reverse(pages))
 end

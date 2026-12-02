@@ -87,6 +87,14 @@ defmodule Raxol.Broker.MCP.Client do
     GenServer.start_link(__MODULE__, opts, gen_opts)
   end
 
+  @doc "The connected session's registration fingerprint and whether it uses Robinhood."
+  @spec registration(GenServer.server()) :: {:ok, String.t(), boolean()} | {:error, term()}
+  def registration(server) do
+    GenServer.call(server, :registration)
+  catch
+    :exit, _reason -> {:error, :client_down}
+  end
+
   @doc "The allowed (read-only) tools, from the list fetched at connect."
   @spec list_tools(GenServer.server(), timeout()) :: {:ok, [map()]} | {:error, term()}
   def list_tools(server, timeout \\ @default_call_timeout) do
@@ -182,6 +190,13 @@ defmodule Raxol.Broker.MCP.Client do
     do: {:reply, {:ok, live}, state}
 
   def handle_call(:live_tools, _from, state), do: {:reply, {:error, :not_connected}, state}
+
+  def handle_call(:registration, _from, %State{status: :ready} = state) do
+    real? = URI.parse(state.config.url).host == URI.parse(Session.url()).host
+    {:reply, {:ok, Session.registration(state.credential), real?}, state}
+  end
+
+  def handle_call(:registration, _from, state), do: {:reply, {:error, :not_connected}, state}
 
   def handle_call({:list_tools, _timeout}, _from, %State{status: :unauthorized} = state),
     do: {:reply, {:error, :unauthorized}, state}

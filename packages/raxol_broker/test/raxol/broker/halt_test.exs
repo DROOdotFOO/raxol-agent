@@ -27,7 +27,7 @@ defmodule Raxol.Broker.HaltTest do
 
     {:ok, spec} = Strategy.spec("dip_buy", %{"symbol" => "F", "usd" => "25"})
     :ok = Strategy.Supervisor.add(spec, journal: ctx.journal, supervisor: sup)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     Map.merge(ctx, %{fake: fake, executor: executor, sup: sup})
   end
 
@@ -73,6 +73,16 @@ defmodule Raxol.Broker.HaltTest do
     ref = Process.monitor(hook)
     send(hook, :release)
     assert_receive {:DOWN, ^ref, :process, ^hook, _}, 5_000
+  end
+
+  defp order_page(orders) do
+    {:result,
+     %{
+       "isError" => false,
+       "content" => [
+         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders})}
+       ]
+     }}
   end
 
   defp intent(id) do
@@ -157,7 +167,7 @@ defmodule Raxol.Broker.HaltTest do
         assert Process.alive?(hook)
 
         # A fresh arm cannot revive the interrupted context or review.
-        :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+        :ok = Broker.arm!(ctx.journal)
         release_call(hook)
         assert :sys.get_state(ctx.executor).busy == nil
         assert Fake.calls(ctx.fake, "place_") == ["place_equity_order"]
@@ -248,8 +258,82 @@ defmodule Raxol.Broker.HaltTest do
               Broker.records(ctx.path),
             do: i
 
-      assert "decline-" <> rest = intent["id"]
-      assert String.starts_with?(rest, intent["order_id"] <> "-")
+      assert "halt-decline-" <> _ = intent["id"]
+    end
+
+    test "an approval settled during the approval listing is found in the order scan" do
+      ctx = broker!(trade_approvals: true)
+      :pending_approval = place!(ctx, "approval-becomes-order")
+      [%{"approval_id" => approval_id}] = Fake.approvals(ctx.fake)
+      hold_call(ctx.fake, "get_trade_approvals", &is_nil(&1["approval_ids"]))
+
+      task = Task.async(fn -> kill!(ctx) end)
+      assert_receive {:held, hook}, 2_000
+      :ok = Fake.resolve_approval(ctx.fake, approval_id, "approved")
+      release_call(hook)
+
+      assert %{complete: true, results: [%{kind: :cancel, outcome: "placed"}]} = Task.await(task)
+      assert [%{"state" => "cancelled"}] = Fake.orders(ctx.fake)
+    end
+
+    test "a decline that races approval still triggers a bounded order rescan" do
+      ctx = broker!(trade_approvals: true)
+      :pending_approval = place!(ctx, "approval-during-decline")
+      [%{"approval_id" => approval_id}] = Fake.approvals(ctx.fake)
+      hold_call(ctx.fake, "decline_trade_approval", fn _ -> true end)
+
+      task = Task.async(fn -> kill!(ctx) end)
+      assert_receive {:held, hook}, 2_000
+      :ok = Fake.resolve_approval(ctx.fake, approval_id, "approved")
+      release_call(hook)
+
+      assert %{complete: false, results: [decline, cancel]} = Task.await(task)
+      assert decline.kind == :decline
+      assert %{kind: :cancel, outcome: "placed"} = cancel
+      assert [%{"state" => "cancelled"}] = Fake.orders(ctx.fake)
+      assert Journal.halt_pending?(ctx.journal)
+    end
+
+    test "a confirmed cancel is not replayed after restart if the listing is stale" do
+      ctx = broker!()
+      :placed = place!(ctx, "confirmed-before-restart")
+      [%{"order_id" => id}] = Fake.orders(ctx.fake)
+      assert %{complete: true} = kill!(ctx)
+
+      GenServer.stop(ctx.executor)
+      GenServer.stop(ctx.journal)
+      Broker.start_journal!(ctx.journal_opts)
+      executor = Broker.executor!(ctx.journal, ctx.fake)
+
+      Fake.on_call(ctx.fake, "get_equity_orders", fn
+        %{"state" => "queued"} -> order_page([%{"order_id" => id, "state" => "queued"}])
+        _ -> :answer
+      end)
+
+      assert %{complete: false, results: [%{outcome: "previously confirmed; still listed open"}]} =
+               kill!(%{ctx | executor: executor})
+
+      assert Fake.calls(ctx.fake, "cancel_") == ["cancel_equity_order"]
+    end
+
+    test "a malformed open row leaves the sweep incomplete while a known order is cancelled" do
+      ctx = broker!()
+      :placed = place!(ctx, "recognized-order")
+      [%{"order_id" => id}] = Fake.orders(ctx.fake)
+
+      Fake.on_call(ctx.fake, "get_equity_orders", fn
+        %{"state" => "queued"} ->
+          order_page([%{"order_id" => id, "state" => "queued"}, %{"state" => "queued"}])
+
+        _ ->
+          :answer
+      end)
+
+      assert %{
+               complete: false,
+               orders: {:error, {:incomplete, [^id], _}},
+               results: [%{id: ^id, kind: :cancel, outcome: "placed"}]
+             } = kill!(ctx)
     end
 
     test "a second kill sends again a cancel the first could not confirm" do

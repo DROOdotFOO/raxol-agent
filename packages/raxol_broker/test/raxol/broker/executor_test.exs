@@ -376,6 +376,7 @@ defmodule Raxol.Broker.ExecutorTest do
 
       restart_journal!(ctx, clock: clock)
       executor = start_executor!(ctx)
+      Agent.update(calls, fn _ -> 0 end)
 
       assert {:error, _reason} = Executor.run(executor, limit("refused"), context())
       assert Fake.calls(ctx.server, "review_") == ["review_equity_order"]

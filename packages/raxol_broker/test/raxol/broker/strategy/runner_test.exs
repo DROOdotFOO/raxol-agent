@@ -55,7 +55,7 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
     Registry.select(registry, [{{:"$1", :"$2", :"$3"}, [], [{{:"$1", {{:"$2", :"$3"}}}}]}])
   end
 
-  defp arm!(ctx), do: :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+  defp arm!(ctx), do: :ok = Broker.arm!(ctx.journal)
 
   test "a fresh install journals intents as dry run and the Fake sees no place until armed",
        ctx do
@@ -324,7 +324,7 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
   test "New York midnight expires even a recent emit from the previous local day", ctx do
     {clock, agent} = Broker.clock(~U[2026-10-03 03:59:59Z])
     journal = Broker.journal!(clock: clock)
-    :ok = Journal.record_armed(%{"by" => "test"}, journal.journal)
+    :ok = Broker.arm!(journal.journal)
     _intent = pending_intent!(journal.journal, "previous-ny-day")
     Agent.update(agent, fn _ -> ~U[2026-10-03 04:00:01Z] end)
     _runner = pending_runner!(%{ctx | journal: journal.journal}, clock: clock)
@@ -352,7 +352,7 @@ defmodule Raxol.Broker.Strategy.RunnerTest do
 
   test "the journal emit timestamp survives restart and the age boundary is inclusive", ctx do
     journal = Broker.journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, journal.journal)
+    :ok = Broker.arm!(journal.journal)
     intent = pending_intent!(journal.journal, "fresh-boundary")
     GenServer.stop(journal.journal)
     Broker.start_journal!(journal.journal_opts)

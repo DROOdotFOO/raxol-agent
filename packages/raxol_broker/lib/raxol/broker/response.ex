@@ -26,37 +26,37 @@ defmodule Raxol.Broker.Response do
   @spec page({:ok, map()} | {:error, term()}, [String.t()]) ::
           {:ok, list(), String.t() | nil} | {:error, term()}
   def page(result, keys) do
-    with {:ok, decoded} <- decoded(result) do
-      body = unwrap(decoded)
-
-      case listed(body, keys) do
-        {:ok, items} -> {:ok, items, cursor(body) || cursor(decoded)}
-        :error -> {:error, :unreadable_listing}
-      end
+    with {:ok, decoded} <- decoded(result),
+         body = unwrap(decoded),
+         {:ok, items} <- listed(body, keys),
+         {:ok, next} <- cursor(Enum.uniq([body, decoded])) do
+      {:ok, items, next}
     end
   end
 
   defp listed(body, _keys) when is_list(body), do: {:ok, body}
 
   defp listed(body, keys) when is_map(body) do
-    Enum.find_value(keys, :error, fn key ->
-      case Map.get(body, key) do
-        list when is_list(list) -> {:ok, list}
-        _ -> nil
-      end
-    end)
+    case body |> Map.take(keys) |> Map.values() |> Enum.uniq() do
+      [items] when is_list(items) -> {:ok, items}
+      _ -> {:error, :unreadable_listing}
+    end
   end
 
-  defp cursor(map) when is_map(map) do
-    Enum.find_value(@next_keys, fn key ->
-      case Map.get(map, key) do
-        next when is_binary(next) and next != "" -> next
-        _ -> nil
-      end
-    end)
-  end
+  defp cursor(layers) do
+    values =
+      for layer <- layers,
+          is_map(layer),
+          key <- @next_keys,
+          Map.has_key?(layer, key),
+          do: Map.fetch!(layer, key)
 
-  defp cursor(_list), do: nil
+    case values |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [] -> {:ok, nil}
+      [next] when is_binary(next) and next != "" -> {:ok, next}
+      _ -> {:error, :unreadable_cursor}
+    end
+  end
 
   defp decoded({:ok, %{is_error: false, content: content}}) when is_list(content) do
     Enum.find_value(content, {:error, :unreadable_response}, fn

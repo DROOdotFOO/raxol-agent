@@ -45,6 +45,27 @@ defmodule Raxol.Broker.Test.Broker do
     start_supervised!(Supervisor.child_spec({Journal, opts}, id: id, restart: :temporary))
   end
 
+  @doc "Arm a Fake fixture with its exact executor configuration."
+  def arm!(journal, by \\ "test") do
+    binding =
+      Journal.executor_authorization(journal) ||
+        Map.merge(Journal.authorization("FAKE-0001", policy()), %{
+          "fixture_arm" => true,
+          "registration" => nil
+        })
+
+    {:ok, generation} = Journal.arm_generation(journal)
+    :ok = Journal.record_armed(Map.put(binding, "by", by), journal, generation)
+  end
+
+  @doc "Complete a fixture arm requested before its Fake executor started."
+  def bind_fixture_arm!(journal) do
+    case Journal.mode(journal) do
+      {:ok, :armed, %{"fixture_arm" => true, "by" => by}} -> arm!(journal, by)
+      _ -> :ok
+    end
+  end
+
   @doc "Start an executor on `fake` writing to `journal`, and wait for its port."
   def executor!(journal, fake, extra \\ []) do
     opts =
@@ -62,6 +83,7 @@ defmodule Raxol.Broker.Test.Broker do
     id = {Executor, System.unique_integer([:positive])}
     pid = start_supervised!(Supervisor.child_spec({Executor, opts}, id: id, restart: :temporary))
     :ok = Executor.await_port(pid, 5_000)
+    bind_fixture_arm!(journal)
     pid
   end
 
@@ -136,7 +158,7 @@ defmodule Raxol.Broker.Test.Broker do
   Write a trusted `broker.policy.exs` in a fresh 0700 directory under
   `base`, with `max_notional_per_order` set to `per_order`. Returns its path.
   """
-  def policy_file!(base, per_order \\ "1000") do
+  def policy_file!(base, per_order \\ "1000", drawdown \\ ":unset") do
     dir = Path.join(base, "policy-#{System.unique_integer([:positive])}")
     File.mkdir_p!(dir)
     File.chmod!(dir, 0o700)
@@ -154,7 +176,7 @@ defmodule Raxol.Broker.Test.Broker do
       symbols_allow: :unset,
       symbols_deny: [],
       max_orders_per_minute: :unset,
-      drawdown_halt: :unset,
+      drawdown_halt: #{drawdown},
       llm_ask_above: :unset,
       ask_timeout: 300_000,
       dead_man_timeout: 86_400_000

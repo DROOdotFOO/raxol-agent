@@ -6,7 +6,7 @@ defmodule Mix.Tasks.Raxol.Broker.ArmTest do
   """
   use ExUnit.Case, async: false
 
-  alias Mix.Tasks.Raxol.Broker.{Arm, Connect, Disarm}
+  alias Mix.Tasks.Raxol.Broker.{Arm, Connect, Disarm, Inspect, Kill, Strategy}
   alias Raxol.Broker.{Journal, Mode}
   alias Raxol.Broker.MCP.{Client, Fake}
   alias Raxol.Broker.Test.Broker
@@ -66,6 +66,40 @@ defmodule Mix.Tasks.Raxol.Broker.ArmTest do
       Arm.run(["--policy", ctx.policy, "--account", "OTHER-1"])
     end
 
+    assert Journal.mode(Journal) == {:ok, :disarmed, nil}
+  end
+
+  test "an alternate explicit journal is refused by tasks in the running VM", ctx do
+    alternate = Path.join(ctx.base, "alternate")
+    args = ["--journal", alternate]
+    :ok = Broker.arm!(Journal)
+    before = Journal.mode(Journal)
+
+    for {task, argv} <- [
+          {Arm, args ++ ["--account", "FAKE-0001", "--policy", ctx.policy]},
+          {Disarm, args},
+          {Inspect, args ++ ["--policy", ctx.policy]},
+          {Kill, args},
+          {Strategy, ["list" | args]}
+        ] do
+      assert_raise Mix.Error, ~r/--journal does not match/, fn -> task.run(argv) end
+    end
+
+    assert Journal.mode(Journal) == before
+    refute File.exists?(alternate)
+    Disarm.run(["--journal", Path.join(ctx.path, ".")])
+    assert Mode.current(Journal) == :disarmed
+  end
+
+  test "arming rejects a policy file that differs from the executor's limits", ctx do
+    fake = Fake.start()
+    _executor = Broker.executor!(Journal, fake, policy: Broker.policy("2500"))
+
+    assert_raise Mix.Error, ~r/executor_configuration_mismatch/, fn ->
+      Arm.run(["--policy", ctx.policy, "--account", "FAKE-0001"])
+    end
+
+    refute_received {:mix_shell, :prompt, _}
     assert Journal.mode(Journal) == {:ok, :disarmed, nil}
   end
 

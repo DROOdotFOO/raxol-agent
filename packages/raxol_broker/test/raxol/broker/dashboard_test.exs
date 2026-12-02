@@ -21,7 +21,7 @@ defmodule Raxol.Broker.DashboardTest do
 
   setup do
     ctx = Broker.journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     fake = Fake.start(warnings: ["Order exceeds 5% of buying power"])
     executor = Broker.executor!(ctx.journal, fake)
 
@@ -319,7 +319,7 @@ defmodule Raxol.Broker.DashboardTest do
   test "with no dashboard, an unanswered ASK is denied by the executor as :ask_timeout", ctx do
     ctx = Map.merge(ctx, Broker.journal!())
     policy = Broker.policy("1000", "5000", ask_timeout: 1)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     executor = Broker.executor!(ctx.journal, ctx.fake, policy: policy)
     :erlang.trace(executor, true, [:receive])
 

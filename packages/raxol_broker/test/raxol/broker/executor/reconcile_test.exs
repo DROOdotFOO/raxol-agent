@@ -16,7 +16,7 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
 
   defp broker!(fake_opts, executor_opts \\ []) do
     ctx = Broker.journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     fake = Fake.start(fake_opts)
     executor = Broker.executor!(ctx.journal, fake, executor_opts)
     Map.merge(ctx, %{fake: fake, executor: executor})
@@ -29,6 +29,39 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
 
   defp run(ctx, id), do: Executor.run(ctx.executor, limit(id), %Context{})
   defp notional(ctx), do: elem(Journal.today_notional(@day, ctx.journal), 1)
+
+  test "current bound arms survive restart but cannot follow a different account" do
+    ctx = broker!([])
+    GenServer.stop(ctx.executor)
+    GenServer.stop(ctx.journal)
+    Broker.start_journal!(ctx.journal_opts)
+
+    same = Broker.executor!(ctx.journal, ctx.fake)
+    assert {:ok, %{status: :placed}} = Executor.run(same, limit("same-account"), %Context{})
+    GenServer.stop(same)
+
+    other_fake = Fake.start(account: "FAKE-0002")
+    other = Broker.executor!(ctx.journal, other_fake, account_number: "FAKE-0002")
+    assert {:error, :not_armed} = Executor.run(other, limit("other-account"), %Context{})
+    assert Fake.calls(other_fake, "place_") == []
+  end
+
+  test "historical arms require explicit rearming" do
+    ctx = Broker.journal!()
+
+    :ok =
+      Journal.record_armed(%{"account_number" => "FAKE-0001", "by" => "historical"}, ctx.journal)
+
+    fake = Fake.start()
+    executor = Broker.executor!(ctx.journal, fake)
+
+    assert {:error, :not_armed} = Executor.run(executor, limit("legacy"), %Context{})
+    assert Fake.calls(fake, "place_") == []
+    :ok = Broker.arm!(ctx.journal)
+
+    assert {:ok, %{status: :placed}} =
+             Executor.run(executor, limit("after-fresh-arm"), %Context{})
+  end
 
   test "an unknown order the broker has is resolved placed and keeps counting" do
     ctx = broker!([], place_timeout: 100)
@@ -84,6 +117,60 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
 
     assert {:ok, [%{"approval_required" => true, "status" => "unknown"}]} =
              Journal.unresolved(ctx.journal)
+  end
+
+  test "unmatchable rows cannot release a reservation or its duplicate fence" do
+    ctx = broker!([faults: [{"place_equity_order", {:http, 503}}]], reconcile_min_age_ms: 0)
+    assert {:ok, %{status: :unknown}} = run(ctx, "unmatchable")
+
+    Fake.on_call(ctx.fake, "get_equity_orders", fn _args ->
+      listed_orders([%{"order_id" => "ord-without-reference"}])
+    end)
+
+    assert {:error, %{resolved: [], failures: [%{reason: :incomplete_order_identity}]}} =
+             Executor.reconcile(ctx.executor)
+
+    assert Decimal.equal?(notional(ctx), d("250"))
+    assert run(ctx, "unmatchable") == {:ok, :duplicate}
+  end
+
+  test "a resolution write refusal leaves the reservation across restart" do
+    ctx = broker!([faults: [{"place_equity_order", {:http, 503}}]], reconcile_min_age_ms: 0)
+    assert {:ok, %{status: :unknown}} = run(ctx, "journal-refusal")
+    parent = self()
+
+    Fake.on_call(ctx.fake, "get_equity_orders", fn _args ->
+      send(parent, {:listing, self()})
+      receive do: (:finish_listing -> listed_orders([]))
+    end)
+
+    task = Task.async(fn -> Executor.reconcile(ctx.executor) end)
+    assert_receive {:listing, hook}, 2_000
+    :sys.replace_state(ctx.journal, &%{&1 | status: {:error, :simulated_write_refusal}})
+    send(hook, :finish_listing)
+
+    assert {:error,
+            %{
+              resolved: [],
+              failures: [%{reason: {:journal, {:journal_unavailable, :simulated_write_refusal}}}]
+            }} =
+             Task.await(task)
+
+    GenServer.stop(ctx.executor)
+    GenServer.stop(ctx.journal)
+    Broker.start_journal!(ctx.journal_opts)
+    assert Decimal.equal?(notional(ctx), d("250"))
+    assert {:ok, [%{"intent_id" => "journal-refusal"}]} = Journal.unresolved(ctx.journal)
+  end
+
+  defp listed_orders(orders) do
+    {:result,
+     %{
+       "isError" => false,
+       "content" => [
+         %{"type" => "text", "text" => Jason.encode!(%{"orders" => orders})}
+       ]
+     }}
   end
 
   test "only the executor may resolve a group" do

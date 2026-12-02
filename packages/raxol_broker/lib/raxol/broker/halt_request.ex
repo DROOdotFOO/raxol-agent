@@ -12,7 +12,7 @@ defmodule Raxol.Broker.HaltRequest do
   import Bitwise, only: [band: 2]
 
   alias Raxol.Agent.OperatorFile
-  alias Raxol.Broker.{Executor, Halt, Mode}
+  alias Raxol.Broker.{Executor, Halt, Journal, Mode}
 
   @interval 100
 
@@ -31,17 +31,34 @@ defmodule Raxol.Broker.HaltRequest do
   def request(journal_path) do
     marker = path(journal_path)
 
-    with :ok <- directory(journal_path) do
-      case File.open(marker, [:write, :binary, :exclusive]) do
-        {:ok, io} ->
-          sync_marker(marker, io)
+    with :ok <- directory(journal_path),
+         :ok <- create_marker(marker) do
+      sync_directory(journal_path)
+    end
+  end
 
-        {:error, :eexist} ->
-          trusted(marker)
+  defp create_marker(marker) do
+    case File.open(marker, [:write, :binary, :exclusive]) do
+      {:ok, io} -> sync_marker(marker, io)
+      {:error, :eexist} -> trusted(marker)
+      {:error, _reason} = error -> error
+    end
+  end
 
-        {:error, reason} ->
-          {:error, reason}
-      end
+  @doc "Remove a trusted marker once cleanup is durably complete."
+  @spec clear(Path.t()) :: :ok | {:error, term()}
+  def clear(journal_path) do
+    marker = path(journal_path)
+
+    case trusted(marker) do
+      :ok ->
+        with :ok <- File.rm(marker), do: sync_directory(journal_path)
+
+      {:error, :enoent} ->
+        :ok
+
+      {:error, _reason} = error ->
+        error
     end
   end
 
@@ -53,6 +70,16 @@ defmodule Raxol.Broker.HaltRequest do
 
     closed = File.close(io)
     if result == :ok, do: closed, else: result
+  end
+
+  defp sync_directory(path) do
+    with {:ok, io} <- :file.open(path, [:read, :raw, :directory]) do
+      try do
+        :file.sync(io)
+      after
+        :file.close(io)
+      end
+    end
   end
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
@@ -67,6 +94,7 @@ defmodule Raxol.Broker.HaltRequest do
       task: nil,
       disarmed: false,
       refusal: nil,
+      incomplete: nil,
       retry_after: System.monotonic_time(:millisecond)
     }
 
@@ -79,7 +107,11 @@ defmodule Raxol.Broker.HaltRequest do
     state =
       cond do
         not pending?(state.marker) ->
-          %{state | disarmed: false, refusal: nil}
+          %{state | disarmed: false, refusal: nil, incomplete: nil}
+
+        not is_nil(state.incomplete) and
+            state.incomplete == Journal.halt_incomplete(state.opts[:journal]) ->
+          state
 
         System.monotonic_time(:millisecond) < state.retry_after ->
           state
@@ -106,16 +138,35 @@ defmodule Raxol.Broker.HaltRequest do
       ) do
     Process.demonitor(ref, [:flush])
 
-    # A not-ready executor has cancelled nothing. Retain the request until it
-    # connects; after an attempted kill, errors remain in the halt journal.
-    if summary.disarmed == :ok and summary.orders != {:error, :port_not_ready} do
-      case File.rm(state.marker) do
-        :ok -> :ok
-        {:error, reason} -> Logger.error("broker halt request cleanup failed: #{inspect(reason)}")
+    state =
+      cond do
+        summary.complete and is_nil(Journal.halt_incomplete(state.opts[:journal])) ->
+          case clear(Path.dirname(state.marker)) do
+            :ok -> state
+            {:error, reason} -> backoff(refused(state, {:cleanup_failed, reason}))
+          end
+
+        summary.orders == {:error, :port_not_ready} ->
+          backoff(state)
+
+        true ->
+          %{state | incomplete: Journal.halt_incomplete(state.opts[:journal])}
       end
-    end
 
     {:noreply, %{state | task: nil}}
+  end
+
+  def handle_info(
+        {:halt_result, token, {:error, summary}},
+        %{task: %{ref: ref, token: token}} = state
+      ) do
+    Process.demonitor(ref, [:flush])
+
+    Logger.error(
+      "broker halt result could not be journaled: #{inspect(summary.journal_error, structs: false)}"
+    )
+
+    {:noreply, backoff(%{state | task: nil})}
   end
 
   def handle_info(
@@ -129,7 +180,7 @@ defmodule Raxol.Broker.HaltRequest do
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %{ref: ref}} = state) do
     Logger.error("broker halt request worker failed: #{inspect(reason)}")
-    {:noreply, %{state | task: nil}}
+    {:noreply, backoff(%{state | task: nil})}
   end
 
   @impl true
@@ -137,6 +188,9 @@ defmodule Raxol.Broker.HaltRequest do
     if task, do: Process.exit(task.pid, :kill)
     :ok
   end
+
+  defp backoff(state),
+    do: %{state | retry_after: System.monotonic_time(:millisecond) + 1_000}
 
   defp start_waiter(state) do
     disarmed =

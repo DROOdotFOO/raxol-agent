@@ -10,7 +10,7 @@ defmodule Raxol.Broker.HaltRequestTest do
 
   test "a halt marker blocks sending before the worker polls" do
     ctx = Broker.journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     :ok = HaltRequest.request(ctx.path)
     assert Mode.current(ctx.journal) == :disarmed
     assert {:ok, :armed, _latest_record} = Journal.mode(ctx.journal)
@@ -31,7 +31,7 @@ defmodule Raxol.Broker.HaltRequestTest do
          clock: &Broker.t0/0}
       )
 
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     :ok = HaltRequest.request(ctx.path)
 
     worker =
@@ -64,7 +64,7 @@ defmodule Raxol.Broker.HaltRequestTest do
     ctx = Broker.journal!()
     fake = Fake.start()
     executor = Broker.executor!(ctx.journal, fake)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     {:ok, intent} = Intent.limit(:buy, "AAPL", Broker.d("1"), Broker.d("125"), provenance: :human)
     assert {:ok, %{status: :placed}} = Executor.run(executor, intent, %Context{})
@@ -91,6 +91,41 @@ defmodule Raxol.Broker.HaltRequestTest do
     assert [%{outcome: "placed"}] = summary.results
     :sys.get_state(worker)
     assert [%{"state" => "cancelled"}] = Fake.orders(fake)
+  end
+
+  test "incomplete listings are durable and leave the halt marker pending" do
+    ctx = Broker.journal!()
+    fake = Fake.start(faults: [{"get_trade_approvals", {:http, 503}, 3}])
+    executor = Broker.executor!(ctx.journal, fake)
+    :ok = Broker.arm!(ctx.journal)
+
+    worker =
+      start_supervised!(
+        {HaltRequest,
+         path: ctx.path, journal: ctx.journal, executor: executor, strategies: :no_strategies}
+      )
+
+    :erlang.trace(worker, true, [:receive])
+    :ok = HaltRequest.request(ctx.path)
+    send(worker, :poll)
+
+    assert_receive {:trace, ^worker, :receive, {:halt_result, _, {:ok, %{complete: false}}}},
+                   5_000
+
+    assert %{task: nil} = :sys.get_state(worker)
+    assert File.exists?(HaltRequest.path(ctx.path))
+
+    assert [%{"complete" => false, "approvals" => %{"status" => "incomplete"}}] =
+             Enum.filter(Broker.records(ctx.path), &(&1["type"] == "halt"))
+
+    GenServer.stop(worker)
+    GenServer.stop(executor)
+    GenServer.stop(ctx.journal)
+    Broker.start_journal!(ctx.journal_opts)
+    assert Journal.halt_pending?(ctx.journal)
+    assert is_binary(Journal.halt_incomplete(ctx.journal))
+    File.rm!(HaltRequest.path(ctx.path))
+    assert Journal.halt_pending?(ctx.journal)
   end
 
   test "symlinks, shared directories and nonprivate markers are refused" do

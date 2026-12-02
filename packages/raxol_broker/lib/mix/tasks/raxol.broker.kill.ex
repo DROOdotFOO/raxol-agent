@@ -16,7 +16,7 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
 
   use Mix.Task
 
-  alias Raxol.Broker.{CLI, Executor, Halt, HaltRequest, Journal, Mode}
+  alias Raxol.Broker.{CLI, Executor, Halt, HaltRequest, Journal}
 
   @shortdoc "Disarms, stops strategies, cancels open orders"
   @switches [bound: :integer, journal: :string]
@@ -30,7 +30,7 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
     if bound <= 0, do: Mix.raise("--bound must be positive")
 
     if Process.whereis(Journal) do
-      kill(Journal, bound)
+      kill(CLI.running_journal!(opts[:journal]), bound)
     else
       kill_from_shell(opts, bound)
     end
@@ -75,19 +75,41 @@ defmodule Mix.Tasks.Raxol.Broker.Kill do
   end
 
   defp kill(journal, bound) do
-    if Process.whereis(Executor) do
-      {:ok, summary} = Halt.kill(journal: journal, bound: bound)
-      report(summary)
-    else
-      :ok = Mode.disarm("kill", journal: journal)
-      CLI.info("disarmed; no executor runs here, so open orders were not cancelled")
+    if pid = Process.whereis(Executor) do
+      unless Journal.claimed_by?(journal, pid),
+        do: Mix.raise("the running executor does not own the selected journal")
+    end
+
+    case Halt.kill(journal: journal, bound: bound) do
+      {:ok, summary} ->
+        report(summary)
+
+        if summary.complete and is_nil(Journal.halt_incomplete(journal)),
+          do: clear_marker(journal)
+
+      {:error, summary} ->
+        report(summary)
+        Mix.raise("halt result could not be journaled: #{inspect(summary.journal_error)}")
+    end
+  end
+
+  defp clear_marker(journal) do
+    case HaltRequest.clear(Journal.directory(journal)) do
+      :ok -> :ok
+      {:error, reason} -> Mix.raise("halt completed; marker cleanup failed: #{inspect(reason)}")
     end
   end
 
   defp report(summary) do
-    CLI.info("disarmed: #{inspect(summary.disarmed)}")
+    CLI.info(
+      "disarmed: #{inspect(summary.disarmed)}  strategies stopped: #{inspect(summary.strategies)}"
+    )
+
     CLI.info("orders: #{listed(summary.orders)}  approvals: #{listed(summary.approvals)}")
     Enum.each(summary.results, &CLI.info("#{&1.kind} #{&1.id}: #{&1.outcome}"))
+
+    if not summary.complete,
+      do: CLI.info("halt incomplete; arming remains blocked after a durable disarm")
   end
 
   defp listed({:ok, ids}), do: Integer.to_string(length(ids))

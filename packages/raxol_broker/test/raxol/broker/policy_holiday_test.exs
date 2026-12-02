@@ -44,7 +44,7 @@ defmodule Raxol.Broker.PolicyHolidayTest do
 
     now = fn -> Agent.get(clock, & &1) end
     ctx = Broker.journal!(clock: now)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     fake =
       Fake.start(Keyword.merge([quotes: %{"AAPL" => "125"}, trade_approvals: true], fake_opts))

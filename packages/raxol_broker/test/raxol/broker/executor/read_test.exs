@@ -90,7 +90,10 @@ defmodule Raxol.Broker.Executor.ReadTest do
         end)
 
       assert listing(ctx) == {:error, {:transport, :closed}}
-      assert Executor.reconcile(executor, @timeout) == {:ok, []}
+
+      assert {:error, %{resolved: [], failures: [%{reason: {:orders, _}}]}} =
+               Executor.reconcile(executor, @timeout)
+
       assert Journal.unresolved(ctx.journal) == {:ok, unresolved}
 
       assert Journal.today_notional(~U[2026-10-02 00:00:00Z], ctx.journal) ==
@@ -153,7 +156,7 @@ defmodule Raxol.Broker.Executor.ReadTest do
     end
 
     for continuation <- [:repeated, :advancing] do
-      test "#{continuation} next stops at twenty pages without partial success", ctx do
+      test "#{continuation} next stops without partial success", ctx do
         continuation = unquote(continuation)
 
         :ok =
@@ -162,7 +165,7 @@ defmodule Raxol.Broker.Executor.ReadTest do
             result(%{"orders" => [%{"order_id" => "not-a-complete-list"}], "next" => next})
           end)
 
-        assert listing(ctx) == {:error, {:too_many_pages, @tool}}
+        assert listing(ctx) == continuation_error(continuation)
 
         cursors = continuation_cursors(continuation)
 
@@ -186,11 +189,14 @@ defmodule Raxol.Broker.Executor.ReadTest do
 
   defp continuation_cursor(:repeated, _args), do: "same"
   defp continuation_cursor(:advancing, args), do: "#{page_number(args) + 1}"
-  defp continuation_cursors(:repeated), do: List.duplicate("same", 19)
+  defp continuation_error(:repeated), do: {:error, :repeated_cursor}
+  defp continuation_error(:advancing), do: {:error, {:too_many_pages, @tool}}
+
+  defp continuation_cursors(:repeated), do: ["same"]
   defp continuation_cursors(:advancing), do: Enum.map(2..20, &Integer.to_string/1)
 
   defp executor!(ctx, opts \\ []) do
-    :ok = Journal.record_armed(%{"by" => "pagination-test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal, "pagination-test")
     Broker.executor!(ctx.journal, ctx.fake, opts)
   end
 

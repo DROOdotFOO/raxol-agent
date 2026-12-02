@@ -149,6 +149,45 @@ defmodule Raxol.Broker.Journal do
   def path(opts \\ []),
     do: Keyword.get(opts, :path) || OperatorFile.path("RAXOL_BROKER_JOURNAL", "broker/journal")
 
+  @doc "Identify the account and policy checked by arming."
+  @spec authorization(String.t(), keyword()) :: map()
+  def authorization(account, policy) do
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary(Enum.sort(policy), [:deterministic]))
+    %{"account_number" => account, "policy_digest" => Base.encode16(digest, case: :lower)}
+  end
+
+  @doc "The current executor's account and policy, if it has claimed this journal."
+  @spec executor_authorization(server()) :: map() | nil
+  def executor_authorization(server) do
+    case select(fn -> :ets.lookup(server, :executor_authorization) end) do
+      [{:executor_authorization, binding}] -> binding
+      _ -> nil
+    end
+  end
+
+  @doc "Capture the armed generation for a broker attempt."
+  @spec placement_generation(server(), map()) :: reference() | nil
+  def placement_generation(server, binding) do
+    with {:ok, generation} <- arm_generation(server),
+         false <- halt_pending?(server),
+         {:ok, :armed, record} <- mode(server),
+         true <- Map.take(record, Map.keys(binding)) == binding,
+         {:ok, ^generation} <- arm_generation(server) do
+      generation
+    else
+      _ -> nil
+    end
+  end
+
+  @doc "The selected directory of a running journal."
+  @spec directory(server()) :: Path.t() | nil
+  def directory(server) do
+    case select(fn -> :ets.lookup(server, :directory) end) do
+      [{:directory, path}] -> path
+      _ -> nil
+    end
+  end
+
   @doc "Split a journal path into `{base_dir, session_id}` for FileStore's read-side functions."
   @spec location(Path.t()) :: {Path.t(), String.t()}
   def location(path) do
@@ -165,6 +204,7 @@ defmodule Raxol.Broker.Journal do
          path when is_binary(path) <- path(opts) || {:error, :no_journal_path},
          {:ok, handle} <- open_store(path) do
       table = Index.new(name)
+      :ets.insert(table, {:directory, Path.expand(path)})
       :ets.insert(table, {:halt_request_path, Raxol.Broker.HaltRequest.path(path)})
       :ets.insert(table, {:arm_generation, make_ref()})
 
@@ -330,7 +370,11 @@ defmodule Raxol.Broker.Journal do
   pid}}` while another live process holds the claim.
   """
   @spec claim(server()) :: :ok | {:error, term()}
-  def claim(server \\ __MODULE__), do: GenServer.call(server, :claim)
+  def claim(server \\ __MODULE__), do: claim(server, nil)
+
+  @doc "Claim the journal with the executor’s configured account and policy."
+  @spec claim(server(), map() | nil) :: :ok | {:error, term()}
+  def claim(server, binding), do: GenServer.call(server, {:claim, binding})
 
   @doc "USD notional of counted orders at or after `since` (both sides)."
   @spec today_notional(DateTime.t(), server()) :: {:ok, Decimal.t()} | {:error, term()}
@@ -542,9 +586,34 @@ defmodule Raxol.Broker.Journal do
   @spec halt_pending?(server()) :: boolean()
   def halt_pending?(server \\ __MODULE__) do
     case select(fn -> :ets.lookup(server, :halt_request_path) end) do
-      [{:halt_request_path, path}] -> Raxol.Broker.HaltRequest.pending?(path)
-      _unreadable -> true
+      [{:halt_request_path, path}] ->
+        Raxol.Broker.HaltRequest.pending?(path) or not is_nil(halt_incomplete(server))
+
+      _unreadable ->
+        true
     end
+  end
+
+  @doc "The durable, incomplete kill attempt, when one exists."
+  @spec halt_incomplete(server()) :: String.t() | nil
+  def halt_incomplete(server) do
+    case select(fn -> :ets.lookup(server, :halt_incomplete) end) do
+      [{:halt_incomplete, id}] -> id
+      _ -> nil
+    end
+  end
+
+  @doc "Whether the journal is claimed by this executor."
+  @spec claimed_by?(server(), pid()) :: boolean()
+  def claimed_by?(server, pid) do
+    select(fn -> :ets.lookup(server, :executor_pid) end) == [{:executor_pid, pid}]
+  end
+
+  @doc "Whether cleanup for this provider object already succeeded durably."
+  @spec cleanup_confirmed?(server(), String.t(), atom(), String.t()) :: boolean()
+  def cleanup_confirmed?(server, account, kind, id) do
+    key = {:confirmed_cleanup, account, Atom.to_string(kind), id}
+    select(fn -> :ets.member(server, key) end) == true
   end
 
   @doc """
@@ -646,18 +715,20 @@ defmodule Raxol.Broker.Journal do
     end
   end
 
-  def handle_call(:claim, {pid, _tag}, state) do
+  def handle_call({:claim, binding}, {pid, _tag}, state) do
     cond do
       not executor?(pid) ->
         {:reply, {:error, :not_an_executor}, state}
 
       match?({^pid, _ref}, state.claimant) ->
+        :ets.insert(state.table, {:executor_authorization, binding})
         {:reply, :ok, state}
 
       claimed_by_other?(state.claimant) ->
         {:reply, {:error, {:journal_claimed, elem(state.claimant, 0)}}, state}
 
       true ->
+        :ets.insert(state.table, [{:executor_authorization, binding}, {:executor_pid, pid}])
         {:reply, :ok, take_claim(state, pid)}
     end
   end
@@ -729,13 +800,7 @@ defmodule Raxol.Broker.Journal do
         {:reply, {:error, :mode_changed}, state}
 
       true ->
-        case Jason.decode(json) do
-          {:ok, fields} when is_map(fields) ->
-            append_event_record(state, "mode", Map.put(fields, "mode", "armed"))
-
-          _ ->
-            {:reply, {:error, :invalid_event_fields}, state}
-        end
+        append_arm(state, json, expected)
     end
   end
 
@@ -792,8 +857,11 @@ defmodule Raxol.Broker.Journal do
   def handle_info({:EXIT, writer, reason}, %{handle: %{writer: writer}} = state),
     do: {:stop, {:journal_writer_down, reason}, state}
 
-  def handle_info({:DOWN, ref, :process, pid, _reason}, %{claimant: {pid, ref}} = state),
-    do: {:noreply, %{state | claimant: nil}}
+  def handle_info({:DOWN, ref, :process, pid, _reason}, %{claimant: {pid, ref}} = state) do
+    :ets.delete(state.table, :executor_authorization)
+    :ets.delete(state.table, :executor_pid)
+    {:noreply, %{state | claimant: nil}}
+  end
 
   # Only the message's tag is logged: a message from any process may hold a
   # credential, or a struct whose Inspect implementation must not run here.
@@ -832,6 +900,26 @@ defmodule Raxol.Broker.Journal do
   defp claimed_by_other?(nil), do: false
   defp claimed_by_other?({other, _ref}), do: Process.alive?(other)
 
+  defp append_arm(state, json, expected) do
+    with {:ok, fields} when is_map(fields) <- Jason.decode(json),
+         :ok <- check_arm_binding(fields, executor_authorization(state.table), expected) do
+      append_event_record(state, "mode", Map.put(fields, "mode", "armed"))
+    else
+      {:error, %Jason.DecodeError{}} -> {:reply, {:error, :invalid_event_fields}, state}
+      {:ok, _} -> {:reply, {:error, :invalid_event_fields}, state}
+      {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  defp check_arm_binding(_fields, nil, _expected), do: :ok
+  defp check_arm_binding(_fields, _binding, :any), do: {:error, :arm_confirmation_required}
+
+  defp check_arm_binding(fields, binding, _expected) do
+    if Map.take(fields, Map.keys(binding)) == binding,
+      do: :ok,
+      else: {:error, :executor_configuration_mismatch}
+  end
+
   # A dead claimant's :DOWN may still be queued; drop it with the old monitor.
   defp take_claim(%{claimant: {_other, ref}} = state, pid) do
     Process.demonitor(ref, [:flush])
@@ -855,6 +943,7 @@ defmodule Raxol.Broker.Journal do
     with {:ok, intent, context} <- Policy.normalize(intent, context) do
       id = Base.encode16(:crypto.strong_rand_bytes(12), case: :lower)
       group = new_group(intent, context, System.unique_integer([:monotonic]))
+      group = Map.put(group, :authorization, Keyword.get(opts, :authorization))
       head = group_head(state, id, intent, context, Keyword.get(opts, :mode))
 
       with {:ok, records, group} <- apply_entries(entries, id, group, state),
@@ -955,8 +1044,10 @@ defmodule Raxol.Broker.Journal do
 
   defp entry_record({:placing}, id, group, state) do
     with :ok <- placing_allowed(id, group, state),
-         {:ok, notional} <- placing_notional(group.intent, group.context) do
-      record = record(state, "placing", id, %{"notional" => notional})
+         {:ok, notional} <- placing_notional(group.intent, group.context),
+         record = record(state, "placing", id, %{"notional" => notional}),
+         {:ok, binding} <- authorize_placing(group, state.table) do
+      record = Map.merge(record, binding)
       {:ok, record, %{group | placing: record}}
     end
   end
@@ -992,6 +1083,40 @@ defmodule Raxol.Broker.Journal do
 
   defp placing_allowed(id, _group, _state), do: {:error, {:not_reviewed, id}}
 
+  # The confirmed placing append is the cutoff for a send already in flight.
+  defp authorize_placing(group, table) do
+    case executor_authorization(table) do
+      nil -> {:ok, %{}}
+      binding -> authorize_executor_placing(group, table, binding)
+    end
+  end
+
+  defp authorize_executor_placing(
+         %{authorization: :cleanup, intent: %Intent{kind: kind, provenance: :human}},
+         _table,
+         binding
+       )
+       when kind in [:cancel, :decline], do: {:ok, Map.take(binding, ["account_number"])}
+
+  defp authorize_executor_placing(
+         %{authorization: generation, context: %{policy: policy}},
+         table,
+         binding
+       )
+       when is_reference(generation) and is_list(policy) do
+    account = binding["account_number"]
+
+    with %{"policy_digest" => digest} <- authorization(account, policy),
+         true <- digest == binding["policy_digest"],
+         ^generation <- placement_generation(table, binding) do
+      {:ok, Map.take(binding, ["account_number", "policy_digest"])}
+    else
+      _ -> {:error, :not_armed}
+    end
+  end
+
+  defp authorize_executor_placing(_group, _table, _binding), do: {:error, :not_armed}
+
   # The notional recorded on `placing`: a decimal string, or nil for a cancel
   # or a decline, which never count. Anything else that cannot be priced is
   # not sent.
@@ -1022,6 +1147,10 @@ defmodule Raxol.Broker.Journal do
       %{"type" => "placing"} = placing, state ->
         indexed(state, Index.placed(state.table, group.intent.id, id, placing))
 
+      %{"type" => "order", "status" => "placed"}, state ->
+        mark_cleanup(state.table, Codec.encode_intent(group.intent), group.placing)
+        state
+
       %{"type" => "order", "status" => "failed"}, state ->
         indexed(state, Index.failed(state.table, group.intent.id, id, group.placing))
 
@@ -1038,6 +1167,13 @@ defmodule Raxol.Broker.Journal do
         state
     end)
   end
+
+  defp mark_cleanup(table, %{"kind" => kind, "order_id" => id}, %{"account_number" => account})
+       when kind in ["cancel", "decline"] do
+    :ets.insert(table, {{:confirmed_cleanup, account, kind, id}, true})
+  end
+
+  defp mark_cleanup(_table, _intent, _placing), do: :ok
 
   defp indexed(state, :ok), do: state
   defp indexed(state, {:error, reason}), do: set_status(state, {:error, reason})
@@ -1067,6 +1203,7 @@ defmodule Raxol.Broker.Journal do
       "status" => status,
       "at" => placing["at"],
       "approval_id" => approval_id(response),
+      "account_number" => placing["account_number"],
       "approval_required" => approval?
     }
 
@@ -1074,20 +1211,30 @@ defmodule Raxol.Broker.Journal do
   end
 
   defp approval_id(%{"content" => content}) when is_list(content) do
-    Enum.find_value(content, fn
-      %{"type" => "text", "text" => text} when is_binary(text) ->
-        case Jason.decode(text) do
-          {:ok, %{"approval_id" => id}} when is_binary(id) -> id
-          {:ok, %{"data" => %{"approval_id" => id}}} when is_binary(id) -> id
-          _ -> nil
-        end
-
-      _block ->
-        nil
-    end)
+    case content |> Enum.flat_map(&approval_ids/1) |> Enum.uniq() do
+      [id] when is_binary(id) and byte_size(id) > 0 -> id
+      _ -> nil
+    end
   end
 
   defp approval_id(_response), do: nil
+
+  defp approval_ids(%{"type" => "text", "text" => text}) when is_binary(text) do
+    case Jason.decode(text) do
+      {:ok, %{} = body} ->
+        layers = [body, body["data"]]
+
+        for layer <- layers,
+            is_map(layer),
+            Map.has_key?(layer, "approval_id"),
+            do: layer["approval_id"]
+
+      _ ->
+        []
+    end
+  end
+
+  defp approval_ids(_block), do: []
 
   defp fetch_open(state, id) do
     case Map.fetch(state.open, id) do
@@ -1113,7 +1260,7 @@ defmodule Raxol.Broker.Journal do
     with :ok <- index_day_baselines(state.table, records),
          {:ok, _offsets} <- write(state, crash_closes(state, groups)),
          :ok <- Index.build(state.table, groups, fills) do
-      Enum.each(groups, &restore_unresolved(state.table, &1))
+      Enum.each(groups, &restore_group(state.table, &1))
       Enum.each(records, &Index.event(state.table, &1))
 
       for group <- Enum.take(groups, -@recent),
@@ -1124,6 +1271,14 @@ defmodule Raxol.Broker.Journal do
     else
       {:error, {:writer_stalled, _ms} = reason} -> {:stop, reason}
       {:error, reason} -> {:ok, set_status(state, damage_or(state, reason))}
+    end
+  end
+
+  defp restore_group(table, group) do
+    restore_unresolved(table, group)
+
+    if match?(%{"status" => "placed"}, group.order) do
+      mark_cleanup(table, group.intent, group.placing)
     end
   end
 

@@ -432,6 +432,12 @@ defmodule Raxol.Broker.Dashboard do
         do: [],
         else: ["disarm unconfirmed: #{inspect(summary.disarmed, structs: false)}"]
 
+    strategies =
+      case summary.strategies do
+        :ok -> []
+        {:error, _} -> ["strategy stop unconfirmed"]
+      end
+
     failed =
       for result <- summary.results,
           result.outcome != "placed",
@@ -439,6 +445,7 @@ defmodule Raxol.Broker.Dashboard do
 
     issues =
       disarm ++
+        strategies ++
         listing_issue("orders", summary.orders) ++
         listing_issue("approvals", summary.approvals) ++ failed
 

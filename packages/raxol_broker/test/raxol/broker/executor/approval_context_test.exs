@@ -20,7 +20,7 @@ defmodule Raxol.Broker.Executor.ApprovalContextTest do
     ctx = Broker.baseline_journal!(fake)
 
     executor = Broker.executor!(ctx.journal, fake, policy: policy)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     Map.merge(ctx, %{fake: fake, executor: executor})
   end
 
@@ -30,6 +30,43 @@ defmodule Raxol.Broker.Executor.ApprovalContextTest do
 
     {:ask, group, _} = Executor.run(ctx.executor, intent, %Context{})
     group
+  end
+
+  test "a fresh arm cannot revive an ASK from an earlier generation" do
+    ctx = broker!(Broker.policy())
+    group = ask!(ctx, "earlier-arm")
+
+    :ok = Mode.disarm("operator", journal: ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
+    assert {:error, :not_armed} = Executor.approve(ctx.executor, group, "operator")
+
+    assert Fake.calls(ctx.fake, "place_") == []
+
+    refute Enum.any?(
+             Broker.records(ctx.path),
+             &(&1["group_id"] == group and &1["type"] == "approval")
+           )
+  end
+
+  test "a held review cannot place under a later armed generation" do
+    ctx = broker!(Broker.policy())
+    parent = self()
+
+    Fake.on_call(ctx.fake, "review_equity_order", fn _ ->
+      send(parent, {:review_held, self()})
+      receive do: (:finish_review -> :answer)
+    end)
+
+    {:ok, intent} = Intent.limit(:buy, "AAPL", Broker.d("1"), Broker.d("125"), provenance: :human)
+    task = Task.async(fn -> Executor.run(ctx.executor, intent, %Context{}) end)
+    assert_receive {:review_held, hook}, 2_000
+
+    :ok = Mode.disarm("operator", journal: ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
+    send(hook, :finish_review)
+
+    assert {:error, :not_armed} = Task.await(task)
+    assert Fake.calls(ctx.fake, "place_") == []
   end
 
   test "approval denies a position weight that changed while parked" do
@@ -116,7 +153,7 @@ defmodule Raxol.Broker.Executor.ApprovalContextTest do
           policy: Broker.policy("1000", "5000")
         )
 
-      :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+      :ok = Broker.arm!(ctx.journal)
       group = ask!(Map.merge(ctx, %{executor: executor}), "approval-clock")
 
       case crossing do

@@ -74,7 +74,7 @@ defmodule Raxol.Broker.Executor.CustomerApprovalTest do
 
     assert [%{"state" => "declined"}] = Fake.approvals(fake)
 
-    :ok = Journal.record_armed(%{"by" => "test"}, journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(journal)
 
     assert {:ok, %{status: :pending_approval}} =
              Executor.run(executor, intent(:strategy), %Raxol.Broker.Policy.Context{})
@@ -147,7 +147,7 @@ defmodule Raxol.Broker.Executor.CustomerApprovalTest do
     end
 
     ctx = journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     executor = executor!(ctx.journal, fake, require_customer_approval: true)
     Map.merge(ctx, %{executor: executor, fake: fake})
   end

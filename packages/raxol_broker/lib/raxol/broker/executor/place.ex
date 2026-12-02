@@ -109,11 +109,14 @@ defmodule Raxol.Broker.Executor.Place do
     end
   end
 
+  @halt_concurrency 16
+
   @doc """
   Send many cancels and declines at once, each checked and journaled as
   `run/4` does: `items` are `{receipt, intent, group_id}`. Every receipt and
   tool is checked and every `placing` journaled first, in order; then the
-  calls go out concurrently, each bounded by `bound` milliseconds, and each
+  calls go out with at most #{@halt_concurrency} in flight, each bounded
+  by `bound` milliseconds, and each
   response is journaled. A call still running at the bound is
   `{:unknown, %{"error" => ":timeout"}}`. Anything but a cancel or a
   decline is `{:error, {:not_a_halt, kind}}` and is not sent.
@@ -145,7 +148,7 @@ defmodule Raxol.Broker.Executor.Place do
         fn {_group_id, {:send, tool, args, intent}} -> send_order(tool, args, intent, env) end,
         timeout: bound + 1_000,
         on_timeout: :kill_task,
-        max_concurrency: max(length(items), 1)
+        max_concurrency: @halt_concurrency
       )
       |> Enum.zip(Enum.filter(prepared, &match?({_group_id, {:send, _, _, _}}, &1)))
       |> Map.new(fn {result, {group_id, {:send, tool, _args, _intent}}} ->

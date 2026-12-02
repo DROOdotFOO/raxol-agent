@@ -114,8 +114,21 @@ defmodule Raxol.Broker.Journal.Index do
   end
 
   def event(table, %{"kind" => "broker", "type" => "mode"} = record) do
+    if is_binary(record["halt_id"]), do: :ets.insert(table, {:halt_incomplete, record["halt_id"]})
     if record["mode"] == "armed", do: :ets.delete(table, {:pause, :drawdown_halt})
     :ets.insert(table, [{:mode, record}, {:arm_generation, make_ref()}])
+  end
+
+  def event(table, %{
+        "kind" => "broker",
+        "type" => "halt",
+        "reason" => "kill",
+        "complete" => true,
+        "halt_id" => id
+      })
+      when is_binary(id) do
+    :ets.delete_object(table, {:halt_incomplete, id})
+    true
   end
 
   def event(table, %{"kind" => "broker", "type" => "halt", "reason" => "drawdown_halt"}),

@@ -56,7 +56,7 @@ defmodule Raxol.Broker.CollectorHandoffTest do
   end
 
   test "an armed journal is not stopped or left suspended", ctx do
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     request(ctx.directory)
 
     assert :blocked =
@@ -107,7 +107,7 @@ defmodule Raxol.Broker.CollectorHandoffTest do
   end
 
   test "an acknowledgement write failure does not kill a blocked collector", ctx do
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     request(ctx.directory)
     File.write!(Path.join(ctx.directory, "handoff-quiesced.json.tmp"), "existing")
 

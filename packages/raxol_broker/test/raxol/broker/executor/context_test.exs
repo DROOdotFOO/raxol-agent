@@ -47,7 +47,7 @@ defmodule Raxol.Broker.Executor.ContextTest do
   describe "fetched context" do
     setup do
       ctx = Broker.journal!()
-      :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+      :ok = Broker.arm!(ctx.journal)
       {:ok, ctx}
     end
 
@@ -80,6 +80,28 @@ defmodule Raxol.Broker.Executor.ContextTest do
       assert context["context"]["positions"] == %{"AAPL" => "125"}
       assert context["context"]["market_session"] == "regular"
       assert Fake.calls(fake, "place_") == []
+    end
+
+    for invalid <- [%{"quantity" => "2"}, %{"symbol" => "AAPL", "market_value" => "15"}] do
+      test "ambiguous position rows fail closed on a later page: #{inspect(invalid)}", ctx do
+        fake =
+          Fake.start(
+            page_size: 1,
+            positions: [
+              %{"symbol" => "AAPL", "market_value" => "10"},
+              unquote(Macro.escape(invalid))
+            ],
+            portfolio: %{"total_value" => "1000", "currency" => "USD"}
+          )
+
+        policy = Broker.policy("1000", "5000", max_position_weight: d("0.3"))
+        executor = Broker.executor!(ctx.journal, fake, policy: policy)
+
+        assert {:deny, _, {:max_position_weight, {:missing_context, :positions}}} =
+                 Executor.run(executor, limit("ambiguous-positions"), %Context{})
+
+        assert Fake.calls(fake, "place_") == []
+      end
     end
 
     test "an unreadable portfolio denies a rule that needs it", ctx do
@@ -124,7 +146,7 @@ defmodule Raxol.Broker.Executor.ContextTest do
 
       {:ok, spec} = Strategy.spec("dip_buy", %{"symbol" => "F", "usd" => "25"})
       :ok = Strategy.Supervisor.add(spec, journal: ctx.journal, supervisor: sup)
-      :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+      :ok = Broker.arm!(ctx.journal)
       Map.merge(ctx, %{fake: fake, executor: executor, sup: sup})
     end
 
@@ -166,7 +188,7 @@ defmodule Raxol.Broker.Executor.ContextTest do
                Mode.arm(
                  journal: ctx.journal,
                  client: client,
-                 policy_path: Broker.policy_file!(ctx.base),
+                 policy_path: Broker.policy_file!(ctx.base, "1000", ~s|Decimal.new("0.05")|),
                  account: "FAKE-0001",
                  confirm: fn _ -> "ARM" end,
                  strategies: ctx.sup
@@ -190,7 +212,7 @@ defmodule Raxol.Broker.Executor.ContextTest do
         Mode.arm(
           journal: ctx.journal,
           client: client,
-          policy_path: Broker.policy_file!(ctx.base),
+          policy_path: Broker.policy_file!(ctx.base, "1000", ~s|Decimal.new("0.05")|),
           account: "FAKE-0001",
           confirm: fn _ -> "ARM" end,
           strategies: ctx.sup

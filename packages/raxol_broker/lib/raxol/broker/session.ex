@@ -20,6 +20,16 @@ defmodule Raxol.Broker.Session do
   @spec url() :: String.t()
   def url, do: @url
 
+  @doc "Fingerprint the OAuth registration, which stays stable across token rotation."
+  @spec registration(Credential.t()) :: String.t()
+  def registration(%Credential{} = credential) do
+    registration = {credential.provider, credential.issuer, credential.client_id}
+
+    :sha256
+    |> :crypto.hash(:erlang.term_to_binary(registration, [:deterministic]))
+    |> Base.encode16(case: :lower)
+  end
+
   @doc """
   A `Raxol.MCP.Client` spec for `credential`: `extra` (its own `:url` wins,
   e.g. a sandbox), the legacy era Robinhood speaks, pooled concurrency, and

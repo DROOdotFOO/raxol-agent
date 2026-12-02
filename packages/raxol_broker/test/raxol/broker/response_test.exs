@@ -16,6 +16,17 @@ defmodule Raxol.Broker.ResponseTest do
     assert {:ok, [], nil} = Response.page(result(%{"data" => %{"orders" => []}}), ["orders"])
   end
 
+  test "a present invalid or conflicting cursor cannot certify the last page" do
+    assert {:error, :unreadable_cursor} =
+             Response.page(result(%{"orders" => [], "next" => 17}), ["orders"])
+
+    assert {:error, :unreadable_cursor} =
+             Response.page(
+               result(%{"data" => %{"orders" => [], "next" => "outer"}, "next" => "inner"}),
+               ["orders"]
+             )
+  end
+
   test "a body without the listed key is unreadable, never an empty listing" do
     assert Response.page(result(%{"data" => %{"other" => []}}), ["orders"]) ==
              {:error, :unreadable_listing}

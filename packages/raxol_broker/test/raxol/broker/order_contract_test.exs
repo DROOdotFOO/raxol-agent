@@ -3,7 +3,7 @@ defmodule Raxol.Broker.OrderContractTest do
 
   import Raxol.Broker.Test.Broker
 
-  alias Raxol.Broker.{Executor, Intent, Journal, Policy}
+  alias Raxol.Broker.{Executor, Intent, Policy}
   alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Policy.Context
 
@@ -12,7 +12,7 @@ defmodule Raxol.Broker.OrderContractTest do
 
   setup do
     %{journal: journal} = journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(journal)
     fake = Fake.start(quotes: %{"AAPL" => "125"})
 
     executor =

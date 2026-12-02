@@ -282,6 +282,7 @@ defmodule Raxol.Broker.ExecutorRecoveryTest do
       Agent.update(dns, fn _ -> :ok end)
       assert :ok = Executor.await_port(executor, 5_000)
 
+      :ok = Raxol.Broker.Test.Broker.bind_fixture_arm!(ctx.journal)
       Fake.warnings(ctx.server, [])
       assert {:ok, %{status: :placed}} = Executor.run(executor, limit("later"), context())
     end
@@ -401,8 +402,10 @@ defmodule Raxol.Broker.ExecutorRecoveryTest do
       :ok
     end
 
-    test "live mode starts; a disarmed broker sends no order and no cancel", ctx do
+    test "a disarmed broker allows human cancellation while refusing orders", ctx do
       executor = start_executor!(ctx, mode: :live)
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("before-disarm"), context())
+      [%{"order_id" => order_id}] = Fake.orders(ctx.server)
       :ok = Journal.record_disarmed(%{"by" => "test"}, ctx.journal)
 
       assert Executor.run(executor, limit("live-1"), context()) == {:error, :not_armed}
@@ -411,9 +414,14 @@ defmodule Raxol.Broker.ExecutorRecoveryTest do
       assert hd(group(ctx.path, gid))["mode"] == "dry_run"
       assert List.last(group(ctx.path, gid))["reason"] == "not_armed"
 
-      {:ok, cancel} = Intent.cancel("ord-1", provenance: :human, id: "live-cancel")
-      assert Executor.run(executor, cancel, context()) == {:error, :not_armed}
-      assert sent(ctx.server) == []
+      {:ok, cancel} = Intent.cancel(order_id, provenance: :human, id: "live-cancel")
+
+      assert {:ok, %{status: :placed, journaled: true}} =
+               Executor.run(executor, cancel, context())
+
+      assert [%{"state" => "cancelled"}] = Fake.orders(ctx.server)
+      assert Fake.calls(ctx.server, "place_") == ["place_equity_order"]
+      assert Fake.calls(ctx.server, "cancel_") == ["cancel_equity_order"]
     end
 
     test "an armed broker sends a human cancel and refuses a strategy's", ctx do

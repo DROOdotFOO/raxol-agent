@@ -7,6 +7,7 @@ defmodule Raxol.Broker.Executor.Parked do
 
   @type prompts :: [{Policy.rule_id(), String.t()}]
   @type group :: %{
+          authorization: reference(),
           intent: Intent.t(),
           context: Context.t(),
           receipt: ReviewReceipt.t(),
@@ -24,6 +25,7 @@ defmodule Raxol.Broker.Executor.Parked do
   @spec put(t(), String.t(), map(), ReviewReceipt.t(), prompts(), DateTime.t()) :: t()
   def put(parked, group_id, pending, receipt, prompts, expires_at) do
     group = %{
+      authorization: pending.authorization,
       intent: pending.intent,
       context: pending.context,
       receipt: receipt,

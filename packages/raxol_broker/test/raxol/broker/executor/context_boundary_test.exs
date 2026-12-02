@@ -1,7 +1,7 @@
 defmodule Raxol.Broker.Executor.ContextBoundaryTest do
   use ExUnit.Case, async: true
 
-  alias Raxol.Broker.{Executor, Intent, Journal}
+  alias Raxol.Broker.{Executor, Intent}
   alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Policy.Context
   alias Raxol.Broker.Test.Broker
@@ -19,7 +19,7 @@ defmodule Raxol.Broker.Executor.ContextBoundaryTest do
       )
 
     ctx = Broker.baseline_journal!(fake, before_midnight)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     executor =
       Broker.executor!(ctx.journal, fake,
@@ -51,7 +51,7 @@ defmodule Raxol.Broker.Executor.ContextBoundaryTest do
       )
 
     ctx = Broker.baseline_journal!(fake, before_close)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     executor =
       Broker.executor!(ctx.journal, fake,
@@ -89,7 +89,7 @@ defmodule Raxol.Broker.Executor.ContextBoundaryTest do
       )
 
     ctx = Broker.baseline_journal!(fake, before_midnight)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     executor =
       Broker.executor!(ctx.journal, fake,
@@ -122,7 +122,7 @@ defmodule Raxol.Broker.Executor.ContextBoundaryTest do
         )
 
       ctx = Broker.baseline_journal!(fake, before_review)
-      :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+      :ok = Broker.arm!(ctx.journal)
 
       executor =
         Broker.executor!(ctx.journal, fake,
@@ -159,7 +159,7 @@ defmodule Raxol.Broker.Executor.ContextBoundaryTest do
 
     ctx = Broker.baseline_journal!(fake, ~U[2026-10-02 14:30:00Z])
     {:ok, phase} = Agent.start_link(fn -> :before_review end)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
 
     Fake.on_call(fake, "review_equity_order", fn _args ->
       Agent.update(phase, fn _ -> :after_review end)

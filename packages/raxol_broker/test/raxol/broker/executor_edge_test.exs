@@ -112,6 +112,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
 
       Agent.update(dns, fn _ -> :ok end)
       assert :ok = Executor.await_port(executor, 5_000)
+      :ok = Raxol.Broker.Test.Broker.bind_fixture_arm!(ctx.journal)
       assert Process.alive?(executor)
       assert {:ok, %{status: :placed}} = Executor.run(executor, limit("reborn"), context())
     end

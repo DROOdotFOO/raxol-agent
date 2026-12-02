@@ -6,18 +6,18 @@ defmodule Raxol.Broker.Halt do
 
   `kill/1`, in this order:
 
-    1. disarms (`Raxol.Broker.Mode.disarm/2`, reason `kill`);
+    1. disarms and durably blocks arming until a complete kill;
     2. stops every strategy runner (the strategies stay added);
     3. lists the account's open agent-initiated equity orders and pending
        trade approvals and cancels or declines each through the executor
        (`Raxol.Broker.Executor.halt_orders/2`), all at once, each call
        bounded by `:bound` milliseconds, so every cancel and decline is a
        journaled group;
-    4. journals a `halt` record (`reason: "kill"`) with the trigger and how
-       each cancel and decline ended.
+    4. rescans after pending approvals may have moved into orders, then
+       journals the listings and cleanup outcomes in a `halt` record.
 
-  Nothing is retried: a cancel that timed out is journaled `unknown` with
-  the `:timeout` and reported, and the person decides what to do next.
+  A cancel that times out is journaled `unknown`. A fresh operator sweep
+  can retry unconfirmed cancels that still appear open.
   Exposed as `mix raxol.broker.kill` and the dashboard's `K` key.
 
   ## Pause
@@ -46,35 +46,91 @@ defmodule Raxol.Broker.Halt do
   @doc """
   Pull the kill switch (see the moduledoc). `{:ok, summary}` with
   `:disarmed` (`:ok` or the journal's refusal), `:orders` and `:approvals`
-  (each `{:ok, ids}` or `{:error, reason}` as listed) and `:results`.
+  (each `{:ok, ids}` or `{:error, reason}`), `:results`, and `:complete`.
+  If the final summary could not be persisted, returns `{:error, summary}`
+  with `:journal_error` and an incomplete result.
   """
-  @spec kill(keyword()) :: {:ok, map()}
+  @spec kill(keyword()) :: {:ok, map()} | {:error, map()}
   def kill(opts \\ []) do
     journal = Keyword.get(opts, :journal, Journal)
     trigger = Keyword.get(opts, :trigger, "cli")
     bound = Keyword.get(opts, :bound, @default_bound)
 
-    disarmed = Mode.disarm("kill", journal: journal, by: trigger)
-    Strategy.Supervisor.stop_all(supervisor: strategies(opts))
-    orders = halt_orders(Keyword.get(opts, :executor, Executor), bound)
-    summary = summary(disarmed, orders)
+    id = Base.url_encode64(:crypto.strong_rand_bytes(12), padding: false)
+    disarmed = journal_call(fn -> Mode.begin_halt(id, trigger, journal) end)
+    stopped = stop_strategies(opts)
+    executor = Keyword.get(opts, :executor, Executor)
+    summary = summary(disarmed, halt_orders(executor, journal, bound))
+    summary = Map.put(summary, :strategies, stopped)
+    summary = Map.put(summary, :complete, complete?(summary))
 
     fields = %{
       "reason" => "kill",
       "trigger" => trigger,
+      "halt_id" => id,
+      "complete" => summary.complete,
+      "disarmed" => listing_record(summary.disarmed),
+      "strategies" => listing_record(stopped),
+      "orders" => listing_record(summary.orders),
+      "approvals" => listing_record(summary.approvals),
       "results" =>
         Enum.map(summary.results, &Map.new(&1, fn {k, v} -> {Atom.to_string(k), v} end))
     }
 
-    _ = Journal.record_halt(fields, journal)
-    {:ok, summary}
+    case journal_call(fn -> Journal.record_halt(fields, journal) end) do
+      :ok ->
+        {:ok, summary}
+
+      {:error, reason} ->
+        {:error, %{summary | complete: false} |> Map.put(:journal_error, reason)}
+    end
   end
 
-  defp halt_orders(executor, bound) do
-    Executor.halt_orders(executor, bound)
+  defp stop_strategies(opts) do
+    Strategy.Supervisor.stop_all(supervisor: strategies(opts))
   catch
-    :exit, reason -> {:error, {:executor_down, reason}}
+    :exit, _reason -> {:error, :strategy_supervisor_down}
   end
+
+  defp journal_call(fun) do
+    fun.()
+  catch
+    :exit, _reason -> {:error, :journal_down}
+  end
+
+  defp halt_orders(executor, journal, bound) do
+    case GenServer.whereis(executor) do
+      nil ->
+        {:error, :executor_down}
+
+      pid ->
+        if Journal.claimed_by?(journal, pid),
+          do: Executor.halt_orders(pid, bound),
+          else: {:error, :executor_journal_mismatch}
+    end
+  catch
+    :exit, _reason -> {:error, :executor_down}
+  end
+
+  defp complete?(%{
+         disarmed: :ok,
+         strategies: :ok,
+         orders: {:ok, _},
+         approvals: {:ok, _},
+         results: results
+       }),
+       do: Enum.all?(results, &(&1.outcome == "placed"))
+
+  defp complete?(_summary), do: false
+
+  defp listing_record(:ok), do: %{"status" => "ok"}
+  defp listing_record({:ok, ids}), do: %{"status" => "ok", "ids" => ids}
+
+  defp listing_record({:error, {:incomplete, ids, reasons}}),
+    do: %{"status" => "incomplete", "ids" => ids, "errors" => inspect(reasons, structs: false)}
+
+  defp listing_record({:error, reason}),
+    do: %{"status" => "error", "error" => inspect(reason, structs: false)}
 
   defp summary(disarmed, {:ok, %{orders: orders, approvals: approvals, results: results}}) do
     %{
@@ -96,6 +152,7 @@ defmodule Raxol.Broker.Halt do
 
   defp outcome_text({:ok, status, _response}), do: Atom.to_string(status)
   defp outcome_text({:error, reason}), do: "error " <> inspect(reason, structs: false)
+  defp outcome_text(:previously_confirmed), do: "previously confirmed; still listed open"
   defp outcome_text(reason), do: "error " <> inspect(reason, structs: false)
 
   @doc "Disarm, journal a `halt` record and pause every runner for `reason`."

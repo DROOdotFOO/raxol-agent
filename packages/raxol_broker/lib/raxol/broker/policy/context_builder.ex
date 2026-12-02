@@ -84,34 +84,50 @@ defmodule Raxol.Broker.Policy.ContextBuilder do
              env.timeout
            ),
          {:ok, values} <- position_values(listed, intent.symbol, quotes) do
-      Map.new(values)
+      Map.reject(values, fn {_symbol, value} -> is_nil(value) end)
     else
       {:error, _reason} -> nil
     end
   end
 
-  # A position of the intent's own symbol that cannot be valued voids the
-  # map; one of another symbol is left out (the weight rule reads only the
-  # intent's symbol).
+  # Only a positively identified different symbol may be omitted.
   defp position_values(listed, symbol, quotes) do
-    Enum.reduce_while(listed, {:ok, []}, fn position, {:ok, acc} ->
-      case {position_value(position, quotes), position} do
-        {{:ok, value}, _position} -> {:cont, {:ok, [value | acc]}}
-        {:error, %{"symbol" => ^symbol}} -> {:halt, {:error, :unvalued}}
-        {:error, _other} -> {:cont, {:ok, acc}}
-      end
+    Enum.reduce_while(listed, {:ok, %{}}, fn
+      %{"symbol" => name} = position, {:ok, values} when is_binary(name) ->
+        cond do
+          not Intent.symbol?(name) ->
+            {:halt, {:error, :unreadable_position}}
+
+          Map.has_key?(values, name) ->
+            {:halt, {:error, :duplicate_position}}
+
+          value = position_value(position, quotes[name]) ->
+            {:cont, {:ok, Map.put(values, name, value)}}
+
+          name != symbol ->
+            {:cont, {:ok, Map.put(values, name, nil)}}
+
+          true ->
+            {:halt, {:error, :unvalued_position}}
+        end
+
+      _position, _acc ->
+        {:halt, {:error, :unreadable_position}}
     end)
   end
 
-  defp position_value(%{"symbol" => symbol} = position, quotes) when is_binary(symbol) do
+  defp position_value(position, quote) do
     value =
-      Response.decimal(position["market_value"]) ||
-        times(Response.decimal(position["quantity"]), Map.get(quotes, symbol))
+      case Map.fetch(position, "market_value") do
+        {:ok, value} when not is_nil(value) -> Response.decimal(value)
+        _ -> times(Response.decimal(position["quantity"]), quote)
+      end
 
-    if value, do: {:ok, {symbol, value}}, else: :error
+    case value do
+      %Decimal{sign: 1} -> value
+      _ -> nil
+    end
   end
-
-  defp position_value(_position, _quotes), do: :error
 
   defp times(%Decimal{} = qty, %Decimal{} = price), do: Decimal.mult(qty, price)
   defp times(_qty, _price), do: nil

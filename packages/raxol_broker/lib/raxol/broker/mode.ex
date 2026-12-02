@@ -62,7 +62,9 @@ defmodule Raxol.Broker.Mode do
   @spec current(Journal.server()) :: :armed | :disarmed
   def current(journal \\ Journal) do
     with false <- Journal.halt_pending?(journal),
-         {:ok, :armed, _record} <- Journal.mode(journal) do
+         {:ok, :armed, %{"policy_digest" => _} = record} <- Journal.mode(journal),
+         binding = Journal.executor_authorization(journal),
+         true <- is_nil(binding) or Map.take(record, Map.keys(binding)) == binding do
       :armed
     else
       _disarmed_or_unreadable -> :disarmed
@@ -74,6 +76,12 @@ defmodule Raxol.Broker.Mode do
   def disarm(reason, opts \\ []) when is_binary(reason) do
     fields = %{"reason" => reason, "by" => Keyword.get(opts, :by, "cli")}
     Journal.record_disarmed(fields, Keyword.get(opts, :journal, Journal))
+  end
+
+  @doc "Disarm and durably fence arming until this halt attempt completes."
+  @spec begin_halt(String.t(), String.t(), Journal.server()) :: :ok | {:error, term()}
+  def begin_halt(id, trigger, journal) do
+    Journal.record_disarmed(%{"reason" => "kill", "by" => trigger, "halt_id" => id}, journal)
   end
 
   @doc """
@@ -93,12 +101,18 @@ defmodule Raxol.Broker.Mode do
          {:ok, generation} <- Journal.arm_generation(journal),
          :ok <- verified(journal),
          :ok <- connected(client),
+         {:ok, binding} <- checked_authorization(journal, client, account, policy),
          false <- Journal.halt_pending?(journal),
          :ok <- AccountPin.check(read(client, "get_accounts", %{}), account),
          {:ok, approvals?} <- approval_setting(client, account),
          {:ok, quotes} <- strategy_quotes(journal, client, policy),
-         fields = record(policy, quotes, account, approvals?, Keyword.get(opts, :by, "cli")),
+         fields =
+           Map.merge(
+             record(policy, quotes, account, approvals?, Keyword.get(opts, :by, "cli")),
+             binding
+           ),
          :ok <- confirmed(confirm.(summary(path, fields))),
+         {:ok, ^binding} <- checked_authorization(journal, client, account, policy),
          false <- Journal.halt_pending?(journal),
          :ok <- Journal.record_armed(fields, journal, generation) do
       supervisor = Keyword.get(opts, :strategies, Strategy.Supervisor)
@@ -107,6 +121,21 @@ defmodule Raxol.Broker.Mode do
     else
       true -> {:error, :halt_requested}
       {:error, _reason} = error -> error
+      {:ok, _different_binding} -> {:error, :executor_configuration_mismatch}
+    end
+  end
+
+  defp checked_authorization(journal, client, account, policy) do
+    current = Journal.executor_authorization(journal)
+    basic = Journal.authorization(account, policy)
+
+    with {:ok, registration, real?} <- Client.registration(client) do
+      compare_registration? = real? or is_binary(current && current["registration"])
+      binding = Map.put(basic, "registration", if(compare_registration?, do: registration))
+
+      if current in [nil, binding],
+        do: {:ok, binding},
+        else: {:error, :executor_configuration_mismatch}
     end
   end
 

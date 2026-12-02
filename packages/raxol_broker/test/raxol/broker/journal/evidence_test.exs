@@ -21,7 +21,7 @@ defmodule Raxol.Broker.Journal.EvidenceTest do
 
   test "actual ASK, proposal, reconciliation and fill records retain redacted correlations" do
     ctx = Broker.journal!()
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     fake = Fake.start(trade_approvals: true, warnings: ["private review warning"])
     executor = Broker.executor!(ctx.journal, fake)
 

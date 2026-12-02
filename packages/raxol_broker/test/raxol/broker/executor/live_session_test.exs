@@ -62,7 +62,7 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
 
   test "the session carries the stored credential's bearer", ctx do
     executor = executor!(ctx)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
 
     assert {:ok, %{status: :placed}} = place!(executor, "live-a")
     assert AuthServer.refresh_count(ctx.auth) == 0
@@ -71,7 +71,7 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
   test "a token refused at connect is refreshed, stored, and the session reconnects", ctx do
     Fake.accept(ctx.fake, [ctx.refreshed["access_token"]])
     executor = executor!(ctx)
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
 
     assert AuthServer.refresh_count(ctx.auth) == 1
     assert {:ok, stored} = CredentialStore.fetch(ctx.store)
@@ -81,7 +81,7 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
 
   test "a refused refresh disarms; a new sign-in reconnects, and orders wait for a fresh arm",
        ctx do
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     auth = AuthServer.start(refresh_status: 400)
     Fake.accept(ctx.fake, [ctx.refreshed["access_token"]])
     Fake.inject(ctx.fake, [{"initialize", :hold}])
@@ -127,7 +127,7 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
     assert length(reauth_disarms.()) == 1
     File.rm!(Raxol.Broker.HaltRequest.path(ctx.path))
 
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     send(executor, :refresh_due)
 
     assert_receive {:trace, ^executor, :receive, {_ref, {:error, {:token_rejected, 400, _}}}},
@@ -151,7 +151,7 @@ defmodule Raxol.Broker.Executor.LiveSessionTest do
     assert :ok = Executor.await_port(executor, 5_000)
 
     assert place!(executor, "after-sign-in") == {:error, :not_armed}
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Raxol.Broker.Test.Broker.arm!(ctx.journal)
     assert {:ok, %{status: :placed}} = place!(executor, "after-arm")
   end
 

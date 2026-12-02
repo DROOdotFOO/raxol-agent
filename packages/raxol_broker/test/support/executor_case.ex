@@ -57,7 +57,7 @@ defmodule Raxol.Broker.Test.ExecutorCase do
     name = :"broker_exec_journal_#{System.unique_integer([:positive])}"
     journal_opts = [name: name, path: path, clock: fn -> @t0 end]
     start_journal!(journal_opts)
-    :ok = Journal.record_armed(%{"by" => "test"}, name)
+    :ok = Raxol.Broker.Test.Broker.arm!(name)
 
     {:ok, journal: name, journal_opts: journal_opts, path: path, server: Fake.start()}
   end
@@ -119,6 +119,11 @@ defmodule Raxol.Broker.Test.ExecutorCase do
       )
 
     :ok = Executor.await_port(executor, 5_000)
+
+    Raxol.Broker.Test.Broker.bind_fixture_arm!(
+      Keyword.fetch!(executor_opts(ctx, extra), :journal)
+    )
+
     executor
   end
 

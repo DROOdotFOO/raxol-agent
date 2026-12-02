@@ -1,7 +1,7 @@
 defmodule Raxol.Broker.SnapshotTest do
   use ExUnit.Case, async: true
 
-  alias Raxol.Broker.{Connect, Journal, Snapshot}
+  alias Raxol.Broker.{Connect, Snapshot}
   alias Raxol.Broker.MCP.{Client, Fake}
   alias Raxol.Broker.Test.Broker
 
@@ -105,7 +105,7 @@ defmodule Raxol.Broker.SnapshotTest do
   end
 
   test "the mode line follows the journal", ctx do
-    :ok = Journal.record_armed(%{"by" => "test"}, ctx.journal)
+    :ok = Broker.arm!(ctx.journal)
     assert "mode: armed" in lines(ctx, nil)
   end
 

@@ -32,12 +32,12 @@ defmodule Raxol.Broker.CLI do
   @spec with_journal(Path.t() | nil, (Journal.server() -> result)) :: result when result: term()
   def with_journal(path, fun) do
     if Process.whereis(Journal) do
-      fun.(Journal)
+      fun.(running_journal!(path))
     else
       {:ok, _apps} = Application.ensure_all_started(:raxol_broker)
       opts = if path, do: [path: path], else: []
 
-      case Journal.start_link(opts) do
+      case GenServer.start(Journal, Keyword.put(opts, :name, Journal), name: Journal) do
         {:ok, pid} ->
           try do
             fun.(Journal)
@@ -55,6 +55,16 @@ defmodule Raxol.Broker.CLI do
           Mix.raise("cannot open the broker journal: #{inspect(reason)}")
       end
     end
+  end
+
+  @doc "Validate an explicit journal target against the running writer."
+  @spec running_journal!(Path.t() | nil) :: module()
+  def running_journal!(path) do
+    if path && Path.expand(path) != Journal.directory(Journal) do
+      Mix.raise("--journal does not match the running broker journal")
+    end
+
+    Journal
   end
 
   @doc """
