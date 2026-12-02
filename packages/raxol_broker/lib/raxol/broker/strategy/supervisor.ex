@@ -27,8 +27,10 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   `start_link/1`: `:name` (default this module), `:restore` (default
   `true`), and for every runner `:journal` (default `Raxol.Broker.Journal`),
   `:executor` (default `Raxol.Broker.Executor`), `:feed` (default nil, no
-  quotes) and `:retry_ms`. The functions below take `:supervisor` (default
-  this module) and `:journal`.
+  quotes), `:retry_ms`, `:max_age_ms` (default 300_000), and `:clock`
+  (a zero-arity UTC clock, default `DateTime.utc_now/0`). Pending emissions
+  from an earlier New York day or older than the age limit expire. The
+  functions below take `:supervisor` (default this module) and `:journal`.
   """
 
   use Supervisor
@@ -110,7 +112,7 @@ defmodule Raxol.Broker.Strategy.Supervisor do
        Enum.map(specs, fn spec ->
          case Map.fetch(running, spec["id"]) do
            {:ok, info} ->
-             Map.drop(info, [:symbols])
+             Map.drop(info, [:symbols, :paused])
 
            :error ->
              %{
@@ -149,6 +151,22 @@ defmodule Raxol.Broker.Strategy.Supervisor do
   def stop_all(opts \\ []) do
     sup = supervisor(opts)
     Enum.each(running(sup), fn {pid, _info} -> terminate(sup, pid) end)
+  end
+
+  @doc """
+  Pause every runner for `reason`: it ignores feed messages until every
+  reason it was paused for is resumed. Sent, not called, so a runner busy
+  in the executor cannot block the caller.
+  """
+  @spec pause_all(atom(), keyword()) :: :ok
+  def pause_all(reason, opts \\ []) when is_atom(reason) do
+    Enum.each(running(supervisor(opts)), fn {pid, _info} -> send(pid, {:pause, reason}) end)
+  end
+
+  @doc "Resume every runner paused for `reason`."
+  @spec resume_all(atom(), keyword()) :: :ok
+  def resume_all(reason, opts \\ []) when is_atom(reason) do
+    Enum.each(running(supervisor(opts)), fn {pid, _info} -> send(pid, {:resume, reason}) end)
   end
 
   @doc """

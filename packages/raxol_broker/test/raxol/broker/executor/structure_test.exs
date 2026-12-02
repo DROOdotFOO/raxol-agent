@@ -9,11 +9,12 @@ defmodule Raxol.Broker.Executor.StructureTest do
 
     * The sinks are restricted by call graph. Only `Raxol.Broker.Executor`
       may reference `Place.run`, `ReviewReceipt.issue`, `Journal.claim` and
-      `Port.MCP.start`, whether as a remote call, a remote capture, or a
+      `Port.MCP.start`/`start_client`, whether as a remote call, a remote capture, or a
       literal `Module, :function` pair (an MFA handed to `spawn/3`,
-      `Task.async/3`, a child spec and the like). Only `Place` and `Review`
-      call `Port.call/4`; only `Port.MCP` and the read-only broker client
-      call `Raxol.MCP.Client.call_tool`.
+      `Task.async/3`, a child spec and the like). Only `Place`, `Review` and
+      `Read` (which permits `:read` tools only) call `Port.call/4`; only
+      `Port.MCP` and the read-only broker client call
+      `Raxol.MCP.Client.call_tool`.
     * Dynamic dispatch is banned, because a call graph cannot see through
       it: no `:erlang.apply/2,3` (`Kernel.apply/2,3` compiles to it), no
       `:erlang.make_fun/3` (`Function.capture/3` compiles to it), no remote
@@ -44,7 +45,7 @@ defmodule Raxol.Broker.Executor.StructureTest do
   """
   use ExUnit.Case, async: true
 
-  alias Raxol.Broker.Executor.{Place, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.{Place, Read, Review, ReviewReceipt}
   alias Raxol.Broker.Journal
 
   @executor Raxol.Broker.Executor
@@ -53,7 +54,14 @@ defmodule Raxol.Broker.Executor.StructureTest do
   @upstream Raxol.MCP.Client
   @broker_client Raxol.Broker.MCP.Client
 
-  @sinks [{Place, :run}, {ReviewReceipt, :issue}, {Journal, :claim}, {@port_mcp, :start}]
+  @sinks [
+    {Place, :run},
+    {Place, :run_many},
+    {ReviewReceipt, :issue},
+    {Journal, :claim},
+    {@port_mcp, :start},
+    {@port_mcp, :start_client}
+  ]
   @sink_functions @sinks |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 
   @banned [
@@ -155,7 +163,7 @@ defmodule Raxol.Broker.Executor.StructureTest do
   }
 
   @call_tool_atom_allowed [@port_mcp, @broker_client]
-  @order_atom ~r/^(place|cancel|replace)_\w*order/
+  @order_atom ~r/^((place|cancel|replace)_\w*order|decline_trade_approval)/
 
   setup_all do
     _ = Application.load(:raxol_broker)
@@ -359,8 +367,26 @@ defmodule Raxol.Broker.Executor.StructureTest do
     assert callers(facts, &sink?/1) == [@executor]
   end
 
-  test "only Review and Place call Port.call/4", %{facts: facts} do
-    assert Enum.sort(callers(facts, &match?({@port, :call, 4}, &1))) == Enum.sort([Place, Review])
+  test "only Review, Place and Read call Port.call/4", %{facts: facts} do
+    assert Enum.sort(callers(facts, &match?({@port, :call, 4}, &1))) ==
+             Enum.sort([Place, Read, Review])
+  end
+
+  test "only Mode writes an armed record", %{facts: facts} do
+    assert callers(facts, &match?({Journal, :record_armed, _}, &1)) == [Raxol.Broker.Mode]
+  end
+
+  test "only the Executor records an approval context", %{facts: facts} do
+    assert callers(facts, &match?({Journal, :record_context, _}, &1)) == [@executor]
+  end
+
+  test "only the Heartbeat writes a resume record", %{facts: facts} do
+    assert callers(facts, &match?({Journal, :record_resume, _}, &1)) == [Raxol.Broker.Heartbeat]
+  end
+
+  test "only DailyBaseline writes a day baseline", %{facts: facts} do
+    assert callers(facts, &match?({Journal, :record_day_baseline, _}, &1)) ==
+             [Raxol.Broker.DailyBaseline]
   end
 
   test "nothing calls Port.MCP.call/4 directly; it is reached only through Port",
@@ -430,6 +456,9 @@ defmodule Raxol.Broker.Executor.StructureTest do
           "def f(j), do: Raxol.Broker.Journal.claim(j)",
           "def f, do: Raxol.Broker.Journal.claim()",
           "def f(s), do: Raxol.Broker.Executor.Port.MCP.start(s, mode: :dry_run)",
+          "def f(s), do: Raxol.Broker.Executor.Port.MCP.start_client(s)",
+          "def f, do: &Raxol.Broker.Executor.Port.MCP.start_client/1",
+          "def f, do: {Raxol.Broker.Executor.Port.MCP, :start_client, [[]]}",
           "def f(a), do: Task.async(Raxol.Broker.Executor.Place, :run, a)",
           "def f(a), do: spawn(Raxol.Broker.Journal, :claim, a)",
           "def f, do: {Raxol.Broker.Executor.Port.MCP, :start, [[], []]}"
@@ -517,7 +546,9 @@ defmodule Raxol.Broker.Executor.StructureTest do
     end
   end
 
-  @order_literal ~r/(["'}]|~[a-zA-Z].)(place|cancel|replace)_/
+  # -- Best-effort source scan ------------------------------------------------
+
+  @order_literal ~r/(["'}]|~[a-zA-Z].)(place|cancel|replace|decline_trade)_/
 
   test "no order-writing tool name is spelled as a string outside executor/place.ex" do
     lib = Path.expand("../../../../lib", __DIR__)

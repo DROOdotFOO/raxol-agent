@@ -59,11 +59,11 @@ defmodule Raxol.Broker.Journal.Index do
     end
   end
 
-  @spec pending_intents(table(), String.t()) :: [map()]
-  def pending_intents(table, strategy_id) do
+  @spec pending_emissions(table(), String.t()) :: [{map(), term()}]
+  def pending_emissions(table, strategy_id) do
     match =
-      {{{:emit, :_}, :"$1", :"$2", :"$3"}, [{:==, :"$2", {:const, strategy_id}}],
-       [{{:"$1", :"$3"}}]}
+      {{{:emit, :_}, :"$1", :"$2", :"$3", :"$4"}, [{:==, :"$2", {:const, strategy_id}}],
+       [{{:"$1", {{:"$3", :"$4"}}}}]}
 
     table |> :ets.select([match]) |> ordered_values()
   end
@@ -85,7 +85,7 @@ defmodule Raxol.Broker.Journal.Index do
     case record do
       %{"intent" => %{"id" => id} = intent, "strategy_id" => strategy}
       when is_binary(id) and is_binary(strategy) ->
-        :ets.insert(table, {{:emit, id}, seq(), strategy, intent})
+        :ets.insert(table, {{:emit, id}, seq(), strategy, intent, record["at"]})
 
       _malformed ->
         true
@@ -110,6 +110,68 @@ defmodule Raxol.Broker.Journal.Index do
 
       _malformed ->
         true
+    end
+  end
+
+  def event(table, %{"kind" => "broker", "type" => "mode"} = record) do
+    if is_binary(record["halt_id"]), do: :ets.insert(table, {:halt_incomplete, record["halt_id"]})
+    if record["mode"] == "armed", do: :ets.delete(table, {:pause, :drawdown_halt})
+    :ets.insert(table, [{:mode, record}, {:arm_generation, make_ref()}])
+  end
+
+  def event(table, %{
+        "kind" => "broker",
+        "type" => "halt",
+        "reason" => "kill",
+        "complete" => true,
+        "halt_id" => id
+      })
+      when is_binary(id) do
+    :ets.delete_object(table, {:halt_incomplete, id})
+    true
+  end
+
+  def event(table, %{"kind" => "broker", "type" => "halt", "reason" => "drawdown_halt"}),
+    do: :ets.insert(table, {{:pause, :drawdown_halt}, true})
+
+  def event(table, %{"kind" => "broker", "type" => "halt", "reason" => "dead_man_pause"}),
+    do: :ets.insert(table, {{:pause, :dead_man}, true})
+
+  def event(table, %{"kind" => "broker", "type" => "halt", "reason" => "dead_man_resume"}),
+    do: :ets.delete(table, {:pause, :dead_man})
+
+  def event(table, %{
+        "kind" => "broker",
+        "type" => "reconcile_issue",
+        "group_id" => id,
+        "reason" => "ambiguous_approval_identity"
+      }) do
+    key = {:unresolved, id}
+
+    case :ets.lookup(table, key) do
+      [{^key, entry}] ->
+        :ets.insert(
+          table,
+          {key, Map.put(entry, "reconcile_issue", "ambiguous_approval_identity")}
+        )
+
+      _ ->
+        true
+    end
+  end
+
+  def event(table, %{
+        "kind" => "broker",
+        "type" => "resolve",
+        "group_id" => id,
+        "resolution" => resolution
+      }) do
+    case :ets.take(table, {:unresolved, id}) do
+      [{_, entry}] when resolution in ~w(absent declined expired) ->
+        failed(table, entry["intent_id"], id, entry)
+
+      _ ->
+        :ok
     end
   end
 

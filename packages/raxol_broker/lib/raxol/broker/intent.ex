@@ -17,10 +17,19 @@ defmodule Raxol.Broker.Intent do
   | `:option` | `option/4` | options | the stated maximum notional |
   | `:advanced` | `advanced/4` | advanced | the stated maximum notional |
   | `:cancel` | `cancel/2` | none | none |
+  | `:decline` | `decline/2` | none | none |
+
+  A `:decline` declines a trade-approval proposal Robinhood holds for the
+  owner; its approval id is kept in `order_id`.
 
   Options and advanced orders carry an explicit `notional` because their
   exposure is not derivable from a share price; adapter-specific arguments go
   in `params` and are never read by the policy.
+
+  Equity orders use the server defaults: GFD and regular hours. Dollar
+  orders are market-only; fractional shares are market-only. Limit and stop
+  orders require whole shares and never round quantities or prices. Equity
+  `params` overrides are refused rather than silently changing these terms.
 
   Options common to every constructor:
 
@@ -41,7 +50,8 @@ defmodule Raxol.Broker.Intent do
     :stop_market,
     :option,
     :advanced,
-    :cancel
+    :cancel,
+    :decline
   ]
   @symbol ~r/\A[A-Z0-9][A-Z0-9.\-]{0,15}\z/
   @max_id_bytes 128
@@ -56,6 +66,7 @@ defmodule Raxol.Broker.Intent do
           | :option
           | :advanced
           | :cancel
+          | :decline
   @type side :: :buy | :sell
   @type provenance :: :strategy | :llm | :human | {:untrusted, atom() | String.t()}
   @type reason ::
@@ -147,6 +158,10 @@ defmodule Raxol.Broker.Intent do
   @spec cancel(String.t(), keyword()) :: {:ok, t()} | {:error, reason()}
   def cancel(order_id, opts), do: build(:cancel, opts, order_id: order_id)
 
+  @doc "Decline a pending trade-approval proposal by its approval id."
+  @spec decline(String.t(), keyword()) :: {:ok, t()} | {:error, reason()}
+  def decline(approval_id, opts), do: build(:decline, opts, order_id: approval_id)
+
   @doc """
   Rebuild `term` as an intent from validated plain fields.
 
@@ -174,7 +189,8 @@ defmodule Raxol.Broker.Intent do
 
   defp rebuild(fields) do
     with {:ok, common} <- common_fields(fields),
-         {:ok, order_fields} <- validate_fields(present_order_fields(fields)) do
+         {:ok, order_fields} <- validate_fields(present_order_fields(fields)),
+         :ok <- validate_quantity(fields.kind, order_fields) do
       {:ok, struct!(__MODULE__, common ++ order_fields)}
     end
   end
@@ -233,7 +249,8 @@ defmodule Raxol.Broker.Intent do
          {:ok, strategy} <- strategy(Keyword.get(opts, :strategy)),
          {:ok, id} <- id(Keyword.get(opts, :id)),
          {:ok, params} <- params(kind, Keyword.get(opts, :params, %{})),
-         {:ok, fields} <- validate_fields(fields) do
+         {:ok, fields} <- validate_fields(fields),
+         :ok <- validate_quantity(kind, fields) do
       {:ok,
        struct!(
          __MODULE__,
@@ -266,6 +283,16 @@ defmodule Raxol.Broker.Intent do
   defp params(kind, value) when kind in [:option, :advanced] and is_map(value), do: {:ok, value}
   defp params(_kind, value) when value == %{}, do: {:ok, %{}}
   defp params(_kind, value), do: {:error, {:invalid, :params, value}}
+
+  defp validate_quantity(kind, fields) when kind in [:limit, :stop_limit, :stop_market] do
+    qty = Keyword.get(fields, :qty)
+
+    if match?(%Decimal{}, qty) and Decimal.integer?(qty),
+      do: :ok,
+      else: {:error, {:invalid, :qty, qty}}
+  end
+
+  defp validate_quantity(_kind, _fields), do: :ok
 
   defp validate_fields(fields) do
     Enum.reduce_while(fields, {:ok, []}, fn {key, value}, {:ok, acc} ->

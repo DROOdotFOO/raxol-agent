@@ -34,9 +34,15 @@ defmodule RaxolBroker.MixProject do
       raxol_dep(:raxol_agent, "~> 3.2", "../raxol_agent", []),
       runtime_dep(:raxol_journal, "~> 2.8", "packages/raxol_journal"),
       runtime_dep(:raxol_mcp, "~> 2.9 and >= 2.9.2", "packages/raxol_mcp"),
+      # `Raxol.Broker.Dashboard` is a TEA app: the runtime, LiveView and SSH
+      # surfaces it mounts on.
+      runtime_dep(:raxol, "~> 2.8", "."),
       # Floor: below 3.1.2, `Decimal.round/3` allocates in proportion to
       # `places` (CVE-2026-97853).
       {:decimal, "~> 3.1 and >= 3.1.2"},
+      # The daily cap resets at midnight America/New_York; Elixir ships no
+      # time zone database. Passed explicitly, never set as the VM default.
+      {:tz, "~> 0.28.4"},
       # The Robinhood MCP endpoint is remote: `Raxol.MCP.Client.Transport.Http`
       # compiles only with mint, and the OAuth discovery, registration and
       # token calls default to Req. Both are optional upstream.
@@ -48,6 +54,10 @@ defmodule RaxolBroker.MixProject do
       # which compiles only with plug (optional upstream). Floor: CVE-2026-120287
       # (multipart framing not charged to :length), fixed in 1.20.4.
       {:plug, "~> 1.20 and >= 1.20.4"},
+      # Require the fix for live_session hook bypass EEF-CVE-2026-126334.
+      {:phoenix_live_view, "~> 1.2.14"},
+      # Phoenix 1.8.17 fixes broadcast/Presence DoS advisories published 2026-11-21.
+      {:phoenix, "~> 1.8.17"},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
@@ -88,7 +98,8 @@ defmodule RaxolBroker.MixProject do
   end
 
   defp description do
-    "Fail-closed brokerage policy, encrypted Robinhood credentials and a read-only MCP session."
+    "Guarded Robinhood order execution for Raxol: fail-closed policy, mandatory review, " <>
+      "explicit arming, a hash-chained journal and a kill switch."
   end
 
   defp package do

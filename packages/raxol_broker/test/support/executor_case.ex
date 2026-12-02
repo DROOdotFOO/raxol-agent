@@ -20,7 +20,7 @@ defmodule Raxol.Broker.Test.ExecutorCase do
 
   @t0 ~U[2026-10-02 14:30:00.000000Z]
   @day ~U[2026-10-02 00:00:00.000000Z]
-  @account "ACC-1"
+  @account "FAKE-0001"
 
   defmodule EvilRegistry do
     @moduledoc false
@@ -57,9 +57,12 @@ defmodule Raxol.Broker.Test.ExecutorCase do
     name = :"broker_exec_journal_#{System.unique_integer([:positive])}"
     journal_opts = [name: name, path: path, clock: fn -> @t0 end]
     start_journal!(journal_opts)
+    :ok = Raxol.Broker.Test.Broker.arm!(name)
 
     {:ok, journal: name, journal_opts: journal_opts, path: path, server: Fake.start()}
   end
+
+  def sent(server), do: Enum.reject(Fake.calls(server), &match?({"get_" <> _, _}, &1))
 
   @doc "The fixed clock every journal and executor here runs on."
   @spec t0() :: DateTime.t()
@@ -116,6 +119,11 @@ defmodule Raxol.Broker.Test.ExecutorCase do
       )
 
     :ok = Executor.await_port(executor, 5_000)
+
+    Raxol.Broker.Test.Broker.bind_fixture_arm!(
+      Keyword.fetch!(executor_opts(ctx, extra), :journal)
+    )
+
     executor
   end
 

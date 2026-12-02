@@ -9,11 +9,72 @@ defmodule Raxol.Broker.Response do
 
   @doc "The body of a tool result, or `{:error, reason}`."
   @spec body({:ok, map()} | {:error, term()}) :: {:ok, map() | list()} | {:error, term()}
-  def body({:ok, %{is_error: false, content: content}}) when is_list(content) do
+  def body(result) do
+    with {:ok, decoded} <- decoded(result), do: {:ok, unwrap(decoded)}
+  end
+
+  @next_keys ["next", "next_cursor", "cursor"]
+
+  @doc """
+  One page of a cursored listing: `{:ok, items, next}`, with `items` the
+  list under the first of `keys` the body holds and `next` the cursor for
+  the following page (`nil` on the last). The cursor is read from the body
+  or from Robinhood's envelope around it, so unwrapping never hides one.
+  A body holding none of `keys` as a list is `{:error, :unreadable_listing}`:
+  a listing that cannot be read is never taken for an empty one.
+  """
+  @spec page({:ok, map()} | {:error, term()}, [String.t()]) ::
+          {:ok, list(), String.t() | nil} | {:error, term()}
+  def page(result, keys) do
+    case page_partial(result, keys) do
+      {:error, _items, reason} -> {:error, reason}
+      other -> other
+    end
+  end
+
+  @doc "Retain decoded rows if only cursor validation fails."
+  @spec page_partial({:ok, map()} | {:error, term()}, [String.t()]) ::
+          {:ok, list(), String.t() | nil} | {:error, term()} | {:error, list(), term()}
+  def page_partial(result, keys) do
+    with {:ok, decoded} <- decoded(result),
+         body = unwrap(decoded),
+         {:ok, items} <- listed(body, keys) do
+      case cursor(Enum.uniq([body, decoded])) do
+        {:ok, next} -> {:ok, items, next}
+        {:error, reason} -> {:error, items, reason}
+      end
+    end
+  end
+
+  defp listed(body, _keys) when is_list(body), do: {:ok, body}
+
+  defp listed(body, keys) when is_map(body) do
+    case body |> Map.take(keys) |> Map.values() |> Enum.uniq() do
+      [items] when is_list(items) -> {:ok, items}
+      _ -> {:error, :unreadable_listing}
+    end
+  end
+
+  defp cursor(layers) do
+    values =
+      for layer <- layers,
+          is_map(layer),
+          key <- @next_keys,
+          Map.has_key?(layer, key),
+          do: Map.fetch!(layer, key)
+
+    case values |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [] -> {:ok, nil}
+      [next] when is_binary(next) and next != "" -> {:ok, next}
+      _ -> {:error, :unreadable_cursor}
+    end
+  end
+
+  defp decoded({:ok, %{is_error: false, content: content}}) when is_list(content) do
     Enum.find_value(content, {:error, :unreadable_response}, fn
       %{"type" => "text", "text" => text} when is_binary(text) ->
         case Jason.decode(text) do
-          {:ok, %{} = decoded} -> {:ok, unwrap(decoded)}
+          {:ok, %{} = decoded} -> {:ok, decoded}
           _ -> nil
         end
 
@@ -22,9 +83,9 @@ defmodule Raxol.Broker.Response do
     end)
   end
 
-  def body({:ok, %{is_error: true}}), do: {:error, :tool_error}
-  def body({:ok, _other}), do: {:error, :unreadable_response}
-  def body({:error, reason}), do: {:error, reason}
+  defp decoded({:ok, %{is_error: true}}), do: {:error, :tool_error}
+  defp decoded({:ok, _other}), do: {:error, :unreadable_response}
+  defp decoded({:error, reason}), do: {:error, reason}
 
   @doc """
   The list under the first of `keys` present in `body`, or `body` itself

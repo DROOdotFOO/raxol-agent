@@ -5,8 +5,7 @@ defmodule Raxol.Broker.MCP.Client.Refresh do
   # timing of the next proactive refresh.
 
   alias Raxol.Agent.Auth.Credential
-  alias Raxol.Agent.Auth.Robinhood
-  alias Raxol.Broker.CredentialStore
+  alias Raxol.Broker.{CredentialStore, Session}
   alias Raxol.Broker.MCP.Client.{Backoff, State}
 
   @type result ::
@@ -25,14 +24,8 @@ defmodule Raxol.Broker.MCP.Client.Refresh do
   def work(%State{unpersisted: %Credential{} = pending, config: config}),
     do: fn -> persist(pending, config.store) end
 
-  def work(%State{credential: credential, config: config}) do
-    fn ->
-      case Robinhood.refresh(credential, config.auth) do
-        {:ok, rotated} -> persist(rotated, config.store)
-        {:error, reason} -> {:error, reason}
-      end
-    end
-  end
+  def work(%State{credential: credential, config: config}),
+    do: fn -> Session.refresh(credential, config.store, config.auth) end
 
   defp persist(credential, store_opts) do
     case CredentialStore.put(credential, store_opts) do

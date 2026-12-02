@@ -10,13 +10,16 @@ defmodule Raxol.Broker.Policy.Context do
     * `portfolio_value` -- current total account value in USD.
     * `start_of_day_value` -- account value at the start of the exchange day.
     * `day_pnl` -- today's realized plus unrealized P&L in USD (losses negative).
-    * `positions` -- `%{symbol => market value in USD}`.
+    * `positions` -- `%{symbol => market value in USD}`, or `nil` when they
+      could not be read (rules that need them deny).
     * `quotes` -- `%{symbol => last price in USD}`, used to price market orders
       given in shares.
     * `today_notional` -- USD notional already ordered today, both sides.
     * `orders_last_minute` -- orders placed in the trailing 60 seconds.
-    * `market_session` -- `:regular`, `:extended`, or `:closed`. Holidays and
-      half days make this a data question, so the context builder answers it.
+    * `market_session` -- `:regular`, `:extended`, or `:closed`.
+    * `trading_day` -- whether the executor's New York date is a trading day;
+      `false` denies new orders even when after-hours market orders are enabled.
+      `nil` preserves pre-calendar contexts and journal replay behavior.
     * `review_warnings` -- warnings returned by the order's `review_*` call;
       empty before review.
   """
@@ -28,11 +31,12 @@ defmodule Raxol.Broker.Policy.Context do
           portfolio_value: Decimal.t() | nil,
           start_of_day_value: Decimal.t() | nil,
           day_pnl: Decimal.t() | nil,
-          positions: %{optional(String.t()) => Decimal.t()},
+          positions: %{optional(String.t()) => Decimal.t()} | nil,
           quotes: %{optional(String.t()) => Decimal.t()},
           today_notional: Decimal.t() | nil,
           orders_last_minute: non_neg_integer() | nil,
           market_session: :regular | :extended | :closed | nil,
+          trading_day: boolean() | nil,
           review_warnings: [term()]
         }
 
@@ -45,6 +49,7 @@ defmodule Raxol.Broker.Policy.Context do
             today_notional: nil,
             orders_last_minute: nil,
             market_session: nil,
+            trading_day: nil,
             review_warnings: []
 
   @fields [
@@ -57,6 +62,7 @@ defmodule Raxol.Broker.Policy.Context do
     :today_notional,
     :orders_last_minute,
     :market_session,
+    :trading_day,
     :review_warnings
   ]
   @decimal_fields [:portfolio_value, :start_of_day_value, :day_pnl, :today_notional]
@@ -66,10 +72,12 @@ defmodule Raxol.Broker.Policy.Context do
 
   Accepts any term and never raises or dispatches a protocol on it. Every
   field passes `Raxol.Broker.Plain`, then a shape check: `policy` is `nil` or
-  a list, the money fields are `nil` or decimals, `positions` and `quotes` are
-  plain maps of string to decimal, `orders_last_minute` is `nil` or a
+  a list, the money fields are `nil` or decimals, `positions` is `nil` or a
+  plain map of string to decimal, `quotes` is a plain map of string to
+  decimal, `orders_last_minute` is `nil` or a
   non-negative integer, `market_session` is `nil`, `:regular`, `:extended` or
-  `:closed`, and `review_warnings` is a list. Errors never echo the value.
+  `:closed`, `trading_day` is `nil` or a boolean, and `review_warnings` is a
+  list. Errors never echo the value.
   """
   @spec normalize(term()) ::
           {:ok, t()}
@@ -95,10 +103,12 @@ defmodule Raxol.Broker.Policy.Context do
 
   defp shape?(:policy, value), do: is_nil(value) or is_list(value)
   defp shape?(field, value) when field in @decimal_fields, do: is_nil(value) or decimal?(value)
+  defp shape?(:positions, nil), do: true
   defp shape?(field, value) when field in [:positions, :quotes], do: price_map?(value)
   defp shape?(:orders_last_minute, nil), do: true
   defp shape?(:orders_last_minute, value), do: is_integer(value) and value >= 0
   defp shape?(:market_session, value), do: value in [nil, :regular, :extended, :closed]
+  defp shape?(:trading_day, value), do: value in [nil, true, false]
   defp shape?(:review_warnings, value), do: is_list(value)
 
   defp decimal?(%{__struct__: Decimal}), do: true

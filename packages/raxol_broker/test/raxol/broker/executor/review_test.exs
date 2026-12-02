@@ -43,6 +43,39 @@ defmodule Raxol.Broker.Executor.ReviewTest do
              Review.run(ctx.port, Catalog.static(), ctx.intent, "ACC-1", 5_000)
   end
 
+  for side <- [:buy, :sell] do
+    @side side
+    test "#{side} reviews explicitly pin GFD and regular hours", ctx do
+      {:ok, intent} =
+        Intent.limit(@side, "AAPL", Decimal.new("2"), Decimal.new("125"), provenance: :strategy)
+
+      assert {:ok, _response, []} =
+               Review.run(ctx.port, Catalog.static(), intent, "ACC-1", 5_000)
+
+      assert [{"review_equity_order", args}] = Fake.calls(ctx.server)
+
+      assert args == %{
+               "account_number" => "ACC-1",
+               "symbol" => "AAPL",
+               "side" => Atom.to_string(@side),
+               "type" => "limit",
+               "quantity" => "2",
+               "limit_price" => "125",
+               "time_in_force" => "gfd",
+               "market_hours" => "regular_hours"
+             }
+    end
+  end
+
+  test "cancel and decline reviews still send no tool call", ctx do
+    for kind <- [:cancel, :decline] do
+      assert {:ok, %{"tool" => nil}, []} =
+               Review.run(ctx.port, Catalog.static(), %{ctx.intent | kind: kind}, "ACC-1", 5_000)
+    end
+
+    assert Fake.calls(ctx.server) == []
+  end
+
   test "alerts become warnings", ctx do
     Fake.warnings(ctx.server, ["pattern day trader"])
 
@@ -152,13 +185,31 @@ defmodule Raxol.Broker.Executor.ReviewTest do
     end
 
     # Robinhood's own response, from an account with trade approvals on. The
-    # flag sits under "data". Its alerts are "order_checks", which this reader
-    # does not know, so the review asks a person.
+    # flag sits under "data", and its empty "order_checks" means no alerts.
     answer(ctx.server, recorded_result())
-    assert {:ok, response, [@unreadable]} = run.()
+    assert {:ok, response, []} = run.()
     assert Review.customer_approval_required?(response)
 
     refute Review.customer_approval_required?(%{"tool" => nil, "note" => "cancel"})
+  end
+
+  test "every order check is a warning, an unknown shape included", ctx do
+    run = fn -> Review.run(ctx.port, Catalog.static(), ctx.intent, "ACC-1", 5_000) end
+    envelope = fn checks -> %{"data" => %{"order_checks" => checks}, "guide" => "..."} end
+
+    for {checks, expected} <- [
+          {%{}, []},
+          {%{"buying_power" => %{"message" => "Not enough buying power"}},
+           ["buying_power: Not enough buying power"]},
+          {%{"pdt" => "Pattern day trader", "halt" => %{"severity" => "high"}},
+           ["order check halt", "pdt: Pattern day trader"]},
+          {["listed"], ["listed"]},
+          {nil, [@unreadable]},
+          {"text", [@unreadable]}
+        ] do
+      answer(ctx.server, %{"content" => [text(envelope.(checks))], "isError" => false})
+      assert {:ok, _response, ^expected} = run.(), inspect(checks)
+    end
   end
 
   test "equity?/1 covers the equity kinds and nothing else", ctx do
