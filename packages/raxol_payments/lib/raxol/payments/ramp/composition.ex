@@ -14,6 +14,8 @@ defmodule Raxol.Payments.Ramp.Composition do
   alias Raxol.Payments.Ramp.{Coherence, Onramp}
   alias Raxol.Payments.Ramp.Peer.OnrampReads
 
+  alias Raxol.Payments.Xochi.SettlementState
+
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @fields ~w(from_chain_id to_chain_id from_token to_token settlement recipient_address recipient_meta_address min_to_amount slippage_bps)a
 
@@ -369,22 +371,23 @@ defmodule Raxol.Payments.Ramp.Composition do
         idempotency_key: route_key(id, record.xochi.attempt)
       })
 
-    clean = put_route_budget(clean, record.xochi[:budget])
+    clean = put_route_budget(clean, record.xochi[:budget], id)
 
     if action == :approve,
       do: execute_route(record, clean, context),
       else: poll_route(record, clean, context)
   end
 
-  defp put_route_budget(clean, {_, identity}) do
+  defp put_route_budget(clean, {_, identity}, id) do
     Map.merge(clean, %{
       composition_attempt_ref: clean.idempotency_key,
+      composition_id: id,
       composition_budget_id: identity,
       ledger_identity: identity
     })
   end
 
-  defp put_route_budget(clean, _), do: clean
+  defp put_route_budget(clean, _, _), do: clean
 
   defp peer_context(context), do: Map.put(context.peer_context, :checkpoint, context.checkpoint)
 
@@ -460,7 +463,8 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp apply_result(record, :xochi, {:ok, %{intent_id: operation} = receipt}) do
-    delivered = record.xochi.state == :completed or spendable_delivery?(record, receipt)
+    observed = receipt[:delivery] || receipt
+    delivered = record.xochi.state == :completed or spendable_delivery?(record, observed)
     finished = receipt[:terminal] == true and Map.has_key?(record.xochi, :budget)
     state = route_state(delivered, finished, receipt[:reconciling])
 
@@ -474,7 +478,8 @@ defmodule Raxol.Payments.Ramp.Composition do
         :terminal
       ])
 
-    xochi = Map.merge(record.xochi, %{operation: operation, state: state, receipt: facts})
+    delivery = established_delivery(record, observed)
+    xochi = route_receipt(record.xochi, operation, state, facts, delivery)
     put_in(record.xochi, put_accounting(xochi, delivered and not finished))
   end
 
@@ -482,7 +487,8 @@ defmodule Raxol.Payments.Ramp.Composition do
     delivered = record.xochi.state == :completed
     state = if delivered, do: :completed, else: :failed
     receipt = %{intent_id: operation, failure_code: reason}
-    xochi = %{record.xochi | operation: operation, state: state, receipt: receipt}
+    delivery = established_delivery(record, %{})
+    xochi = route_receipt(record.xochi, operation, state, receipt, delivery)
     put_in(record.xochi, put_accounting(xochi, false))
   end
 
@@ -493,6 +499,29 @@ defmodule Raxol.Payments.Ramp.Composition do
        do: record
 
   defp apply_result(record, leg, _), do: put_in(record[leg].state, :in_doubt)
+
+  defp established_delivery(%{xochi: %{delivery: delivery}}, _), do: delivery
+
+  defp established_delivery(%{xochi: %{state: :completed, receipt: receipt}} = record, observed) do
+    legacy = Map.put(receipt || %{}, :legs_withheld, false)
+    delivery_facts(record, legacy) || delivery_facts(record, observed)
+  end
+
+  defp established_delivery(record, observed), do: delivery_facts(record, observed)
+
+  defp delivery_facts(record, receipt) do
+    if Map.has_key?(record.xochi, :budget) and spendable_delivery?(record, receipt) do
+      receipt |> Map.put_new(:legs_withheld, false) |> SettlementState.delivery_facts()
+    end
+  end
+
+  defp route_receipt(xochi, operation, state, receipt, nil),
+    do: %{xochi | operation: operation, state: state, receipt: receipt}
+
+  defp route_receipt(xochi, operation, state, receipt, delivery) do
+    updated = route_receipt(xochi, operation, state, Map.merge(receipt, delivery), nil)
+    Map.put(updated, :delivery, delivery)
+  end
 
   defp spendable_delivery?(record, receipt) do
     confirmed = receipt[:settlement_confirmed] == true and receipt[:legs_withheld] != true
