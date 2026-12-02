@@ -108,9 +108,10 @@ defmodule Raxol.Payments.Xochi.SettlementState do
     }
 
     record = if opts[:retain], do: Map.delete(record, :expires_at), else: record
-    Checkpoint.put(store, terminal_key(base_url, principal, intent_id), record)
 
-    ReadTokenStore.delete(store, base_url, principal, intent_id)
+    with :ok <- Checkpoint.put(store, terminal_key(base_url, principal, intent_id), record) do
+      ReadTokenStore.delete(store, base_url, principal, intent_id)
+    end
   end
 
   @spec terminal(Checkpoint.store() | nil, String.t(), String.t() | nil, String.t(), integer()) ::
