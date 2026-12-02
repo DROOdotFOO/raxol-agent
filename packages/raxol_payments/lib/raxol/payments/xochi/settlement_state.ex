@@ -164,10 +164,13 @@ defmodule Raxol.Payments.Xochi.SettlementState do
 
     is_integer(observed[:settlement_chain_id]) and
       observed.settlement_chain_id == route[:to_chain_id] and
-      type in ["public", "stealth", "shielded"] and route[:settlement] in [nil, type]
+      type in ["public", "stealth", "shielded"] and type == effective_settlement(route)
   end
 
   def spendable_delivery?(_, _), do: false
+
+  @doc false
+  def effective_settlement(route), do: Map.get(route, :settlement, "stealth")
 
   @spec sweep(Checkpoint.store() | nil, integer()) :: :ok
   def sweep(store, now), do: Checkpoint.sweep_expired(store, now)

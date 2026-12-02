@@ -130,11 +130,9 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
       ctx = Map.put(ctx, :delivery_key, key)
       ctx = Map.put(ctx, :delivery_route, delivery_route(ctx, id))
 
-      with :ok <- restore_parent_delivery(ctx, id) do
-        params
-        |> poll_or_replay(ctx, config, principal, owner, id)
-        |> with_delivery(ctx, id)
-      end
+      params
+      |> poll_or_replay(ctx, config, principal, owner, id)
+      |> with_delivery(ctx, id)
     end)
   end
 
@@ -149,7 +147,8 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
           else: poll_provider(params, context, config, principal, owner, intent_id)
 
       {:ok, terminal} ->
-        replay_terminal(context, principal, intent_id, terminal)
+        with :ok <- refresh_legacy_delivery(params, context, config, principal, intent_id),
+             do: replay_terminal(context, principal, intent_id, terminal)
 
       :error ->
         poll_provider(params, context, config, principal, owner, intent_id)
@@ -163,17 +162,31 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     handle_result(result, context, principal, owner, intent_id, budget)
   end
 
-  defp restore_parent_delivery(ctx, id) do
-    case composition_leg(ctx, id) do
-      {:ok, %{state: :completed, operation: ^id} = leg, _route} ->
-        # Older parents already exposed the verified receipt without a child
-        # delivery checkpoint. Only restore it from the exact durable parent.
-        facts = leg[:delivery] || Map.put(leg.receipt || %{}, :legs_withheld, false)
-        remember_delivery(ctx, SettlementState.delivery_facts(facts))
+  defp refresh_legacy_delivery(params, %{delivery_key: _} = ctx, config, principal, id) do
+    with :error <- read_delivery(ctx),
+         {:ok, %{state: :completed, operation: ^id}, _} <- composition_leg(ctx, id) do
+      opts = poll_opts(params, ctx, principal, id)
 
-      _ ->
-        :ok
+      case Xochi.poll_status_timed(config, id, opts) do
+        {:ok, %IntentStatus{intent_id: ^id, status: :completed} = observed, _} ->
+          remember_status_delivery(ctx, observed)
+
+        {:error, {:timeout, %IntentStatus{intent_id: ^id} = observed}} ->
+          remember_status_delivery(ctx, observed)
+
+        _ ->
+          :ok
+      end
+    else
+      _ -> :ok
     end
+  end
+
+  defp refresh_legacy_delivery(_, _, _, _, _), do: :ok
+
+  defp remember_status_delivery(ctx, observed) do
+    facts = observed |> summary(0, 0) |> SettlementState.delivery_facts()
+    remember_delivery(ctx, facts)
   end
 
   defp composition_leg(
@@ -211,13 +224,13 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
   defp remember_delivery(_, nil), do: :ok
 
   defp remember_delivery(%{delivery_key: key, checkpoint: store, delivery_route: route}, observed) do
-    observation = %{observation: observed}
+    observation = %{proven_observation: observed}
 
     case Checkpoint.fetch(store, key) do
       :error ->
         Checkpoint.put_new(store, key, observation)
 
-      {:ok, %{observation: established}} ->
+      {:ok, %{proven_observation: established}} ->
         if SettlementState.spendable_delivery?(observed, route) and
              not SettlementState.spendable_delivery?(established, route),
            do: Checkpoint.put(store, key, observation),
@@ -236,7 +249,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp read_delivery(ctx) do
     case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
-      {:ok, %{observation: facts}} -> {:ok, facts}
+      {:ok, %{proven_observation: facts}} -> {:ok, facts}
       _ -> :error
     end
   end
@@ -265,14 +278,17 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          _
        ) do
     case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
-      {:ok, %{observation: facts}} ->
+      {:ok, %{proven_observation: facts}} ->
         {:error, %{failure | detail: {:composition_terminal, status, facts}}}
 
       {:ok, legacy} ->
-        if SettlementState.spendable_delivery?(legacy, ctx.delivery_route),
-          do:
-            {:error, %{failure | detail: {:composition_terminal, status, :unverified_delivery}}},
-          else: {:error, failure}
+        if SettlementState.spendable_delivery?(
+             Map.get(legacy, :observation, legacy),
+             ctx.delivery_route
+           ),
+           do:
+             {:error, %{failure | detail: {:composition_terminal, status, :unverified_delivery}}},
+           else: {:error, failure}
 
       :error ->
         {:error, failure}

@@ -148,7 +148,10 @@ defmodule Raxol.Payments.Ramp.Composition do
   defp retryable_route?(_), do: false
 
   defp bookkeeping?(record, :xochi, _),
-    do: Map.has_key?(record.xochi, :budget) and Map.get(record.xochi, :accounting_pending, true)
+    do:
+      Map.has_key?(record.xochi, :budget) and
+        (Map.get(record.xochi, :accounting_pending, true) or
+           (record.peer.state == :ready and record.xochi[:delivery_verified] != true))
 
   defp bookkeeping?(record, :peer, context),
     do:
@@ -468,7 +471,7 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp apply_result(record, :xochi, {:ok, %{intent_id: operation} = receipt}) do
-    observed = receipt[:delivery] || receipt
+    observed = observed_delivery(record, receipt)
     delivered = record.xochi.state == :completed or spendable_delivery?(record, observed)
     finished = receipt[:terminal] == true and Map.has_key?(record.xochi, :budget)
     state = route_state(delivered, finished, receipt[:reconciling])
@@ -514,12 +517,11 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp apply_result(record, leg, _), do: put_in(record[leg].state, :in_doubt)
 
-  defp established_delivery(%{xochi: %{delivery: delivery}}, _), do: delivery
+  defp observed_delivery(%{xochi: %{budget: _}}, receipt), do: receipt[:delivery] || %{}
+  defp observed_delivery(_, receipt), do: receipt
 
-  defp established_delivery(%{xochi: %{state: :completed, receipt: receipt}} = record, observed) do
-    legacy = Map.put(receipt || %{}, :legs_withheld, false)
-    delivery_facts(record, legacy) || delivery_facts(record, observed)
-  end
+  defp established_delivery(%{xochi: %{delivery_verified: true, delivery: delivery}}, _),
+    do: delivery
 
   defp established_delivery(record, observed), do: delivery_facts(record, observed)
 
@@ -534,7 +536,7 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp route_receipt(xochi, operation, state, receipt, delivery) do
     updated = route_receipt(xochi, operation, state, Map.merge(receipt, delivery), nil)
-    Map.put(updated, :delivery, delivery)
+    Map.merge(updated, %{delivery: delivery, delivery_verified: true})
   end
 
   defp spendable_delivery?(%{xochi: %{budget: _}, plan: %{route: route}}, receipt),
@@ -575,7 +577,15 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp eligible?(%{plan: %{direction: "onramp"}}, :peer), do: true
   defp eligible?(%{plan: %{direction: "offramp"}}, :xochi), do: true
-  defp eligible?(record, :peer), do: record.xochi.state == :completed
+
+  defp eligible?(record, :peer) do
+    route = record.xochi
+    built_in = route[:checkpointed_child] == true or Map.has_key?(route, :budget)
+
+    route.state == :completed and
+      (not built_in or record.peer.state != :ready or route[:delivery_verified] == true)
+  end
+
   defp eligible?(record, :xochi), do: record.peer.state == :completed
 
   defp valid?(plan) do
@@ -657,7 +667,8 @@ defmodule Raxol.Payments.Ramp.Composition do
   defp history(record, key),
     do: Enum.map(Map.get(record, key, []), &public_leg/1)
 
-  defp public_leg(leg), do: Map.drop(leg, [:checkpointed_child, :budget, :review])
+  defp public_leg(leg),
+    do: Map.drop(leg, [:checkpointed_child, :budget, :review, :delivery_verified])
 
   defp bound?(plan, context) do
     preview = context.peer_context.preview
@@ -745,7 +756,9 @@ defmodule Raxol.Payments.Ramp.Composition do
           Map.drop(%{record.xochi | attempt: record.xochi.attempt + 1, operation: nil}, [
             :budget,
             :delivered,
-            :accounting_pending
+            :accounting_pending,
+            :delivery,
+            :delivery_verified
           ])
     }
 

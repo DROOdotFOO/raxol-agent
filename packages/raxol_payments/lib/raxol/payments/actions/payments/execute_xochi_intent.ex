@@ -128,7 +128,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   alias Raxol.Payments.{Assets, Checkpoint, Failure, Router}
   alias Raxol.Payments.Deployment
   alias Raxol.Payments.Protocols.Xochi
-  alias Raxol.Payments.Xochi.{Client, Stealth, SwapAnnouncer}
+  alias Raxol.Payments.Xochi.{Client, SettlementState, Stealth, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.QuoteRequest
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, Failure.t()}
@@ -394,7 +394,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     end
   end
 
-  defp settlement(params), do: Map.get(params, :settlement, "stealth")
+  defp settlement(params), do: SettlementState.effective_settlement(params)
 
   # Riddler rejects a stealth quote without the recipient's compressed spending
   # and viewing keys (from their ERC-6538 meta-address) and derives the stealth
