@@ -125,11 +125,15 @@ Three layers of limits in `SpendingPolicy`:
 
 - **Per-request**: max amount for a single transaction
 - **Per-session**: rolling total within one agent session
-- **Lifetime**: hard cap across all sessions
+- **Lifetime**: cap across all sessions represented in the ledger's retained history
 
 Every cap is a human amount of the policy's `currency` (`SpendingPolicy.unit/1`): with the default `"USDC"`, `Decimal.new("1.00")` is one US dollar. AutoPay and `SpendGate` convert every payment into that unit before it is checked, reserved or signed; `SpendingHook` does not convert, so a `Pay` directive's `amount` must already be in that unit. AutoPay prices an x402 challenge only for USDC, and an MPP challenge from its currency (ISO 4217 minor units for USD, EUR and CHF, registered decimals for a stablecoin); a challenge in any other unit is refused. `SpendGate` (Xochi intents, Relay transfers, `payment_transfer`, ACP buys) counts a stablecoin pegged to the unit at par and, under a USD policy, converts any other token (WETH, RAXOL) at its USD price from the context's `:price_fn` or the configured `price_source:` (`Raxol.Payments.Prices`; CoinGecko and static prices expire after 300 seconds by default). It refuses the spend as `{:unpriced_asset, detail}` before anything is signed when there is no price source, no fresh positive price, or the source fails. No spend cap reads an FX rate yet, so a stablecoin pegged to another currency is refused (EURC, EURe and ZCHF under a USD policy, USDC under a EUR policy), and under a non-USD policy every token not pegged to it is refused. So x402, MPP, Xochi and Relay payments add up against the same session and lifetime caps.
 
-The `Ledger` is an ETS-backed GenServer that tracks cumulative spend. `SpendingHook` implements the `CommandHook` behaviour from raxol_agent. It runs before every command and can deny execution if limits would be exceeded.
+The `Ledger` tracks cumulative spend in ETS and offers a local durable journal.
+The default in-memory ledger loses history when its process or VM restarts.
+Production Peer spending requires a [provisioned and pinned ledger journal](../../packages/raxol_payments/README.md#durable-peer-spending-limits).
+`SpendingHook` implements the `CommandHook` behaviour from raxol_agent. It runs
+before every command and can deny execution if limits would be exceeded.
 
 Both spend paths reserve atomically before signing: the `SpendGate` choke point (payment Actions) and `SpendingHook` (Pay directives) call `Ledger.try_spend`, which checks the caps and records in one step, and refund via `Ledger.release` when execution then fails, so two commands cannot both pass a check before either records. A non-positive or non-finite amount is rejected up front (it can never lower the running total). A missing policy leaves the gate permissive in development, but a deployed release fails closed: `require_policy` defaults to true in production (a deployed OTP release, detected by `Raxol.Payments.Deployment` via `RELEASE_NAME`) and false in development and tests, so a production `SpendGate` with no `SpendingPolicy` rejects the spend rather than allowing unlimited spend. Set the context flag or `config :raxol_payments, :require_policy` to override.
 

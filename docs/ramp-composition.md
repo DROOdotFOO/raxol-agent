@@ -31,6 +31,10 @@ strict allowlist selects Xochi dependencies; Peer context is never merged in.
 Atomic values are converted exactly with Decimal for the existing action's
 human-decimal input. Signing, quote binding, spending limits, delivery floors,
 and read-token ownership remain enforced by the existing actions.
+Use stable agent identities and the [payments package's durable ledger
+setup](../packages/raxol_payments/README.md#durable-peer-spending-limits) in
+production. Both built-in legs reserve against the original ledger before
+their first wallet or provider handoff. A new review requires new consent.
 
 Call `Composition.advance(id, leg, action, context)` with `:peer` or `:xochi`
 and `:approve`, `:resume`, or `:status`. Each first dispatch requires separate
@@ -52,8 +56,13 @@ requires another call and approval.
 
 An in-doubt Xochi leg only polls its original intent, recovering a lost public
 reference from its existing dispatch checkpoint if necessary. A clean execute
-failure with no dispatch checkpoint, confirmed refund, or confirmed expiry
-allows a new `:approve`, with a new attempt key, fresh quote and separate consent.
+failure, confirmed refund, or authoritative non-acceptance after the signed
+deadline allows a new `:approve` after the original attempt's reservation is
+accounted for. The new attempt has a fresh key, quote and consent. The
+built-in path retains owner, dispatch, and available read evidence through
+ordinary checkpoint sweeps. If the provider accepted a request whose response
+was lost before its read token was recorded, recovery depends on the
+provider's available owner view.
 Previous attempts remain in `xochi_history`. If Xochi confirmation was
 interrupted before the child call, a new approval can request fresh consent
 immediately. For an interrupted built-in handoff, use
@@ -61,11 +70,22 @@ immediately. For an interrupted built-in handoff, use
 state. When it proves no dispatch was possible, the leg returns to `:ready`.
 Ambiguous failures stay in doubt.
 Peer resume delegates to its existing recovery API without repeating Xochi.
+For onramp, explicit Peer `:status` clears an indexed debit when it proves
+that the widget never started. It returns the leg to `:ready` for the same
+unexpired approval. On expiry, it reports `:replacement_required`. Obtain
+a fresh preview for the same wallet and planned USDC amount, update
+`peer_context` and `peer_approval`, call `retry_peer/3` with the new operation,
+then separately approve the replacement. Completed sibling legs and the
+previous Peer attempt remain in the composition.
 If a maker operation proves its deposit was never submitted, a renewed quote
 can retain the same operation. Put the fresh preview in `peer_context`, then
 set `peer_context.action_ref` to `"recover_peer"` and include the new
 `quote_id`, current revision, fresh idempotency key and `approved: true` in
 `peer_context.command` for a separately approved `:resume`.
+If registration was interrupted before the first wallet handoff, first run
+explicit Peer `:status` to restore `:ready`. Renew the same operation, update
+`peer_context.preview` and `peer_approval`, then call `:approve` with
+revision `"0"`, a fresh idempotency key and `approved: true`.
 After confirmed terminal Peer failure, obtain a fresh preview/public reference
 for the same amount and wallet, update `peer_context` and `peer_approval`, call
 `Composition.retry_peer(id, new_operation, context)`, then separately approve

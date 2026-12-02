@@ -88,10 +88,44 @@ Onramp recovery binds the finalized signal to the approved quote and a
 five-minute approval window. The trusted runtime supplies the same private,
 principal-scoped checkpoint store for preview, approval, and recovery. The
 public actions expose the quote summary and the user wallet owns all signatures.
-Approval also requires a spending `:policy`, `:ledger` and stable `:agent_id`
-for per-request, session and lifetime limits. Keep the same ledger principal
-when restarting an interrupted caller. The bundled ETS ledger loses its
-accounting history when the ledger process or VM restarts.
+Approval requires a spending `:policy`, a `:ledger`, and the same stable
+`:agent_id` and authenticated `:user` on retries. The trusted `:on_confirm`
+callback asks for consent even below the policy threshold. Onramp checks the
+fiat amount as USD-equivalent USDC against the policy for the `peer` domain,
+so a domain allowlist must admit `peer`. The ledger reserves once before initial
+signaling. Session spend uses a rolling time window. Lifetime spend uses all
+restored history for the same agent.
+
+`Ramps.status/2` releases an indexed debit when the checkpoint proves the
+widget was never called. It returns `{:error, :approval_required}` while the
+same reviewed quote is current. Repeating the exact `Ramps.run/3` approval can
+reuse that consent. On expiry it returns `{:error, :quote_expired}` and closes
+the old approval. Obtain a fresh preview and operation, then request new
+consent. In a composition, use `Composition.retry_peer/3` to replace the leg
+after status reports `:replacement_required`. An uncertain widget call
+requires status reconciliation. Completion keeps the debit and retires its
+release reference.
+
+### Durable Peer spending limits
+
+Production Peer approvals and built-in composed Xochi spends require a
+provisioned ledger journal. Provision a new private directory with
+`Raxol.Payments.Ledger.provision(path, historical_debits)`. Use an empty list
+only for accounts with no earlier spend. Existing accounts require
+authoritative historical debit entries, including any unresolved spend
+conservatively carried forward. Reconcile ambiguous legacy debits before
+migration. Quotes and checkpoints cannot reconstruct an old unindexed debit.
+
+Pin the returned identity in application config as
+`config :raxol_payments, :peer_ledger_id, identity`. Start the supervised
+`Raxol.Payments.Ledger` with `journal: {path, identity}` and use the same path,
+identity and account keys after restart. The journal stores debits and indexed
+releases before acknowledging them. Missing, unreadable or mismatched history
+blocks production admission. Keep the journal on private persistent storage
+with a single VM writer and retain durable, principal-scoped checkpoints for
+active operations. Restore damaged or lost storage only from authoritative
+history. The default development ledger is in-memory and its totals last only
+as long as that ledger process.
 
 See the [Peer and Xochi composition guide](https://github.com/DROOdotFOO/raxol-agent/blob/main/docs/ramp-composition.md)
 for independent leg approvals and recovery.

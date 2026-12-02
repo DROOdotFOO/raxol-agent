@@ -19,7 +19,10 @@ The existing payment context must supply:
   boundary being protected. The in-memory ETS backend protects caller crashes;
   deployments needing VM-restart recovery must configure durable checkpoints.
 - `peer_cashout_policy`, `ledger` and `agent_id`: a dedicated Peer policy and the
-  existing atomic spending ledger. Reservations use the separate ledger account
+  atomic spending ledger. Use the same stable agent and authenticated wallet
+  for approval and status. Production requires the provisioned, pinned journal
+  described in the installed payments README under **Durable Peer spending
+  limits**. Reservations use the separate ledger account
   `{:peer_cashout, agent_id}`. Generic Xochi spending under `agent_id` neither
   consumes nor replenishes this class; a generic `policy` does not authorize
   cash-out. Withdrawals require separate wallet confirmation and freshly
