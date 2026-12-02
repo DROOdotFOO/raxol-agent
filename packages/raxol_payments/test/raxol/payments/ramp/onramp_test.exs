@@ -174,10 +174,12 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
         widget: fn _, _, _ -> flunk("expired quote must not dispatch") end
       })
 
-    assert {:error, :approval_required} =
+    assert {:error, :quote_expired} =
              Onramp.approve(preview.operation_id, preview.quote_id, command(), c)
 
-    assert :error = Checkpoint.fetch(c.checkpoint, "peer_onramp:" <> preview.operation_id)
+    assert {:ok, %{phase: :expired}} =
+             Checkpoint.fetch(c.checkpoint, "peer_onramp:" <> preview.operation_id)
+
     assert %{lifetime: total} = Ledger.get_totals(c.ledger, c.agent_id, c.policy)
     assert Decimal.equal?(total, 0)
   end

@@ -1,6 +1,6 @@
 defmodule Raxol.Payments.Ramp.PeerMakerTest do
   use ExUnit.Case, async: false
-  alias Raxol.Payments.{Checkpoint, Ledger, SpendingPolicy}
+  alias Raxol.Payments.{Checkpoint, Ledger, Ramps, SpendingPolicy}
   alias Raxol.Payments.Ramp
   alias Raxol.Payments.Ramp.Peer
   alias Raxol.Payments.Ramp.Peer.Mapping
@@ -260,6 +260,50 @@ defmodule Raxol.Payments.Ramp.PeerMakerTest do
     assert {:ok, _} = approve(c)
     assert length(Agent.get(fake, & &1.requests)) == 1
   end
+
+  test "production maker corrects a clean ledger admission refusal without replacing the operation",
+       %{context: context, fake: fake, tmp: tmp} do
+    path = Path.join(tmp, "budget")
+    {:ok, identity} = Ledger.provision(path, [])
+    configure_production(identity)
+    {:ok, durable} = Ledger.start_link(journal: {path, identity})
+    c = Map.put(context, :agent_id, "maker-agent")
+    op = c.preview.operation_id
+    approval = %{quote_id: c.preview.quote_id, command: command()}
+
+    assert {:error, :ledger_history_unavailable} = Ramps.run(op, approval, c)
+    assert :error = Checkpoint.fetch(c.checkpoint, "peer_maker:" <> op)
+    assert Agent.get(fake, & &1.requests) == []
+
+    fixed = %{c | ledger: durable}
+    assert {:requires_user, _, snapshot} = Ramps.run(op, approval, fixed)
+    assert snapshot.peer["state"] == "in_doubt"
+    assert length(Agent.get(fake, & &1.requests)) == 1
+
+    Agent.update(fake, &Map.put(&1, :facts, {:ok, %{state: :unsubmitted}}))
+    assert {:ok, other} = Ramps.status(op, c)
+    assert other.peer["state"] == "in_doubt"
+    assert {:ok, recovered} = Ramps.status(op, fixed)
+    assert recovered.peer["state"] == "action_required"
+
+    total =
+      Ledger.get_totals(durable, {:peer_cashout, "maker-agent"}, c.peer_cashout_policy).lifetime
+
+    assert Decimal.equal?(total, 0)
+    assert :ok = GenServer.stop(durable)
+  end
+
+  defp configure_production(identity) do
+    for {key, value} <- [deployment: :production, peer_ledger_id: identity] do
+      previous = Application.fetch_env(:raxol_payments, key)
+      Application.put_env(:raxol_payments, key, value)
+
+      on_exit(fn -> restore_env(key, previous) end)
+    end
+  end
+
+  defp restore_env(key, {:ok, original}), do: Application.put_env(:raxol_payments, key, original)
+  defp restore_env(key, :error), do: Application.delete_env(:raxol_payments, key)
 
   test "approval, expiry, wallet validation and spending policy fail closed", %{
     context: c,

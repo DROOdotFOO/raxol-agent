@@ -63,6 +63,13 @@ defmodule Raxol.Payments.Ledger do
     do: GenServer.call(server, {:forget_peer, agent_id, ref, expected})
 
   @doc false
+  def peer_identity(server, agent_id) do
+    GenServer.call(server, {:peer_identity, agent_id})
+  catch
+    _, _ -> {:error, :ledger_history_unavailable}
+  end
+
+  @doc false
   def peer_ready?(server, agent_id), do: GenServer.call(server, {:peer_ready, agent_id})
 
   @doc false
@@ -447,6 +454,15 @@ defmodule Raxol.Payments.Ledger do
     else
       {:reply, {:error, :ledger_history_unavailable}, state}
     end
+  end
+
+  def handle_manager_call({:peer_identity, agent_id}, _from, state) do
+    result =
+      if peer_continuous?(state, agent_id),
+        do: {:ok, state.identity},
+        else: {:error, :ledger_history_unavailable}
+
+    {:reply, result, state}
   end
 
   def handle_manager_call({:peer_ready, agent_id}, _from, state),

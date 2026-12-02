@@ -42,9 +42,33 @@ defmodule Raxol.Payments.Ramp.Onramp do
       case Checkpoint.fetch(context.checkpoint, key(operation)) do
         {:ok, %{phase: :pre_dispatch} = record} -> pre_dispatch_status(record, context)
         {:ok, record} -> status_record(record, context)
-        _ -> {:error, :operation_not_found}
+        :error -> expire_unstarted(operation, context)
       end
     end)
+  end
+
+  defp expire_unstarted(operation, context) do
+    with %Ramp.Preview{quote_id: quote} <- context[:preview],
+         {:ok, preview} <- reviewed_preview(operation, quote, context),
+         {:ok, principal} <- principal(context),
+         false <- unexpired?(preview, context) do
+      close_unstarted(preview, principal, context)
+    else
+      _ -> {:error, :operation_not_found}
+    end
+  end
+
+  defp close_unstarted(preview, principal, context) do
+    operation = preview.operation_id
+
+    with :ok <- Recovery.reserve(context, operation, "onramp"),
+         :ok <-
+           Checkpoint.put_new(context.checkpoint, key(operation), %{
+             phase: :expired,
+             principal: principal
+           }) do
+      {:error, :quote_expired}
+    end
   end
 
   defp status_record(%{phase: :expired} = record, context) do
@@ -211,28 +235,35 @@ defmodule Raxol.Payments.Ramp.Onramp do
   end
 
   defp begin(operation, quote, command, context) do
-    with {:ok, preview} <- valid_preview(operation, quote, context),
+    with {:ok, preview} <- reviewed_preview(operation, quote, context),
          true <- command[:expected_revision] == "0" and valid_command?(command),
          {:ok, principal} <- principal(context),
-         true <- Ledger.peer_ready?(context.ledger, context.agent_id),
+         :ok <- current_review(preview, principal, context),
+         {:ok, identity} <- Ledger.peer_identity(context.ledger, context.agent_id),
          :ok <- Recovery.reserve(context, operation, "onramp"),
          claim when claim in [:new, :replayed] <-
            Recovery.claim(context, operation, {:approve, quote}, command),
          :approve <- confirm(preview, context),
-         true <- unexpired?(preview, context) do
-      start_approved(operation, quote, command, preview, principal, context)
+         :ok <- current_review(preview, principal, context),
+         {:ok, ^identity} <- Ledger.peer_identity(context.ledger, context.agent_id) do
+      start_approved(operation, quote, command, preview, principal, identity, context)
     else
       :conflict -> {:error, :session_conflict}
+      {:error, :quote_expired} = error -> error
       _ -> {:error, :approval_required}
     end
   end
 
-  defp start_approved(operation, quote, command, preview, principal, context) do
+  defp current_review(preview, principal, context) do
+    if unexpired?(preview, context), do: :ok, else: close_unstarted(preview, principal, context)
+  end
+
+  defp start_approved(operation, quote, command, preview, principal, identity, context) do
     record = %{
       quote_id: quote,
       command: command,
       principal: principal,
-      budget_id: Ledger.identity(context.ledger),
+      budget_id: identity,
       preview_digest: OnrampReads.digest(preview),
       quote_expires_at: preview.expires_at,
       phase: :pre_dispatch,
@@ -344,6 +375,15 @@ defmodule Raxol.Payments.Ramp.Onramp do
   defp owned?(_, _), do: true
 
   defp valid_preview(operation, quote, context) do
+    with {:ok, preview} <- reviewed_preview(operation, quote, context),
+         true <- unexpired?(preview, context) do
+      {:ok, preview}
+    else
+      _ -> {:error, :invalid_preview}
+    end
+  end
+
+  defp reviewed_preview(operation, quote, context) do
     with true <- context[:interaction_ready] == true,
          %Ramp.Preview{} = preview <- context[:preview],
          {:ok, clean} <- Ramp.decode(Ramp.to_wire(preview)),
@@ -351,8 +391,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
          true <- clean.leg_order == ["peer"],
          true <- clean.pay["asset"]["kind"] == "fiat",
          true <- clean.pay["asset"]["currency"] == "USD",
-         true <- base_usdc?(clean.receive["asset"]),
-         true <- unexpired?(clean, context) do
+         true <- base_usdc?(clean.receive["asset"]) do
       {:ok, clean}
     else
       _ -> {:error, :invalid_preview}

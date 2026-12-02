@@ -21,7 +21,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   No runtime wallet keys or signatures are accepted by this API.
   """
   alias Raxol.Payments.Actions.SpendGate
-  alias Raxol.Payments.{Checkpoint, Ledger}
+  alias Raxol.Payments.{Checkpoint, Deployment, Ledger}
   alias Raxol.Payments.Ramp
   alias Raxol.Payments.Ramp.Peer.{LiveIO, Mapping}
   alias Raxol.Payments.Ramp.Recovery
@@ -62,9 +62,11 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
          true <- preview.quote_id == quote,
          :ok <- command_valid(command, record.revision),
          {:ok, reviewed} <- registration_review(record, preview, intent, command),
+         {:ok, _} <- pending_budget(:create_deposit, context),
          :ok <- Checkpoint.put(context.checkpoint, key(operation), reviewed) do
       initialize_deposit(operation, preview, intent, reviewed, command, context)
     else
+      {:error, :ledger_history_unavailable} = error -> error
       _ -> Recovery.conflict(record)
     end
   end
@@ -188,6 +190,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     with {:ok, preview, intent} <- deposit_review(operation, context),
          true <- preview.quote_id == quote,
          :ok <- command_valid(command, "0"),
+         {:ok, _} <- pending_budget(:create_deposit, context),
          :ok <- Recovery.reserve(context, operation, "offramp") do
       record =
         Map.merge(record(operation, "0", command.idempotency_key, nil, context), %{
@@ -204,6 +207,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
         initialize_deposit(operation, preview, intent, record, command, context)
       end
     else
+      {:error, :ledger_history_unavailable} = error -> error
       _ -> {:error, :invalid_request}
     end
   end
@@ -247,6 +251,12 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
   end
 
   defp handoff(operation, action, terms, previous, command, context) do
+    with {:ok, identity} <- pending_budget(action, context) do
+      reserve_handoff(operation, action, terms, previous, command, context, identity)
+    end
+  end
+
+  defp reserve_handoff(operation, action, terms, previous, command, context, identity) do
     revision = to_string(String.to_integer(previous.revision) + 1)
     owner = String.downcase(context.user)
     pending = "action_" <> Checkpoint.derive_key([owner, operation, revision, action])
@@ -255,7 +265,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
       previous
       |> Map.drop([:initializing, :initial_total])
       |> Map.put_new(:budget_agent, context[:agent_id])
-      |> Map.put(:pending_budget, pending_budget(action, context))
+      |> Map.put(:pending_budget, identity)
       |> Map.merge(record(operation, revision, command.idempotency_key, pending, context))
 
     # Until the mapping has this pending ref, it represents a request that has
@@ -272,10 +282,16 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
     end
   end
 
-  defp pending_budget(:create_deposit, %{ledger: ledger}) when not is_nil(ledger),
-    do: Ledger.identity(ledger)
+  defp pending_budget(:create_deposit, %{ledger: ledger} = context) when not is_nil(ledger),
+    do: Ledger.peer_identity(ledger, class_context(context).agent_id)
 
-  defp pending_budget(_, _), do: :none
+  defp pending_budget(:create_deposit, _) do
+    if Deployment.production?(),
+      do: {:error, :ledger_history_unavailable},
+      else: {:ok, :none}
+  end
+
+  defp pending_budget(_, _), do: {:ok, :none}
 
   defp save_review(record, :create_deposit, %{preview: preview, intent: intent}),
     do: Map.put(record, :reviewed_terms, reviewed_terms(preview, intent))
