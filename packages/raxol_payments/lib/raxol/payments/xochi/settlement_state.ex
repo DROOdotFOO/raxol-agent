@@ -60,6 +60,11 @@ defmodule Raxol.Payments.Xochi.SettlementState do
         _ -> record
       end
 
+    record =
+      if opts[:retain] == true,
+        do: record |> Map.delete(:expires_at) |> Map.put(:composition, opts[:composition]),
+        else: record
+
     Checkpoint.put(store, owner_key(base_url, principal, intent_id), record)
   end
 
@@ -90,16 +95,20 @@ defmodule Raxol.Payments.Xochi.SettlementState do
           String.t(),
           String.t(),
           term(),
-          integer()
+          integer(),
+          keyword()
         ) :: :ok
-  def commit_terminal(store, base_url, principal, intent_id, result, now) do
-    Checkpoint.put(store, terminal_key(base_url, principal, intent_id), %{
+  def commit_terminal(store, base_url, principal, intent_id, result, now, opts \\ []) do
+    record = %{
       kind: :xochi_terminal,
       principal: principal,
       intent_id: intent_id,
       result: result,
       expires_at: now + @terminal_ttl_seconds
-    })
+    }
+
+    record = if opts[:retain], do: Map.delete(record, :expires_at), else: record
+    Checkpoint.put(store, terminal_key(base_url, principal, intent_id), record)
 
     ReadTokenStore.delete(store, base_url, principal, intent_id)
   end

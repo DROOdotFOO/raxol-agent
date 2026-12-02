@@ -9,8 +9,9 @@ defmodule Raxol.Payments.Ramp.Composition do
   scoped, with shared locking on multi-node deployments.
   """
   alias Raxol.Payments.Actions.Payments.{ExecuteXochiIntent, PollXochiStatus}
-  alias Raxol.Payments.{Assets, Checkpoint, Failure, Ramp, Ramps}
-  alias Raxol.Payments.Ramp.Coherence
+  alias Raxol.Payments.{Assets, Checkpoint, Failure, Ledger, Ramp, Ramps}
+  alias Raxol.Payments.Actions.SpendGate
+  alias Raxol.Payments.Ramp.{Coherence, Onramp}
 
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @fields ~w(from_chain_id to_chain_id from_token to_token settlement recipient_address recipient_meta_address min_to_amount slippage_bps)a
@@ -31,15 +32,14 @@ defmodule Raxol.Payments.Ramp.Composition do
     end)
   end
 
-  @doc "Replace a confirmed failed or refunded Peer leg with a fresh preview/reference."
+  @doc "Replace a failed, refunded, or proven undispatched expired Peer leg."
   def retry_peer(id, operation, context) do
     lock(id, context, fn ->
       with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(id)),
-           true <-
-             peer_state(record) in [:failed, :refunded] and record.peer.receipt.terminal == true,
+           true <- replaceable_peer?(record, context),
            true <- operation != record.peer.operation,
            plan = %{record.plan | peer_operation: operation},
-           true <- bound?(plan, context),
+           true <- bound?(plan, context) and usable_replacement?(record, operation, context),
            updated =
              %{record | plan: plan, peer: %{state: :ready, operation: operation, receipt: nil}}
              |> Map.update(:peer_history, [record.peer], &[record.peer | &1]),
@@ -50,6 +50,34 @@ defmodule Raxol.Payments.Ramp.Composition do
       end
     end)
   end
+
+  defp replaceable_peer?(%{peer: %{state: :replacement_required}} = record, context) do
+    checkpointed?(:peer, context) and record.peer[:checkpointed_child] == true and
+      Onramp.status(record.peer.operation, peer_context(context)) == {:error, :quote_expired}
+  end
+
+  defp replaceable_peer?(record, _context) do
+    peer_state(record) in [:failed, :refunded] and record.peer.receipt.terminal == true
+  end
+
+  defp usable_replacement?(%{peer: %{state: :replacement_required}}, operation, context) do
+    preview = context.peer_context.preview
+    now = Map.get(context.peer_context, :now, &DateTime.utc_now/0).()
+
+    with %{quote_id: quote, command: %{expected_revision: "0", idempotency_key: key}} <-
+           context[:peer_approval],
+         true <- quote == preview.quote_id and is_binary(key) and byte_size(key) in 1..128,
+         {:ok, expiry, 0} <- DateTime.from_iso8601(preview.expires_at),
+         :gt <- DateTime.compare(expiry, now),
+         :error <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
+         :error <- Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation) do
+      true
+    else
+      _ -> false
+    end
+  end
+
+  defp usable_replacement?(_, _, _), do: true
 
   def status(id, context) do
     with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(id)), do: {:ok, view(record)}
@@ -63,8 +91,16 @@ defmodule Raxol.Payments.Ramp.Composition do
     with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(id)),
          true <- eligible?(record, leg) and bound?(record.plan, context),
          true <- action in [:approve, :resume, :status],
-         true <- leg_state(record, leg) not in [:completed, :refunded, :partial_success],
-         true <- action == :approve or record[leg].state != :ready,
+         true <-
+           leg_state(record, leg) not in [
+             :completed,
+             :refunded,
+             :partial_success,
+             :replacement_required
+           ],
+         true <-
+           action == :approve or record[leg].state != :ready or
+             inspect_onramp?(record, leg, action, context),
          true <-
            action != :approve or record[leg].state == :ready or
              (leg == :xochi and record.xochi.state == :failed) do
@@ -101,14 +137,7 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp run_dispatched(id, record, leg, action, context) do
-    record =
-      if action == :approve,
-        do:
-          put_in(
-            record[leg],
-            Map.put(record[leg], :checkpointed_child, checkpointed?(leg, context))
-          ),
-        else: record
+    record = if action == :approve, do: record_attempt(record, leg, context), else: record
 
     pending = put_in(record[leg].state, :in_doubt)
 
@@ -117,6 +146,43 @@ defmodule Raxol.Payments.Ramp.Composition do
       updated = apply_result(record, leg, result)
       updated = execution_failure(id, updated, leg, action, result, context)
       with :ok <- Checkpoint.put(context.checkpoint, key(id), updated), do: {:ok, view(updated)}
+    end
+  end
+
+  defp record_attempt(record, leg, context) do
+    checkpointed = checkpointed?(leg, context)
+    child = Map.put(record[leg], :checkpointed_child, checkpointed)
+
+    child =
+      if leg == :xochi and checkpointed,
+        do: Map.put(child, :budget, budget(context.xochi_context)),
+        else: Map.delete(child, :budget)
+
+    Map.put(record, leg, child)
+  end
+
+  defp budget(context) do
+    identity = if context[:ledger], do: Ledger.identity(context.ledger), else: :no_ledger
+    {Map.get(context, :agent_id, :unknown), identity}
+  end
+
+  defp clean_route_budget(id, record, context) do
+    current = context.xochi_context
+
+    case {record.xochi[:budget], safe(fn -> budget(current) end)} do
+      {{agent, :no_ledger}, {agent, :no_ledger}} ->
+        :ok
+
+      {{agent, identity}, {agent, identity}} ->
+        safe(fn ->
+          SpendGate.release_peer_by_intent(
+            Map.put(current, :ledger_identity, identity),
+            route_key(id, record.xochi.attempt)
+          )
+        end)
+
+      _ ->
+        {:error, :ledger_history_unavailable}
     end
   end
 
@@ -129,13 +195,25 @@ defmodule Raxol.Payments.Ramp.Composition do
         Map.get(context.peer_context, :ramp_provider, Raxol.Payments.Ramp.Peer) ==
           Raxol.Payments.Ramp.Peer
 
+  defp inspect_onramp?(record, :peer, :status, context) do
+    checkpointed?(:peer, context) and record.peer[:checkpointed_child] == true and
+      match?(
+        {:ok, %{phase: phase}} when phase in [:pre_dispatch, :expired],
+        Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> record.peer.operation)
+      )
+  end
+
+  defp inspect_onramp?(_, _, _, _), do: false
+
   defp undispatched?(id, record, :xochi, context) do
     record.xochi[:checkpointed_child] == true and is_nil(record.xochi.operation) and
-      Checkpoint.fetch(context.checkpoint, route_key(id, record.xochi.attempt)) == :error
+      Checkpoint.fetch(context.checkpoint, route_key(id, record.xochi.attempt)) == :error and
+      clean_route_budget(id, record, context) == :ok
   end
 
   defp undispatched?(_, record, :peer, context) do
     record.peer[:checkpointed_child] == true and
+      not inspect_onramp?(record, :peer, :status, context) and
       peer_not_dispatched?(context.checkpoint, record.peer.operation)
   end
 
@@ -153,7 +231,7 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp dispatch(_, record, :peer, action, context) do
     api = Map.get(context, :peer_api, Ramps)
-    peer = Map.put(context.peer_context, :checkpoint, context.checkpoint)
+    peer = peer_context(context)
 
     case action do
       :approve -> api.run(record.peer.operation, context.peer_approval, peer)
@@ -182,10 +260,24 @@ defmodule Raxol.Payments.Ramp.Composition do
         idempotency_key: route_key(id, record.xochi.attempt)
       })
 
+    clean = put_route_budget(clean, record.xochi[:budget])
+
     if action == :approve,
       do: execute_route(record, clean, context),
       else: poll_route(record, clean, context)
   end
+
+  defp put_route_budget(clean, {_, identity}) do
+    Map.merge(clean, %{
+      composition_attempt_ref: clean.idempotency_key,
+      composition_budget_id: identity,
+      ledger_identity: identity
+    })
+  end
+
+  defp put_route_budget(clean, _), do: clean
+
+  defp peer_context(context), do: Map.put(context.peer_context, :checkpoint, context.checkpoint)
 
   defp execute_route(record, clean, context) do
     clean = Map.put(clean, :on_confirm, fn _, _ -> :approve end)
@@ -213,9 +305,16 @@ defmodule Raxol.Payments.Ramp.Composition do
     operation = record.xochi.operation || recover_reference(clean)
 
     if operation do
-      api = Map.get(context, :poll_api, PollXochiStatus)
+      api =
+        if clean[:composition_attempt_ref],
+          do: PollXochiStatus,
+          else: Map.get(context, :poll_api, PollXochiStatus)
 
       case api.run(%{intent_id: operation, timeout_ms: 0}, clean) do
+        {:error, %Failure{detail: {:never_dispatched, ^operation}}}
+        when is_map_key(clean, :composition_attempt_ref) ->
+          {:terminal_failure, operation, :never_dispatched}
+
         {:error, %Failure{reason: reason}} when reason in [:refunded, :expired] ->
           {:terminal_failure, operation, reason}
 
@@ -226,6 +325,13 @@ defmodule Raxol.Payments.Ramp.Composition do
       {:error, :reconciliation_required}
     end
   end
+
+  defp apply_result(
+         %{peer: %{checkpointed_child: true}} = record,
+         :peer,
+         {:error, :quote_expired}
+       ),
+       do: put_in(record.peer.state, :replacement_required)
 
   defp apply_result(record, :peer, {:requires_user, action, snapshot}) do
     updated = apply_result(record, :peer, {:ok, snapshot})
@@ -354,6 +460,7 @@ defmodule Raxol.Payments.Ramp.Composition do
   defp view(record) do
     peer = %{Map.delete(record.peer, :checkpointed_child) | state: peer_state(record)}
     states = [peer.state, record.xochi.state]
+    failures = [:failed, :refunded, :replacement_required]
 
     state =
       cond do
@@ -361,10 +468,11 @@ defmodule Raxol.Payments.Ramp.Composition do
           :completed
 
         :partial_success in states or
-            (:completed in states and Enum.any?(states, &(&1 in [:failed, :in_doubt, :refunded]))) ->
+            (:completed in states and
+               Enum.any?(states, &(&1 in [:in_doubt | failures]))) ->
           :partial_success
 
-        :failed in states or :refunded in states ->
+        Enum.any?(states, &(&1 in failures)) ->
           :failed
 
         :in_doubt in states ->
@@ -376,7 +484,7 @@ defmodule Raxol.Payments.Ramp.Composition do
 
     %{
       peer: peer,
-      xochi: Map.delete(record.xochi, :checkpointed_child),
+      xochi: public_leg(record.xochi),
       state: state,
       peer_history: history(record, :peer_history),
       xochi_history: history(record, :xochi_history)
@@ -384,7 +492,9 @@ defmodule Raxol.Payments.Ramp.Composition do
   end
 
   defp history(record, key),
-    do: Enum.map(Map.get(record, key, []), &Map.delete(&1, :checkpointed_child))
+    do: Enum.map(Map.get(record, key, []), &public_leg/1)
+
+  defp public_leg(leg), do: Map.drop(leg, [:checkpointed_child, :budget])
 
   defp bound?(plan, context) do
     preview = context.peer_context.preview
@@ -426,17 +536,22 @@ defmodule Raxol.Payments.Ramp.Composition do
        ) do
     # The existing execute action writes before submission and clears only
     # proven local/clean rejection failures. An absent record proves retry safe.
-    case Checkpoint.fetch(context.checkpoint, route_key(id, record.xochi.attempt)) do
-      :error ->
-        %{record | xochi: %{record.xochi | state: :failed, receipt: %{failure_code: reason}}}
-
-      _ ->
-        record
+    if Checkpoint.fetch(context.checkpoint, route_key(id, record.xochi.attempt)) == :error and
+         route_failure_cleared?(id, record, context) do
+      %{record | xochi: %{record.xochi | state: :failed, receipt: %{failure_code: reason}}}
+    else
+      record
     end
   end
 
   defp execution_failure(_, record, :xochi, :approve, {:error, :approval_required}, _),
     do: put_in(record.xochi.state, :failed)
+
+  defp execution_failure(_, record, :peer, :status, {:error, :approval_required}, context) do
+    if inspect_onramp?(record, :peer, :status, context),
+      do: put_in(record.peer.state, :ready),
+      else: record
+  end
 
   defp execution_failure(_, record, :peer, :approve, {:error, reason}, context)
        when reason in [
@@ -446,12 +561,18 @@ defmodule Raxol.Payments.Ramp.Composition do
               :capability_changed,
               :session_conflict
             ] do
-    if peer_not_dispatched?(context.checkpoint, record.peer.operation),
-      do: put_in(record.peer.state, :ready),
-      else: record
+    if peer_not_dispatched?(context.checkpoint, record.peer.operation) and
+         not inspect_onramp?(record, :peer, :status, context),
+       do: put_in(record.peer.state, :ready),
+       else: record
   end
 
   defp execution_failure(_, record, _, _, _, _), do: record
+
+  defp route_failure_cleared?(id, %{xochi: %{checkpointed_child: true}} = record, context),
+    do: clean_route_budget(id, record, context) == :ok
+
+  defp route_failure_cleared?(_, _, _), do: true
 
   defp next_route_attempt(record) do
     updated = %{

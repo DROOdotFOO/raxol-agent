@@ -258,6 +258,24 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, total)
   end
 
+  test "confirmed completion keeps the debit and retires its recovery index" do
+    c = context()
+    op = c.preview.operation_id
+
+    assert {:requires_user, action, _} =
+             Ramps.run(op, %{quote_id: c.preview.quote_id, command: command()}, c)
+
+    assert Ledger.peer_reserved?(c.ledger, c.agent_id, action.action_ref)
+    charged = Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime
+
+    done = %{c | onramp_reader: {MemoryReader, :completed}}
+    assert {:ok, %{terminal: true} = receipt} = Ramps.status(op, done)
+    assert {:ok, ^receipt} = Ramps.status(op, done)
+    refute Ledger.peer_reserved?(c.ledger, c.agent_id, action.action_ref)
+    assert :noop = Ledger.release_peer_spend(c.ledger, c.agent_id, action.action_ref)
+    assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, charged)
+  end
+
   test "widget release requires authoritative reconciliation for a terminal snapshot" do
     c = %{
       context()

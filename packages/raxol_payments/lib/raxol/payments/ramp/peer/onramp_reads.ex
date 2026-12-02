@@ -108,7 +108,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
   def track(context, operation, hashes) do
     :global.trans({{__MODULE__, context.maker_mapping, operation}, self()}, fn ->
       with {:ok, record} <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
-           true <- record[:phase] != :pre_dispatch,
+           true <- record[:phase] not in [:pre_dispatch, :expired],
            {:ok, mapping} <- Mapping.fetch(context.maker_mapping, key(operation)),
            true <- LiveReads.same?(mapping.owner, context.user),
            true <- map_size(hashes) > 0,

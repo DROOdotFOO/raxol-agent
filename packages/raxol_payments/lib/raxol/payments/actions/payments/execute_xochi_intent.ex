@@ -190,11 +190,9 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     # Best-effort and non-blocking; a no-op unless a capability topic_id is set.
     SwapAnnouncer.announce_execute(context, reported, filled_quote, exec)
 
-    Checkpoint.put(store, key, %{
-      intent_id: summary.intent_id,
-      status: :in_flight,
-      summary: summary
-    })
+    receipt = %{intent_id: summary.intent_id, status: :in_flight, summary: summary}
+
+    Checkpoint.put(store, key, retained_receipt(context, store, key, receipt))
 
     {:ok, summary}
   end
@@ -217,6 +215,13 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   end
 
   defp assert_settlement_privacy(_request, _exec), do: :ok
+
+  defp retained_receipt(%{retain_dispatch_checkpoint: true}, store, key, receipt) do
+    {:ok, dispatch} = Checkpoint.fetch(store, key)
+    Map.merge(dispatch, receipt)
+  end
+
+  defp retained_receipt(_, _, _, receipt), do: receipt
 
   defp resolve_checkpoint(context, request) do
     case Map.get(context, :checkpoint) do
@@ -436,11 +441,19 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   defp authorize(context, config, request, amount) do
     host = config |> Map.fetch!(:base_url) |> URI.parse() |> Map.get(:host)
 
-    SpendGate.authorize(context, amount,
+    opts = [
       asset: {:token, request.from_chain_id, request.from_token},
       target: {:domain, host},
       metadata: %{protocol: :xochi}
-    )
+    ]
+
+    opts =
+      case context[:composition_attempt_ref] do
+        ref when is_binary(ref) -> [peer_budget: true, reservation_ref: ref] ++ opts
+        _ -> opts
+      end
+
+    SpendGate.authorize(context, amount, opts)
   end
 
   # The stealth address is the one Xochi derived and announced server-side; a

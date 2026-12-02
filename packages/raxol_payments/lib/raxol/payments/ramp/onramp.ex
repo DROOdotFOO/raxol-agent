@@ -16,7 +16,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
   serialized; multi-node stores must provide the same shared lock semantics.
   """
   alias Raxol.Payments.Actions.SpendGate
-  alias Raxol.Payments.{Checkpoint, Ramp, SpendingPolicy}
+  alias Raxol.Payments.{Checkpoint, Deployment, Ledger, Ramp, SpendingPolicy}
   alias Raxol.Payments.Ramp.{Coherence, Recovery}
   alias Raxol.Payments.Ramp.Peer.OnrampReads
 
@@ -47,13 +47,19 @@ defmodule Raxol.Payments.Ramp.Onramp do
     end)
   end
 
+  defp status_record(%{phase: :expired} = record, context) do
+    if owned?(record, context), do: {:error, :quote_expired}, else: {:error, :operation_not_found}
+  end
+
   defp status_record(record, context) do
     cond do
       not owned?(record, context) -> {:error, :operation_not_found}
-      record.snapshot.terminal -> result(record)
+      record.snapshot.terminal -> completed_result(record, context)
       true -> reconcile(record, context)
     end
   end
+
+  defp resume_record(%{phase: :expired}, _, _, _), do: {:error, :quote_expired}
 
   defp resume_record(%{phase: :pre_dispatch}, _, _, _), do: {:error, :approval_required}
 
@@ -77,11 +83,19 @@ defmodule Raxol.Payments.Ramp.Onramp do
         uncertain(record, context)
 
       true ->
-        case Recovery.claim(context, record.snapshot.operation_id, {:resume, ref}, command) do
-          :new -> advance(record, context)
-          :replayed -> result(record)
-          :conflict -> Recovery.conflict(record)
-        end
+        claim_resume(record, ref, command, context)
+    end
+  end
+
+  defp claim_resume(record, ref, command, context) do
+    if funded?(record, context) do
+      case Recovery.claim(context, record.snapshot.operation_id, {:resume, ref}, command) do
+        :new -> advance(record, context)
+        :replayed -> result(record)
+        :conflict -> Recovery.conflict(record)
+      end
+    else
+      {:error, :ledger_history_unavailable}
     end
   end
 
@@ -129,7 +143,25 @@ defmodule Raxol.Payments.Ramp.Onramp do
     snap = snapshot(record.snapshot.operation_id, next_revision(record), state, context)
     snap = if payout, do: %{snap | peer: Map.put(snap.peer, "payout_state", payout)}, else: snap
     updated = %{record | dispatched: true, snapshot: snap}
-    with :ok <- save(updated, context), do: result(updated)
+    with :ok <- save(updated, context), do: status_result(updated, context)
+  end
+
+  defp status_result(%{snapshot: %{terminal: true}} = record, context),
+    do: completed_result(record, context)
+
+  defp status_result(record, _), do: result(record)
+
+  defp completed_result(record, context) do
+    # The durable terminal snapshot remains truthful even if the ledger is
+    # temporarily unavailable. The next status call can retire the index.
+    if budget_matches?(record, context),
+      do: SpendGate.forget_peer_by_intent(budget_context(record, context), record.action_ref)
+
+    result(record)
+  rescue
+    _ -> result(record)
+  catch
+    _, _ -> result(record)
   end
 
   defp uncertain(%{dispatched: false, signal_verified: true} = record, _context),
@@ -155,10 +187,15 @@ defmodule Raxol.Payments.Ramp.Onramp do
   end
 
   defp replay(record, quote, command, context) do
-    cond do
-      not owned?(record, context) ->
-        {:error, :operation_not_found}
+    if owned?(record, context),
+      do: replay_owned(record, quote, command, context),
+      else: {:error, :operation_not_found}
+  end
 
+  defp replay_owned(%{phase: :expired}, _, _, _), do: {:error, :quote_expired}
+
+  defp replay_owned(record, quote, command, context) do
+    cond do
       record.quote_id != quote or record.command != command ->
         Recovery.conflict(record)
 
@@ -177,6 +214,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
     with {:ok, preview} <- valid_preview(operation, quote, context),
          true <- command[:expected_revision] == "0" and valid_command?(command),
          {:ok, principal} <- principal(context),
+         true <- Ledger.peer_ready?(context.ledger, context.agent_id),
          :ok <- Recovery.reserve(context, operation, "onramp"),
          claim when claim in [:new, :replayed] <-
            Recovery.claim(context, operation, {:approve, quote}, command),
@@ -194,7 +232,9 @@ defmodule Raxol.Payments.Ramp.Onramp do
       quote_id: quote,
       command: command,
       principal: principal,
+      budget_id: Ledger.identity(context.ledger),
       preview_digest: OnrampReads.digest(preview),
+      quote_expires_at: preview.expires_at,
       phase: :pre_dispatch,
       action_ref: "action_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false),
       stage: 0,
@@ -215,32 +255,63 @@ defmodule Raxol.Payments.Ramp.Onramp do
          true <- OnrampReads.digest(preview) == record.preview_digest do
       reserve_dispatch(record, preview, context)
     else
-      _ ->
-        release_pre_dispatch(record, context)
-        {:error, :approval_required}
+      _ -> pre_dispatch_status(record, context)
     end
   end
 
   defp pre_dispatch_status(record, context) do
-    if owned?(record, context) do
-      release_pre_dispatch(record, context)
-      {:error, :approval_required}
+    with true <- owned?(record, context),
+         :ok <- release_pre_dispatch(record, context) do
+      if expired?(record, context),
+        do: expire(record, context),
+        else: {:error, :approval_required}
     else
-      {:error, :operation_not_found}
+      false -> {:error, :operation_not_found}
+      error -> error
     end
   end
 
-  defp release_pre_dispatch(record, context),
-    do: SpendGate.release_by_intent(context, record.action_ref)
+  defp expired?(%{quote_expires_at: expiry}, context),
+    do: not unexpired?(%{expires_at: expiry}, context)
+
+  # Older pre-dispatch records only stored the digest. The original, matching
+  # preview can still supply an authoritative expiry for those records.
+  defp expired?(record, %{preview: %Ramp.Preview{} = preview} = context) do
+    OnrampReads.digest(preview) == record.preview_digest and not unexpired?(preview, context)
+  end
+
+  defp expired?(_, _), do: false
+
+  defp expire(record, context) do
+    with :ok <- save(%{record | phase: :expired}, context), do: {:error, :quote_expired}
+  end
+
+  defp release_pre_dispatch(record, context) do
+    if budget_matches?(record, context),
+      do: SpendGate.release_peer_by_intent(budget_context(record, context), record.action_ref),
+      else: {:error, :ledger_history_unavailable}
+  end
+
+  defp budget_context(record, context), do: Map.put(context, :ledger_identity, record[:budget_id])
+
+  defp budget_matches?(%{budget_id: id}, %{ledger: ledger}) when not is_nil(ledger),
+    do: Ledger.identity(ledger) == id
+
+  defp budget_matches?(record, _), do: not Map.has_key?(record, :budget_id)
+
+  defp funded?(record, context) do
+    not Deployment.production?() or
+      (budget_matches?(record, context) and
+         Ledger.peer_reserved?(context.ledger, context.agent_id, record.action_ref))
+  end
 
   defp reserve_dispatch(record, preview, context) do
     operation = record.snapshot.operation_id
     # The durable phase proves no widget call can have started. Clear any debit
     # left by an interrupted attempt before enforcing the current policy.
-    release_pre_dispatch(record, context)
-
-    with :ok <- OnrampReads.reserve(context, operation, preview),
-         :ok <- authorize(preview, record.action_ref, context),
+    with :ok <- release_pre_dispatch(record, context),
+         :ok <- OnrampReads.reserve(context, operation, preview),
+         :ok <- authorize(preview, record.action_ref, budget_context(record, context)),
          true <- unexpired?(preview, context) do
       pending = %{record | dispatched: true, phase: :dispatched}
 
@@ -251,8 +322,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
       end
     else
       false ->
-        release_pre_dispatch(record, context)
-        {:error, :approval_required}
+        with :ok <- release_pre_dispatch(record, context), do: expire(record, context)
 
       error ->
         error
@@ -315,7 +385,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
            amount(preview),
            asset: {:symbol, "USDC"},
            target: {:domain, "peer"},
-           reservation_ref: reservation_ref
+           reservation_ref: reservation_ref,
+           peer_budget: true
          ) do
       {:ok, _} -> :ok
       _ -> {:error, :approval_required}

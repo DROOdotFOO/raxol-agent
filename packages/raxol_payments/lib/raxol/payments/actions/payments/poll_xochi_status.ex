@@ -108,6 +108,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
     case authorize_poll(context, config, principal, intent_id) do
       {:ok, owner} ->
+        context = Map.put(context, :composition_budget, owner && owner[:composition])
         poll_or_replay(params, context, config, principal, owner, intent_id)
 
       {:error, %Failure{} = failure} ->
@@ -125,6 +126,31 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
         budget = Keyword.get(opts, :budget_ms, Poll.default_budget_ms())
         result = Xochi.poll_status_timed(config, intent_id, opts)
         handle_result(result, context, principal, owner, intent_id, budget)
+    end
+  end
+
+  defp authorize_poll(
+         %{checkpoint: store, composition_attempt_ref: ref} = context,
+         config,
+         principal,
+         intent_id
+       )
+       when is_binary(ref) and is_binary(principal) do
+    origin = ReadTokenStore.origin(config.base_url)
+    agent = Map.get(context, :agent_id, :unknown)
+
+    case Checkpoint.fetch(store, ref) do
+      {:ok,
+       %{
+         composition_origin: ^origin,
+         composition: {^ref, _, ^agent},
+         principal: ^principal,
+         intent_id: ^intent_id
+       } = record} ->
+        {:ok, record}
+
+      _ ->
+        {:error, Failure.from({:intent_not_owned, intent_id})}
     end
   end
 
@@ -149,9 +175,11 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     summary = summary(status, elapsed_ms, budget)
     result = {:ok, summary}
     commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.forget_reservation(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
+
+    with :ok <- reconcile_terminal(ctx, id, status.status) do
+      announce_terminal(ctx, id, status)
+      result
+    end
   end
 
   defp handle_result(
@@ -165,9 +193,11 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     reason = status.error || status.refund_reason || status.substatus_message
     result = {:error, Failure.from({:settlement, :refunded, reason})}
     commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.release_by_intent(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
+
+    with :ok <- reconcile_terminal(ctx, id, status.status) do
+      announce_terminal(ctx, id, status)
+      result
+    end
   end
 
   defp handle_result(
@@ -181,9 +211,11 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     reason = status.error || status.substatus_message
     result = {:error, Failure.from({:settlement, status.status, reason})}
     commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.forget_reservation(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
+
+    with :ok <- reconcile_terminal(ctx, id, status.status) do
+      announce_terminal(ctx, id, status)
+      result
+    end
   end
 
   defp handle_result(
@@ -218,11 +250,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          _budget
        ) do
     if owner && expired?(owner.deadline, now(ctx)) do
-      SpendGate.release_by_intent(ctx, id)
-      delete_dispatch_checkpoint(ctx.checkpoint, owner)
-      SettlementState.forget(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
-      ReadTokenStore.delete(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
-      {:error, Failure.from({:never_dispatched, id})}
+      never_dispatched(ctx, principal, owner, id)
     else
       {:error, Failure.from(elem(error, 1))}
     end
@@ -230,6 +258,20 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp handle_result({:error, reason}, _ctx, _principal, _owner, _id, _budget) do
     {:error, Failure.from(reason)}
+  end
+
+  defp never_dispatched(%{composition_budget: {_, _, _}} = ctx, principal, _owner, id) do
+    result = {:error, Failure.from({:never_dispatched, id})}
+    :ok = commit_terminal(ctx, principal, id, :never_dispatched, result)
+    with :ok <- reconcile_terminal(ctx, id, :never_dispatched), do: result
+  end
+
+  defp never_dispatched(ctx, principal, owner, id) do
+    SpendGate.release_by_intent(ctx, id)
+    delete_dispatch_checkpoint(ctx.checkpoint, owner)
+    SettlementState.forget(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
+    ReadTokenStore.delete(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
+    {:error, Failure.from({:never_dispatched, id})}
   end
 
   defp delete_dispatch_checkpoint(store, %{dispatch_key: key}) when is_binary(key),
@@ -256,7 +298,8 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
       principal,
       id,
       %{status: status, return: result},
-      now(ctx)
+      now(ctx),
+      retain: not is_nil(ctx[:composition_budget])
     )
   end
 
@@ -271,12 +314,39 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
   end
 
   defp replay_terminal(ctx, id, %{status: status, return: result}) do
-    reconcile_terminal(ctx, id, status)
-    announce_terminal(ctx, id, %IntentStatus{intent_id: id, status: status, terminal: true})
-    result
+    with :ok <- reconcile_terminal(ctx, id, status) do
+      if status != :never_dispatched do
+        announce_terminal(ctx, id, %IntentStatus{intent_id: id, status: status, terminal: true})
+      end
+
+      result
+    end
   end
 
-  defp reconcile_terminal(ctx, id, :refunded), do: SpendGate.release_by_intent(ctx, id)
+  defp reconcile_terminal(%{composition_budget: {ref, identity, agent}} = ctx, _id, status) do
+    if (Map.get(ctx, :agent_id, :unknown) == agent and ctx[:ledger]) &&
+         Raxol.Payments.Ledger.identity(ctx.ledger) == identity do
+      ctx = Map.put(ctx, :ledger_identity, identity)
+
+      disposition =
+        if status in [:refunded, :never_dispatched],
+          do: SpendGate.release_peer_by_intent(ctx, ref),
+          else: SpendGate.forget_peer_by_intent(ctx, ref)
+
+      case disposition do
+        :ok -> :ok
+        _ -> {:error, Failure.from(:ledger_history_unavailable)}
+      end
+    else
+      {:error, Failure.from(:ledger_history_unavailable)}
+    end
+  end
+
+  defp reconcile_terminal(ctx, id, :refunded) do
+    SpendGate.release_by_intent(ctx, id)
+    :ok
+  end
+
   defp reconcile_terminal(ctx, id, _status), do: SpendGate.forget_reservation(ctx, id)
 
   defp announce_terminal(context, intent_id, status) do

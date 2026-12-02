@@ -108,12 +108,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
         dispatch.now
       )
 
-    # A composition uses absence to prove an interrupted attempt never
-    # submitted. Its dispatch evidence must survive ordinary checkpoint sweeps.
-    record =
-      if payment.context[:retain_dispatch_checkpoint] == true,
-        do: Map.delete(record, :expires_at),
-        else: record
+    record = retain_dispatch(record, payment)
 
     case Checkpoint.put_new(payment.store, payment.key, record) do
       :ok ->
@@ -125,10 +120,8 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
       # nothing to resume: this run stops without sending, as a refusal the
       # caller does not release again.
       {:error, :exists} ->
-        SpendGate.release(payment.context, payment.amount, %{
-          protocol: :xochi,
-          reason: :concurrent_dispatch
-        })
+        if is_nil(payment.context[:composition_attempt_ref]),
+          do: release(payment, :concurrent_dispatch)
 
         case Checkpoint.fetch(payment.store, payment.key) do
           {:ok, existing} -> {:ok, resumed_execute(existing), dispatch.quote}
@@ -136,6 +129,20 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
         end
     end
   end
+
+  defp retain_dispatch(record, %{context: %{retain_dispatch_checkpoint: true}} = payment) do
+    record
+    |> Map.delete(:expires_at)
+    |> Map.put(:composition_origin, ReadTokenStore.origin(payment.config.base_url))
+    |> Map.put(:composition, composition(payment.context))
+  end
+
+  defp retain_dispatch(record, _), do: record
+
+  defp composition(%{composition_attempt_ref: ref, composition_budget_id: id} = context),
+    do: {ref, id, Map.get(context, :agent_id, :unknown)}
+
+  defp composition(_), do: nil
 
   defp dispatched_record(%QuoteResponse{} = quote, principal, deadline, now) do
     %{
@@ -156,7 +163,9 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
       dispatch.quote.intent_id,
       dispatch.bundle[:deadline],
       dispatch.now,
-      dispatch_key: payment.key
+      dispatch_key: payment.key,
+      retain: not is_nil(composition(payment.context)),
+      composition: composition(payment.context)
     )
   end
 
@@ -178,10 +187,13 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
           dispatch.principal,
           exec.intent_id,
           exec.read_token,
-          dispatch.now
+          dispatch.now,
+          retain: not is_nil(composition(payment.context))
         )
 
-        tag(payment.context, exec, payment.amount)
+        if is_nil(payment.context[:composition_attempt_ref]),
+          do: tag(payment.context, exec, payment.amount)
+
         {:ok, exec, dispatch.quote}
 
       {:error, _reason} = error ->
@@ -242,10 +254,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   defp refuse_retry(:ok, _payment), do: :ok
 
   defp refuse_retry({:error, reason}, payment) do
-    SpendGate.release(payment.context, payment.amount, %{
-      protocol: :xochi,
-      reason: :requote_refused
-    })
+    :ok = release(payment, :requote_refused)
 
     Checkpoint.delete(payment.store, payment.key)
     {:refused, reason}
@@ -254,13 +263,17 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   # A proven local failure or clean server rejection means nothing dispatched:
   # release the reservation and let a later retry start clean.
   defp release_and_clear(payment, reason) do
-    SpendGate.release(payment.context, payment.amount, %{
-      protocol: :xochi,
-      reason: :execute_failed
-    })
+    :ok = release(payment, :execute_failed)
 
     Checkpoint.delete(payment.store, payment.key)
     {:error, {:execute_failed, reason}}
+  end
+
+  defp release(payment, reason) do
+    case payment.context[:composition_attempt_ref] do
+      ref when is_binary(ref) -> SpendGate.release_peer_by_intent(payment.context, ref)
+      _ -> SpendGate.release(payment.context, payment.amount, %{protocol: :xochi, reason: reason})
+    end
   end
 
   # Bind the reserved amount to the intent id so a later refund (observed by

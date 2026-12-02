@@ -1,6 +1,7 @@
 defmodule Raxol.Payments.Ramp.CompositionTest do
   use ExUnit.Case, async: true
-  alias Raxol.Payments.{Checkpoint, Failure, Ramp, SpendingPolicy}
+  alias Raxol.Payments.{Checkpoint, Failure, Ledger, Ramp, Ramps, SpendingPolicy}
+  alias Raxol.Payments.Test.ExecuteXochiIntentCase, as: XochiFixture
   alias Raxol.Payments.Ramp.Composition
 
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
@@ -93,9 +94,28 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     alias Checkpoint.ETS
 
     defdelegate fetch(table, key), to: ETS
-    defdelegate put_new(table, key, record), to: ETS
+    defdelegate sweep_expired(table, now), to: ETS
+    defdelegate delete(table, key), to: ETS
+
+    def put_new(table, key, record) do
+      if record[:composition] && Process.get(:interrupt_child) == :before do
+        Process.exit(self(), :kill)
+      end
+
+      result = ETS.put_new(table, key, record)
+
+      if record[:composition] && Process.get(:interrupt_child) == :after do
+        Process.exit(self(), :kill)
+      end
+
+      result
+    end
 
     def put(table, key, record) do
+      if record[:phase] == :dispatched and Process.get(:interrupt_onramp, false) do
+        Process.exit(self(), :kill)
+      end
+
       :ok = ETS.put(table, key, record)
 
       if Process.get(:interrupt_composition, false) and
@@ -312,6 +332,306 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       assert {:ok, recovered} = Composition.advance("c", leg, :status, c)
       assert recovered[leg].state == :ready
     end
+  end
+
+  test "an expired undispatched Peer debit is released before a fresh leg can be approved" do
+    {plan, context} = setup_plan("onramp")
+    {_, table} = context.checkpoint
+    store = {InterruptedCheckpoint, table}
+    clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
+    ledger = start_supervised!({Ledger, []})
+    owner = self()
+    peer = peer_fixture(clock, ledger, owner)
+    first = fresh_peer_preview(peer)
+    plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
+    context = context |> Map.delete(:peer_api) |> Map.put(:checkpoint, store)
+    initial = reviewed_peer(context, peer, first, "first")
+    assert {:ok, _} = Composition.create("c", plan, initial)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:interrupt_onramp, true)
+        Composition.advance("c", :peer, :approve, initial)
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+    assert_received :peer_consent
+    refute_received {:widget, _}
+    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
+
+    Agent.update(clock, &DateTime.add(&1, 61))
+
+    assert {:ok, %{peer: %{state: :replacement_required}}} =
+             Composition.advance("c", :peer, :status, initial)
+
+    assert {:error, :quote_expired} =
+             Ramps.status(first.operation_id, Map.put(peer, :checkpoint, store))
+
+    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 0)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, initial)
+
+    fresh = fresh_peer_preview(peer)
+    next = reviewed_peer(context, peer, fresh, "fresh")
+    wrong = put_in(next.peer_context.agent_id, "other")
+    assert {:error, :reconcile_required} = Composition.retry_peer("c", fresh.operation_id, wrong)
+
+    assert {:ok, %{peer: %{state: :ready}, peer_history: [%{state: :replacement_required}]}} =
+             Composition.retry_peer("c", fresh.operation_id, next)
+
+    refute_received :peer_consent
+    assert {:ok, %{peer: %{state: :in_doubt}}} = Composition.advance("c", :peer, :approve, next)
+    assert_received :peer_consent
+    assert_received {:widget, :intent_signaling}
+    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
+
+    assert {:error, :reconcile_required} =
+             Composition.retry_peer("c", first.operation_id, initial)
+  end
+
+  test "built-in route releases an interrupted pre-submit debit against its original ledger" do
+    {plan, context} = setup_plan("offramp")
+    ledger = start_supervised!({Ledger, []})
+    other = start_supervised!(Supervisor.child_spec({Ledger, []}, id: :replacement_ledger))
+    c = built_in_route(context, ledger, fn -> 0 end, &successful_route/1)
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    interrupt_route(c, :before)
+    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+
+    assert {:ok, %{xochi: %{state: :in_doubt}}} =
+             Composition.advance("c", :xochi, :status, put_in(c.xochi_context.ledger, other))
+
+    assert {:ok, %{xochi: %{state: :ready}}} = Composition.advance("c", :xochi, :status, c)
+    assert Decimal.equal?(route_total(c), 0)
+
+    assert {:ok, %{xochi: %{state: :pending, attempt: 2}}} =
+             Composition.advance("c", :xochi, :approve, c)
+
+    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+  end
+
+  test "retained route can reconcile without the companion owner row, even after expiry sweeps" do
+    {plan, context} = setup_plan("offramp")
+    ledger = start_supervised!({Ledger, []})
+    clock = start_supervised!({Agent, fn -> 0 end})
+    owner = self()
+
+    c =
+      built_in_route(context, ledger, fn -> Agent.get(clock, & &1) end, fn conn ->
+        case conn.request_path do
+          "/api/intent/quote" ->
+            XochiFixture.serve_quote(conn, to_amount: "500000")
+
+          "/api/intent/execute" ->
+            flunk("submission must not be replayed")
+
+          _ ->
+            send(owner, :owner_view_polled)
+
+            conn
+            |> Plug.Conn.put_resp_content_type("application/json")
+            |> Plug.Conn.send_resp(404, "{}")
+        end
+      end)
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    interrupt_route(c, :after)
+    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+
+    attempt = Checkpoint.derive_key(["ramp-route", "c", 1])
+
+    assert {:ok, %{deadline: deadline, intent_id: intent_id}} =
+             Checkpoint.fetch(c.checkpoint, attempt)
+
+    after_expiry = deadline + 90_000
+    Agent.update(clock, fn _ -> after_expiry end)
+    assert :ok = Checkpoint.sweep_expired(c.checkpoint, after_expiry)
+
+    wrong = put_in(c.xochi_context.agent_id, "other")
+    assert {:ok, %{xochi: %{state: :in_doubt}}} = Composition.advance("c", :xochi, :status, wrong)
+    refute_received :owner_view_polled
+
+    assert {:ok,
+            %{
+              xochi: %{
+                state: :failed,
+                operation: ^intent_id,
+                receipt: %{failure_code: :never_dispatched}
+              }
+            }} =
+             Composition.advance("c", :xochi, :status, c)
+
+    assert_received :owner_view_polled
+    assert Decimal.equal?(route_total(c), 0)
+
+    assert {:ok, %{xochi: %{state: :failed}}} = Composition.advance("c", :xochi, :status, c)
+    refute_received :owner_view_polled
+    assert Decimal.equal?(route_total(c), 0)
+  end
+
+  test "retained route polls with its private read capability after sweep and refunds once" do
+    {plan, context} = setup_plan("offramp")
+    ledger = start_supervised!({Ledger, []})
+    clock = start_supervised!({Agent, fn -> 0 end})
+    token = String.duplicate("C", 43)
+
+    c =
+      built_in_route(context, ledger, fn -> Agent.get(clock, & &1) end, fn conn ->
+        case conn.request_path do
+          "/api/intent/quote" ->
+            XochiFixture.serve_quote(conn, to_amount: "500000")
+
+          "/api/intent/execute" ->
+            Req.Test.json(conn, %{
+              "success" => true,
+              "intentId" => "int_1",
+              "status" => "executing",
+              "readToken" => token
+            })
+
+          _ ->
+            assert Plug.Conn.get_req_header(conn, "x-xochi-read-token") == [token]
+            send(self(), :polled_owner_view)
+            Req.Test.json(conn, %{"intent_id" => "int_1", "status" => "refunded"})
+        end
+      end)
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :approve, c)
+    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+
+    attempt = Checkpoint.derive_key(["ramp-route", "c", 1])
+
+    assert {:ok, %{deadline: deadline, intent_id: "int_1"}} =
+             Checkpoint.fetch(c.checkpoint, attempt)
+
+    after_expiry = deadline + 90_000
+    Agent.update(clock, fn _ -> after_expiry end)
+    Checkpoint.sweep_expired(c.checkpoint, after_expiry)
+
+    assert {:ok, %{xochi: %{state: :failed, receipt: %{failure_code: :refunded}}}} =
+             Composition.advance("c", :xochi, :status, c)
+
+    assert_received :polled_owner_view
+    assert {:ok, %{xochi: %{state: :failed}}} = Composition.advance("c", :xochi, :status, c)
+    refute_received :polled_owner_view
+    assert Decimal.equal?(route_total(c), 0)
+  end
+
+  defp interrupt_route(context, point) do
+    {pid, ref} =
+      spawn_monitor(fn ->
+        Process.put(:interrupt_child, point)
+        Composition.advance("c", :xochi, :approve, context)
+      end)
+
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+  end
+
+  defp built_in_route(context, ledger, clock, plug) do
+    {_, table} = context.checkpoint
+
+    xochi =
+      Map.merge(context.xochi_context, %{
+        ledger: ledger,
+        agent_id: "route-agent",
+        wallet: XochiFixture.SpyWallet,
+        clock: clock,
+        policy: XochiFixture.policy(%{lifetime_max: Decimal.new("0.5")}),
+        xochi_config: %{XochiFixture.config() | req_options: [plug: plug]}
+      })
+
+    context
+    |> Map.drop([:execute_api, :poll_api])
+    |> Map.merge(%{checkpoint: {InterruptedCheckpoint, table}, xochi_context: xochi})
+  end
+
+  defp route_total(%{xochi_context: xochi}),
+    do: Ledger.get_totals(xochi.ledger, xochi.agent_id, xochi.policy).lifetime
+
+  defp successful_route(%{request_path: "/api/intent/quote"} = conn),
+    do: XochiFixture.serve_quote(conn, to_amount: "500000")
+
+  defp successful_route(conn),
+    do: Req.Test.json(conn, %{"success" => true, "intentId" => "int_1", "status" => "executing"})
+
+  defp reviewed_peer(context, peer, preview, command) do
+    Map.merge(context, %{
+      peer_context: Map.put(peer, :preview, preview),
+      peer_approval: %{
+        quote_id: preview.quote_id,
+        command: %{expected_revision: "0", idempotency_key: command}
+      }
+    })
+  end
+
+  defp fresh_peer_preview(peer) do
+    {:ok, [offer]} = Ramps.discover(peer.intent, peer)
+    {:ok, preview} = Ramps.preview(peer.intent, offer.offer_id, offer.capability_revision, peer)
+    preview
+  end
+
+  defp peer_fixture(clock, ledger, owner) do
+    fixture = Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
+    body = fixture |> File.read!() |> Jason.decode!()
+    orchestrator = body["responseObject"]["orchestratorAddress"]
+    fiat = %{"kind" => "fiat", "currency" => "USD", "decimals" => 2}
+
+    crypto = %{
+      "kind" => "crypto",
+      "chain_id" => "eip155:8453",
+      "asset_id" => @usdc,
+      "symbol" => "USDC",
+      "decimals" => 6
+    }
+
+    intent = %Ramp.Intent{
+      contract_version: "ramp/1",
+      kind: "intent",
+      direction: "onramp",
+      recipient: @recipient,
+      fiat: fiat,
+      crypto: crypto,
+      exact: %{"side" => "fiat", "money" => %{"asset" => fiat, "atomic" => "10000"}}
+    }
+
+    %{
+      ledger: ledger,
+      policy: SpendingPolicy.unrestricted(),
+      agent_id: "onramp-agent",
+      intent: intent,
+      user: @recipient,
+      orchestrator: orchestrator,
+      interaction_ready: true,
+      ready_rails: ["wise"],
+      now: fn -> Agent.get(clock, & &1) end,
+      on_confirm: fn _, _ ->
+        send(owner, :peer_consent)
+        :approve
+      end,
+      widget: fn stage, _, _ ->
+        send(owner, {:widget, stage})
+        :pending
+      end,
+      req_options: [plug: fn conn -> peer_quote(conn, clock, body) end]
+    }
+  end
+
+  defp peer_quote(conn, clock, body) do
+    now = Agent.get(clock, & &1)
+    expiry = now |> DateTime.add(60) |> DateTime.to_iso8601()
+
+    body =
+      body
+      |> put_in(["responseObject", "quoteExpiresAt"], expiry)
+      |> put_in(
+        ["responseObject", "platformQuotes", Access.at(0), "bestQuote", "intent", "toAddress"],
+        @recipient
+      )
+
+    conn
+    |> Plug.Conn.put_resp_header("date", Calendar.strftime(now, "%a, %d %b %Y %H:%M:%S GMT"))
+    |> Req.Test.json(body)
   end
 
   test "interrupted route reconciles original reference without execution or approval" do
