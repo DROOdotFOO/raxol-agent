@@ -216,6 +216,12 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
 
   defp assert_settlement_privacy(_request, _exec), do: :ok
 
+  defp retained_receipt(%{composition_attempt_ref: ref}, store, key, receipt)
+       when is_binary(ref) do
+    {:ok, dispatch} = Checkpoint.fetch(store, key)
+    Map.merge(dispatch, Map.take(receipt, [:intent_id, :status]))
+  end
+
   defp retained_receipt(%{retain_dispatch_checkpoint: true}, store, key, receipt) do
     {:ok, dispatch} = Checkpoint.fetch(store, key)
     Map.merge(dispatch, receipt)

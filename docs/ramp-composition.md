@@ -35,6 +35,11 @@ Use stable agent identities and the [payments package's durable ledger
 setup](../packages/raxol_payments/README.md#durable-peer-spending-limits) in
 production. Both built-in legs reserve against the original ledger before
 their first wallet or provider handoff. A new review requires new consent.
+Correct a refused ledger configuration before approving again. Built-in Xochi
+execution requires the built-in poll action for indexed settlement accounting.
+Use its trusted transport configuration to replace transport, or supply
+paired custom execute and poll adapters. An unsupported adapter pair is
+refused before consent.
 
 Call `Composition.advance(id, leg, action, context)` with `:peer` or `:xochi`
 and `:approve`, `:resume`, or `:status`. Each first dispatch requires separate
@@ -59,7 +64,15 @@ reference from its existing dispatch checkpoint if necessary. A clean execute
 failure, confirmed refund, or authoritative non-acceptance after the signed
 deadline allows a new `:approve` after the original attempt's reservation is
 accounted for. The new attempt has a fresh key, quote and consent. The
-built-in path retains owner, dispatch, and available read evidence through
+built-in action can report spendable delivery before terminal accounting.
+The sibling may use those funds while `xochi.accounting_pending` is true.
+Continue explicit Xochi `:status` until the original attempt's terminal
+receipt clears that flag. A delivered leg cannot be reapproved. Ordinary
+provider expiry keeps the debit and does not authorize another attempt.
+For a completed onramp, explicit Peer `:status` can retry reservation-index
+retirement while keeping the confirmed outcome and charge.
+
+The built-in path retains owner, dispatch, and available read evidence through
 ordinary checkpoint sweeps. If the provider accepted a request whose response
 was lost before its read token was recorded, recovery depends on the
 provider's available owner view.
@@ -72,7 +85,9 @@ Ambiguous failures stay in doubt.
 Peer resume delegates to its existing recovery API without repeating Xochi.
 For onramp, explicit Peer `:status` clears an indexed debit when it proves
 that the widget never started. It returns the leg to `:ready` for the same
-unexpired approval. On expiry, it reports `:replacement_required`. Obtain
+unexpired approval. Expiry before dispatch, including expiry during
+confirmation or before the first child checkpoint, reports
+`:replacement_required`. Obtain
 a fresh preview for the same wallet and planned USDC amount, update
 `peer_context` and `peer_approval`, call `retry_peer/3` with the new operation,
 then separately approve the replacement. Completed sibling legs and the

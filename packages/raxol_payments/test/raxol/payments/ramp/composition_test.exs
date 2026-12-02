@@ -1,8 +1,10 @@
 defmodule Raxol.Payments.Ramp.CompositionTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
   alias Raxol.Payments.{Checkpoint, Failure, Ledger, Ramp, Ramps, SpendingPolicy}
   alias Raxol.Payments.Ramp.Composition
   alias Raxol.Payments.Test.ExecuteXochiIntentCase, as: XochiFixture
+
+  alias Raxol.Payments.Xochi.{ReadTokenStore, SettlementState}
 
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @arb "0xaf88d065e77c8cc2239327c5edb3a432268e5831"
@@ -14,6 +16,10 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
 
   # In-memory leg ports exercise orchestration independently of provider I/O.
   # Their operation records survive the caller, just like the production ports.
+  defmodule CompletedOnramp do
+    def reconcile(_, _operation), do: {:ok, :completed}
+  end
+
   defmodule MemoryPeer do
     def run(_, _, %{result: :clean_denial}), do: {:error, :approval_required}
 
@@ -223,7 +229,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
 
   test "onramp partial success retries a fresh Xochi quote only and inspects real HTTP payloads" do
     {plan, c} = setup_plan("onramp")
-    c = Map.delete(c, :execute_api)
+    c = Map.drop(c, [:execute_api, :poll_api])
 
     Req.Test.stub(__MODULE__, fn conn ->
       {:ok, body, conn} = Plug.Conn.read_body(conn)
@@ -316,7 +322,8 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
         ] do
       {plan, c} = setup_plan(direction)
       {_, table} = c.checkpoint
-      c = c |> Map.delete(adapter) |> Map.put(:checkpoint, {InterruptedCheckpoint, table})
+      adapters = if leg == :xochi, do: [adapter, :poll_api], else: [adapter]
+      c = c |> Map.drop(adapters) |> Map.put(:checkpoint, {InterruptedCheckpoint, table})
       assert {:ok, _} = Composition.create("c", plan, c)
 
       {pid, ref} =
@@ -333,6 +340,157 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       assert recovered[leg].state == :ready
     end
   end
+
+  for expiry <- [:before_confirmation, :during_confirmation, :interrupted_confirmation] do
+    test "an expired unstarted Peer leg can be replaced after #{expiry}" do
+      {plan, context} = setup_plan("onramp")
+      clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
+      ledger = start_supervised!({Ledger, []})
+      peer = peer_fixture(clock, ledger, self())
+      first = fresh_peer_preview(peer)
+      plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
+      context = Map.delete(context, :peer_api)
+      initial = reviewed_peer(context, peer, first, "first")
+      assert {:ok, _} = Composition.create("c", plan, initial)
+      expiry = unquote(expiry)
+
+      assert {:ok, %{peer: %{state: :replacement_required}}} =
+               expire_unstarted(initial, clock, expiry)
+
+      refute_received {:widget, _}
+      assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 0)
+
+      assert {:error, :quote_expired} =
+               Ramps.status(
+                 first.operation_id,
+                 Map.put(initial.peer_context, :checkpoint, context.checkpoint)
+               )
+
+      fresh = fresh_peer_preview(peer)
+      next = reviewed_peer(context, peer, fresh, "replacement")
+      wrong = put_in(next.peer_context.agent_id, "other")
+
+      assert {:error, :reconcile_required} =
+               Composition.retry_peer("c", fresh.operation_id, wrong)
+
+      assert {:ok, %{peer: %{state: :ready}, peer_history: [%{state: :replacement_required}]}} =
+               Composition.retry_peer("c", fresh.operation_id, next)
+
+      refute_received :peer_consent
+      assert {:ok, %{peer: %{state: :in_doubt}}} = Composition.advance("c", :peer, :approve, next)
+      assert_received :peer_consent
+      assert_received {:widget, :intent_signaling}
+    end
+  end
+
+  defp expire_unstarted(context, clock, :before_confirmation) do
+    Agent.update(clock, &DateTime.add(&1, 61))
+    Composition.advance("c", :peer, :status, context)
+  end
+
+  defp expire_unstarted(context, clock, :during_confirmation) do
+    delayed =
+      put_in(context.peer_context.on_confirm, fn _, _ ->
+        Agent.update(clock, &DateTime.add(&1, 61))
+        :approve
+      end)
+
+    Composition.advance("c", :peer, :approve, delayed)
+  end
+
+  defp expire_unstarted(context, clock, :interrupted_confirmation) do
+    interrupted =
+      put_in(context.peer_context.on_confirm, fn _, _ -> Process.exit(self(), :kill) end)
+
+    {pid, ref} = spawn_monitor(fn -> Composition.advance("c", :peer, :approve, interrupted) end)
+    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+    Agent.update(clock, &DateTime.add(&1, 61))
+    Composition.advance("c", :peer, :status, context)
+  end
+
+  test "completed Peer status can finish index retirement on the original ledger" do
+    {plan, context} = setup_plan("onramp")
+    clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
+    ledger = start_supervised!({Ledger, []})
+    other = start_supervised!(Supervisor.child_spec({Ledger, []}, id: :replacement_ledger))
+    peer = peer_fixture(clock, ledger, self())
+    preview = fresh_peer_preview(peer)
+    plan = %{plan | peer_operation: preview.operation_id, peer_atomic: preview.receive["atomic"]}
+    c = reviewed_peer(Map.delete(context, :peer_api), peer, preview, "first")
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:ok, _} = Composition.advance("c", :peer, :approve, c)
+    assert_received {:widget, :intent_signaling}
+
+    {:ok, %{action_ref: ref}} =
+      Checkpoint.fetch(c.checkpoint, "peer_onramp:" <> preview.operation_id)
+
+    done = put_in(c.peer_context[:onramp_reader], {CompletedOnramp, nil})
+
+    assert {:ok, %{peer: %{state: :completed}}} =
+             Composition.advance("c", :peer, :status, put_in(done.peer_context.ledger, other))
+
+    assert Ledger.peer_reserved?(ledger, peer.agent_id, ref)
+    assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :status, done)
+    refute Ledger.peer_reserved?(ledger, peer.agent_id, ref)
+    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, done)
+    refute_received {:widget, _}
+  end
+
+  @tag :tmp_dir
+  test "a production route refuses an invalid ledger before consent and can retry", %{
+    tmp_dir: tmp
+  } do
+    {plan, context} = setup_plan("offramp")
+    ephemeral = start_supervised!({Ledger, []})
+    path = Path.join(tmp, "budget")
+    {:ok, identity} = Ledger.provision(path, [])
+    configure_production(identity)
+    {:ok, durable} = Ledger.start_link(journal: {path, identity})
+    c = built_in_route(context, ephemeral, fn -> 0 end, &successful_route/1)
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:error, :ledger_history_unavailable} = Composition.advance("c", :xochi, :approve, c)
+    assert {:ok, %{xochi: %{state: :ready, attempt: 0}}} = Composition.status("c", c)
+    refute_received {:approval, "xochi"}
+    refute_received {:quote_body, _}
+
+    fixed = put_in(c.xochi_context.ledger, durable)
+    denied = put_in(fixed.xochi_context.on_confirm, fn _, _ -> :deny end)
+
+    assert {:ok, %{xochi: %{state: :failed, receipt: %{failure_code: :approval_required}}}} =
+             Composition.advance("c", :xochi, :approve, denied)
+
+    assert Decimal.equal?(route_total(fixed), 0)
+
+    assert {:ok, %{xochi: %{state: :pending, attempt: 2}}} =
+             Composition.advance("c", :xochi, :approve, fixed)
+
+    assert Decimal.equal?(route_total(fixed), Decimal.new("0.5"))
+    assert :ok = GenServer.stop(durable)
+  end
+
+  test "built-in execution rejects a custom poll adapter before requesting consent" do
+    {plan, context} = setup_plan("offramp")
+    c = Map.delete(context, :execute_api)
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:error, :unsupported_route_adapters} = Composition.advance("c", :xochi, :approve, c)
+    assert {:ok, %{xochi: %{attempt: 0, state: :ready}}} = Composition.status("c", c)
+    refute_received {:approval, "xochi"}
+    refute_received {:xochi_poll, _}
+  end
+
+  defp configure_production(identity) do
+    for {key, value} <- [deployment: :production, peer_ledger_id: identity] do
+      previous = Application.fetch_env(:raxol_payments, key)
+      Application.put_env(:raxol_payments, key, value)
+
+      on_exit(fn -> restore_env(key, previous) end)
+    end
+  end
+
+  defp restore_env(key, {:ok, original}), do: Application.put_env(:raxol_payments, key, original)
+  defp restore_env(key, :error), do: Application.delete_env(:raxol_payments, key)
 
   test "an expired undispatched Peer debit is released before a fresh leg can be approved" do
     {plan, context} = setup_plan("onramp")
@@ -492,7 +650,12 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
           _ ->
             assert Plug.Conn.get_req_header(conn, "x-xochi-read-token") == [token]
             send(self(), :polled_owner_view)
-            Req.Test.json(conn, %{"intent_id" => "int_1", "status" => "refunded"})
+
+            Req.Test.json(conn, %{
+              "intent_id" => "int_1",
+              "status" => "refunded",
+              "refund_reason" => "synthetic provider note"
+            })
         end
       end)
 
@@ -513,10 +676,164 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
              Composition.advance("c", :xochi, :status, c)
 
     assert_received :polled_owner_view
+    assert {:ok, %{status: :refunded} = proof} = terminal_proof(c)
+    assert map_size(proof) == 1
+
+    # A restored terminal row from the prior version can replay without
+    # another provider request and is compacted before it is retained again.
+    old_return = {:error, Failure.from({:settlement, :refunded, "synthetic note"})}
+
+    :ok =
+      SettlementState.commit_terminal(
+        c.checkpoint,
+        "https://xochi.test",
+        "agent:route-agent",
+        "int_1",
+        %{status: :refunded, return: old_return},
+        after_expiry,
+        retain: true
+      )
+
     assert {:ok, %{xochi: %{state: :failed}}} = Composition.advance("c", :xochi, :status, c)
     refute_received :polled_owner_view
+    assert {:ok, ^proof} = terminal_proof(c)
     assert Decimal.equal?(route_total(c), 0)
   end
+
+  @tag :tmp_dir
+  test "delivered funds unlock the sibling while terminal accounting survives ledger reopen", %{
+    tmp_dir: tmp
+  } do
+    {plan, context} = setup_plan("offramp")
+    path = Path.join(tmp, "accounting")
+    {:ok, identity} = Ledger.provision(path, [])
+    opts = [journal: {path, identity}]
+    {:ok, ledger} = Ledger.start_link(opts)
+    provider = start_supervised!({Agent, fn -> "settling" end})
+    token = String.duplicate("C", 43)
+    c = built_in_route(context, ledger, fn -> 0 end, delivery_fixture(provider, token))
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :approve, c)
+    assert_received :route_dispatched
+
+    assert {:ok, %{xochi: %{state: :completed, accounting_pending: true}}} =
+             Composition.advance("c", :xochi, :status, c)
+
+    assert_received {:owner_poll, "settling"}
+    assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :approve, c)
+    assert_received {:peer, :approve, _}
+    attempt = Checkpoint.derive_key(["ramp-route", "c", 1])
+    assert Ledger.peer_reserved?(ledger, "route-agent", attempt)
+
+    :ok = GenServer.stop(ledger)
+    {:ok, restored} = Ledger.start_link(opts)
+    recovered = put_in(c.xochi_context.ledger, restored)
+    Agent.update(provider, fn _ -> "completed" end)
+
+    assert {:ok, %{state: :completed, xochi: %{state: :completed, accounting_pending: false}}} =
+             Composition.advance("c", :xochi, :status, recovered)
+
+    assert_received {:owner_poll, "completed"}
+    refute Ledger.peer_reserved?(restored, "route-agent", attempt)
+    assert Decimal.equal?(route_total(recovered), Decimal.new("0.5"))
+
+    assert {:ok, %{status: :completed, settlement_type: "public"} = proof} =
+             terminal_proof(recovered)
+
+    assert Map.keys(proof) |> Enum.sort() ==
+             Enum.sort([
+               :status,
+               :settlement_type,
+               :settlement_confirmed,
+               :settlement_chain_id,
+               :legs_withheld
+             ])
+
+    assert ReadTokenStore.fetch(
+             recovered.checkpoint,
+             "https://xochi.test",
+             "agent:route-agent",
+             "int_1",
+             0
+           ) == nil
+
+    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :status, recovered)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, recovered)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, recovered)
+    refute_received :route_dispatched
+    assert :ok = GenServer.stop(restored)
+  end
+
+  test "ordinary provider expiry retains the charge and does not permit route retry" do
+    {plan, context} = setup_plan("offramp")
+    ledger = start_supervised!({Ledger, []})
+    provider = start_supervised!({Agent, fn -> "expired" end})
+
+    c =
+      built_in_route(
+        context,
+        ledger,
+        fn -> 0 end,
+        delivery_fixture(provider, String.duplicate("C", 43))
+      )
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :approve, c)
+    assert_received :route_dispatched
+
+    assert {:ok, %{xochi: %{state: :failed, receipt: %{failure_code: :expired}}}} =
+             Composition.advance("c", :xochi, :status, c)
+
+    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, c)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+    assert Decimal.equal?(route_total(c), Decimal.new("0.5"))
+    assert {:ok, %{status: :expired}} = terminal_proof(c)
+    refute_received :route_dispatched
+  end
+
+  defp delivery_fixture(provider, token) do
+    fn conn ->
+      case conn.request_path do
+        "/api/intent/quote" ->
+          XochiFixture.serve_quote(conn, to_amount: "500000")
+
+        "/api/intent/execute" ->
+          send(self(), :route_dispatched)
+
+          Req.Test.json(conn, %{
+            "success" => true,
+            "intentId" => "int_1",
+            "status" => "executing",
+            "readToken" => token
+          })
+
+        _ ->
+          status = Agent.get(provider, & &1)
+          assert Plug.Conn.get_req_header(conn, "x-xochi-read-token") == [token]
+          send(self(), {:owner_poll, status})
+
+          Req.Test.json(conn, %{
+            "intent_id" => "int_1",
+            "status" => status,
+            "settlement_type" => "public",
+            "settlement_chain_id" => 8453,
+            "settlement_confirmed" => status != "expired",
+            "substatus_message" => "synthetic provider note"
+          })
+      end
+    end
+  end
+
+  defp terminal_proof(c),
+    do:
+      SettlementState.terminal(
+        c.checkpoint,
+        "https://xochi.test",
+        "agent:route-agent",
+        "int_1",
+        0
+      )
 
   defp interrupt_route(context, point) do
     {pid, ref} =

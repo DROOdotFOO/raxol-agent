@@ -119,7 +119,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
   defp poll_or_replay(params, context, config, principal, owner, intent_id) do
     case committed_terminal(context, config, principal, intent_id) do
       {:ok, terminal} ->
-        replay_terminal(context, intent_id, terminal)
+        replay_terminal(context, principal, intent_id, terminal)
 
       :error ->
         opts = poll_opts(params, context, principal, intent_id)
@@ -172,32 +172,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id,
          budget
        ) do
-    summary = summary(status, elapsed_ms, budget)
-    result = {:ok, summary}
-    commit_terminal(ctx, principal, id, status.status, result)
-
-    with :ok <- reconcile_terminal(ctx, id, status.status) do
-      announce_terminal(ctx, id, status)
-      result
-    end
-  end
-
-  defp handle_result(
-         {:ok, %IntentStatus{status: :refunded} = status, _elapsed_ms},
-         ctx,
-         principal,
-         _owner,
-         id,
-         _budget
-       ) do
-    reason = status.error || status.refund_reason || status.substatus_message
-    result = {:error, Failure.from({:settlement, :refunded, reason})}
-    commit_terminal(ctx, principal, id, status.status, result)
-
-    with :ok <- reconcile_terminal(ctx, id, status.status) do
-      announce_terminal(ctx, id, status)
-      result
-    end
+    terminal_result(ctx, principal, id, status, {:ok, summary(status, elapsed_ms, budget)})
   end
 
   defp handle_result(
@@ -208,14 +183,9 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id,
          _budget
        ) do
-    reason = status.error || status.substatus_message
+    reason = status.error || status.refund_reason || status.substatus_message
     result = {:error, Failure.from({:settlement, status.status, reason})}
-    commit_terminal(ctx, principal, id, status.status, result)
-
-    with :ok <- reconcile_terminal(ctx, id, status.status) do
-      announce_terminal(ctx, id, status)
-      result
-    end
+    terminal_result(ctx, principal, id, status, result)
   end
 
   defp handle_result(
@@ -261,9 +231,8 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
   end
 
   defp never_dispatched(%{composition_budget: {_, _, _}} = ctx, principal, _owner, id) do
-    result = {:error, Failure.from({:never_dispatched, id})}
-    :ok = commit_terminal(ctx, principal, id, :never_dispatched, result)
-    with :ok <- reconcile_terminal(ctx, id, :never_dispatched), do: result
+    status = %IntentStatus{intent_id: id, status: :never_dispatched, terminal: true}
+    terminal_result(ctx, principal, id, status, {:error, Failure.from({:never_dispatched, id})})
   end
 
   defp never_dispatched(ctx, principal, owner, id) do
@@ -291,13 +260,25 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     {:error, Failure.from({:stranded, id})}
   end
 
-  defp commit_terminal(ctx, principal, id, status, result) do
+  defp terminal_result(ctx, principal, id, status, result) do
+    record = %{status: status.status, return: result}
+    proof = if ctx[:composition_budget], do: compact_terminal(record), else: record
+
+    with :ok <- commit_terminal(ctx, principal, id, proof),
+         :ok <- compact_dispatch(ctx, id),
+         :ok <- reconcile_terminal(ctx, id, proof.status) do
+      announce_terminal_result(ctx, id, status)
+      terminal_return(proof, id)
+    end
+  end
+
+  defp commit_terminal(ctx, principal, id, proof) do
     SettlementState.commit_terminal(
       Map.get(ctx, :checkpoint),
       ctx.xochi_config.base_url,
       principal,
       id,
-      %{status: status, return: result},
+      proof,
       now(ctx),
       retain: not is_nil(ctx[:composition_budget])
     )
@@ -313,15 +294,88 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     )
   end
 
-  defp replay_terminal(ctx, id, %{status: status, return: result}) do
-    with :ok <- reconcile_terminal(ctx, id, status) do
-      if status != :never_dispatched do
-        announce_terminal(ctx, id, %IntentStatus{intent_id: id, status: status, terminal: true})
-      end
+  defp replay_terminal(ctx, principal, id, %{return: _} = old) do
+    if ctx[:composition_budget] do
+      proof = compact_terminal(old)
 
-      result
+      with :ok <- commit_terminal(ctx, principal, id, proof),
+           do: replay_disposition(ctx, id, proof)
+    else
+      replay_disposition(ctx, id, old)
     end
   end
+
+  defp replay_terminal(ctx, _principal, id, proof), do: replay_disposition(ctx, id, proof)
+
+  defp replay_disposition(ctx, id, %{status: status} = proof) do
+    with :ok <- compact_dispatch(ctx, id),
+         :ok <- reconcile_terminal(ctx, id, status) do
+      announce_terminal_result(ctx, id, %IntentStatus{
+        intent_id: id,
+        status: status,
+        terminal: true
+      })
+
+      terminal_return(proof, id)
+    end
+  end
+
+  defp compact_dispatch(%{composition_budget: {ref, _, _} = scope, checkpoint: store}, id) do
+    case Checkpoint.fetch(store, ref) do
+      {:ok, %{composition: ^scope, intent_id: ^id, summary: _} = old} ->
+        Checkpoint.put(store, ref, Map.delete(old, :summary))
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp compact_dispatch(_, _), do: :ok
+
+  defp compact_terminal(%{status: :completed, return: {:ok, receipt}}) do
+    chain = receipt[:settlement_chain_id]
+    type = receipt[:settlement_type]
+
+    %{
+      status: :completed,
+      settlement_confirmed: receipt[:settlement_confirmed] == true,
+      legs_withheld: receipt[:legs_withheld] == true,
+      settlement_chain_id: if(is_integer(chain) and chain in 1..9_007_199_254_740_991, do: chain),
+      settlement_type: if(type in ["public", "stealth", "shielded"], do: type)
+    }
+  end
+
+  defp compact_terminal(%{status: status})
+       when status in [:refunded, :expired, :never_dispatched],
+       do: %{status: status}
+
+  defp compact_terminal(_), do: %{status: :failed}
+
+  defp terminal_return(%{return: result}, _id), do: result
+
+  defp terminal_return(%{status: :completed} = proof, id),
+    do: {:ok, Map.merge(proof, %{intent_id: id, terminal: true, status: "completed"})}
+
+  defp terminal_return(%{status: :never_dispatched}, id),
+    do: {:error, Failure.from({:never_dispatched, id})}
+
+  defp terminal_return(%{status: status}, _id) do
+    failure = Failure.from({:settlement, status, {:composition_terminal, status}})
+
+    if status == :expired do
+      {:error,
+       %{
+         failure
+         | retryable?: false,
+           message: "The route expired. Its reservation is not available for retry."
+       }}
+    else
+      {:error, failure}
+    end
+  end
+
+  defp announce_terminal_result(_ctx, _id, %{status: :never_dispatched}), do: :ok
+  defp announce_terminal_result(ctx, id, status), do: announce_terminal(ctx, id, status)
 
   defp reconcile_terminal(%{composition_budget: {ref, identity, agent}} = ctx, _id, status) do
     if (Map.get(ctx, :agent_id, :unknown) == agent and ctx[:ledger]) &&

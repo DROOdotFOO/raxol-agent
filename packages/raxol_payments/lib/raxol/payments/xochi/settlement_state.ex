@@ -123,8 +123,9 @@ defmodule Raxol.Payments.Xochi.SettlementState do
 
     case Checkpoint.fetch(store, terminal_key(base_url, principal, intent_id)) do
       {:ok, %{kind: :xochi_terminal, principal: ^principal, result: result}} ->
-        ReadTokenStore.delete(store, base_url, principal, intent_id)
-        {:ok, result}
+        with :ok <- ReadTokenStore.delete(store, base_url, principal, intent_id) do
+          {:ok, result}
+        end
 
       _ ->
         :error
