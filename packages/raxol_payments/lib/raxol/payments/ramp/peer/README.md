@@ -76,7 +76,10 @@ proves no deposit was submitted. Review the fresh terms, put the new preview
 in context and pass `%{approved: true, expected_revision: revision,
 idempotency_key: fresh_key, quote_id: fresh_preview.quote_id}` to
 `Peer.recover(operation, "recover_peer", command, context)`. Keep the same
-wallet and deposit amount. An uncertain submission remains status-only.
+wallet and deposit amount. If initialization was interrupted before the first
+wallet handoff, renew the preview for the same operation and use
+`Peer.approve(operation, fresh_preview.quote_id, command, context)` with a
+fresh key and revision `"0"`. An uncertain submission remains status-only.
 
 The wallet reserves a nonce and durably saves the signed transaction's hash and
 expected calldata digest before broadcasting once. It never persists calldata,

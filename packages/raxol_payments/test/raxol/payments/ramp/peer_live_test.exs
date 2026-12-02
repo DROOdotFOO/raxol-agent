@@ -438,6 +438,51 @@ defmodule Raxol.Payments.Ramp.PeerLiveTest do
     refute_received :sign_requested
   end
 
+  test "maker approval renews an expired preview after initial registration interruption", %{c: c} do
+    c = preview(c)
+    c = %{c | preview: %{c.preview | expires_at: DateTime.to_iso8601(DateTime.add(@now, 1))}}
+    {_, table} = c.checkpoint
+    c = %{c | checkpoint: {CrashCheckpoint, table}}
+    op = c.preview.operation_id
+    key = "peer_maker:" <> op
+    cmd = %{approved: true, expected_revision: "0", idempotency_key: "initializing"}
+
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.put(CrashCheckpoint, fn
+          {:before_put, ^key, %{revision: "1"}} -> true
+          _ -> false
+        end)
+
+        Peer.approve(op, c.preview.quote_id, cmd, c)
+      end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+    assert {:ok, %{initializing: true}} = Checkpoint.fetch(c.checkpoint, key)
+    assert {:ok, %{total: total}} = Mapping.fetch_maker(c, op)
+    assert total == c.preview.pay["atomic"]
+    refute_received :sign_requested
+
+    assert {:error, :session_conflict, _} =
+             Peer.approve(op, c.preview.quote_id, %{cmd | idempotency_key: "other"}, c)
+
+    future = %{c | now: fn -> DateTime.add(@now, 2) end}
+    assert {:error, :session_conflict, _} = Peer.approve(op, c.preview.quote_id, cmd, future)
+
+    renewed = Map.put(future, :resume_operation_ref, op)
+    assert {:ok, [offer]} = Peer.capabilities(renewed)
+
+    assert {:ok, fresh} =
+             Peer.preview(renewed.intent, offer.offer_id, offer.capability_revision, renewed)
+
+    assert fresh.operation_id == op and fresh.quote_id != c.preview.quote_id
+
+    fresh_context = %{future | preview: fresh}
+    renewed_command = %{cmd | idempotency_key: "renewed"}
+    assert {:ok, _} = Peer.approve(op, fresh.quote_id, renewed_command, fresh_context)
+    assert_received :sign_requested
+  end
+
   test "an expired quote can be renewed after proven pre-submission cancellation", %{c: c} do
     c = preview(c)
     op = c.preview.operation_id

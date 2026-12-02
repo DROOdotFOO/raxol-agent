@@ -334,9 +334,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
           snapshot(record.snapshot.operation_id, next_revision(record), "in_doubt", context)
     }
 
-    case save(pending, context) do
-      :ok -> finish_stage(pending, widget(context, stage, pending.snapshot), context)
-      _ -> {:error, :checkpoint_unavailable}
+    with :ok <- save(pending, context) do
+      finish_stage(pending, widget(context, stage, pending.snapshot), context)
     end
   end
 

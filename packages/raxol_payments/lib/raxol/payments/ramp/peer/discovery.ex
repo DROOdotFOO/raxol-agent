@@ -63,28 +63,46 @@ defmodule Raxol.Payments.Ramp.Peer.Discovery do
   end
 
   defp operation_ref(%{resume_operation_ref: operation} = context) do
-    {:ok, %{pending_action_ref: nil, snapshot: %{peer: %{"state" => "action_required"}}} = record} =
-      Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation)
-
-    {:ok, mapping} = Mapping.fetch_maker(context, operation)
-
-    true =
-      record[:initializing] != true and is_nil(mapping[:deposit_id]) and
-        is_nil(mapping[:creation_tx_hash]) and
-        (record[:deposit_unsubmitted] == true or mapping[:approval_confirmed] == true or
-           mapping[:pending_resolved] == true)
-
+    {:ok, _} = renewal_total(operation, context)
     operation
   end
 
   defp operation_ref(_), do: "op_" <> random()
 
-  defp renewal_amount?(operation, pay, %{resume_operation_ref: operation} = context) do
-    with {:ok, %{total: total}} <- Mapping.fetch_maker(context, operation),
-         do: total == Integer.to_string(pay)
-  end
+  defp renewal_amount?(operation, pay, %{resume_operation_ref: operation} = context),
+    do: renewal_total(operation, context) == {:ok, Integer.to_string(pay)}
 
   defp renewal_amount?(_, _, _), do: true
+
+  defp renewal_total(operation, context) do
+    with {:ok, record} <- Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation) do
+      mapping = Mapping.fetch_maker(context, operation)
+      renewable_total(record, mapping, context)
+    end
+  end
+
+  defp renewable_total(
+         %{initializing: true, owner: owner, initial_total: total},
+         mapping,
+         context
+       ) do
+    if LiveReads.same?(owner, context.user) and
+         mapping in [:error, {:ok, %{owner: owner, total: total}}],
+       do: {:ok, total}
+  end
+
+  defp renewable_total(
+         %{pending_action_ref: nil, snapshot: %{peer: %{"state" => "action_required"}}} = record,
+         {:ok, mapping},
+         _context
+       ) do
+    if is_nil(mapping[:deposit_id]) and is_nil(mapping[:creation_tx_hash]) and
+         (record[:deposit_unsubmitted] == true or mapping[:approval_confirmed] == true or
+            mapping[:pending_resolved] == true),
+       do: {:ok, mapping.total}
+  end
+
+  defp renewable_total(_, _, _), do: :error
 
   defp offer(intent, rail, context) do
     terms = LiveReads.terms!(context, intent, rail)

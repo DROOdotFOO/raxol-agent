@@ -42,13 +42,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
         {:error, :operation_not_found}
 
       {:ok, %{initializing: true} = record} ->
-        with true <- record.approval == approval(quote, command),
-             {:ok, preview, intent} <- deposit_review(operation, context),
-             true <- record.reviewed_terms == reviewed_terms(preview, intent) do
-          initialize_deposit(operation, preview, intent, record, command, context)
-        else
-          _ -> Recovery.conflict(record)
-        end
+        retry_registration(operation, quote, record, command, context)
 
       {:ok, record} ->
         if record[:approval] == approval(quote, command),
@@ -57,6 +51,42 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
       :error ->
         begin_deposit(operation, quote, command, context)
+    end
+  end
+
+  defp retry_registration(operation, quote, record, command, context) do
+    with {:ok, preview, intent} <- deposit_review(operation, context),
+         true <- preview.quote_id == quote,
+         :ok <- command_valid(command, record.revision),
+         {:ok, reviewed} <- registration_review(record, preview, intent, command),
+         :ok <- Checkpoint.put(context.checkpoint, key(operation), reviewed) do
+      initialize_deposit(operation, preview, intent, reviewed, command, context)
+    else
+      _ -> Recovery.conflict(record)
+    end
+  end
+
+  defp registration_review(record, preview, intent, command) do
+    review = reviewed_terms(preview, intent)
+    approved = approval(preview.quote_id, command)
+
+    cond do
+      record.approval == approved and record.reviewed_terms == review ->
+        {:ok, record}
+
+      record.initial_total == preview.pay["atomic"] and
+        preview.quote_id != elem(record.reviewed_terms, 0) and
+          command.idempotency_key != record.idempotency_key ->
+        {:ok,
+         %{
+           record
+           | approval: approved,
+             reviewed_terms: review,
+             idempotency_key: command.idempotency_key
+         }}
+
+      true ->
+        {:error, :session_conflict}
     end
   end
 
@@ -156,6 +186,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
           snapshot: snapshot(operation, "0", "in_doubt", ["check_status"], context),
           approval: approval(quote, command),
           initializing: true,
+          initial_total: preview.pay["atomic"],
           owner: context.wallet_principal,
           reviewed_terms: reviewed_terms(preview, intent)
         })
@@ -213,7 +244,7 @@ defmodule Raxol.Payments.Ramp.Peer.Maker do
 
     reserved =
       previous
-      |> Map.delete(:initializing)
+      |> Map.drop([:initializing, :initial_total])
       |> Map.merge(record(operation, revision, command.idempotency_key, pending, context))
 
     # Until the mapping has this pending ref, it represents a request that has
