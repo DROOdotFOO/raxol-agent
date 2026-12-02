@@ -16,8 +16,10 @@ defmodule Mix.Tasks.Raxol.Broker.Replay do
   runs. A journal whose hash chain does not verify is refused, with the
   offset of the first broken record.
 
-  Account numbers are printed as `[account]` so the output can be shared
-  (see `Raxol.Broker.Journal.Replay`); `--unredacted` prints them.
+  Recognized account numbers are masked by default. Keep replay private:
+  provider content, order identifiers and exact amounts may still appear.
+  `--unredacted` prints account numbers. Use `mix raxol.broker.evidence`
+  for a minimized checkpoint export.
   """
 
   use Mix.Task

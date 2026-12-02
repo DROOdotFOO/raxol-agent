@@ -44,8 +44,17 @@ No arming, order action, credential refresh or policy access occurred.
 
 ## Quick start
 
-Limits come first: nothing stores a credential before the policy file
-loads. Run these from your project, in this order.
+Limits come first. Run these commands from `packages/raxol_broker` in the
+reviewed broker source checkout, using its lockfile. Run `mix deps.get
+--check-locked` before starting IEx. Use a fresh journal path for this setup
+so startup begins disarmed.
+
+Choose the journal before running any of the steps below.
+
+```sh
+export RAXOL_BROKER_JOURNAL="$HOME/.raxol/broker/first-run-journal"
+test ! -e "$RAXOL_BROKER_JOURNAL"
+```
 
 1. Write the policy.
 
@@ -83,11 +92,33 @@ loads. Run these from your project, in this order.
 
    Expect `added dip_buy-F (dip_buy symbol=F usd=25)`.
 
-5. Start the broker in `iex -S mix` (see "Quote feed" for the
-   `Raxol.Broker.Supervisor` children) and open the dashboard with
-   `Raxol.run(Raxol.Broker.Dashboard)`. Expect `mode: DISARMED` and the
-   strategy `running`; its intents are journaled as dry run and nothing is
-   sent.
+5. Start the supervisor from `iex -S mix`. Use the same journal as in the
+   previous steps and the account reported by `connect`. The executor and
+   the read-only client both use the credential stored by `connect`.
+
+   ```elixir
+   alias Raxol.Broker.{Executor, Journal, Mode, PolicyFile, Supervisor}
+   {:ok, policy} = PolicyFile.load(PolicyFile.filename())
+   journal = Journal.path()
+   account = "ACCOUNT_FROM_CONNECT" # replace with the account reported by connect
+   executor = [
+     mode: :live, session: [], credential: [], account_number: account,
+     policy: policy, require_customer_approval: true
+   ]
+   {:ok, _broker} = Supervisor.start_link(
+     journal: [path: journal], executor: executor, client: [],
+     feed: [interval: 15_000], strategies: [], heartbeat: []
+   )
+   :ok = Executor.await_port(Executor, 5_000)
+   :ok = Journal.verify(Journal)
+   :disarmed = Mode.current(Journal)
+   ```
+
+   Open the terminal dashboard with `Raxol.run(Raxol.Broker.Dashboard)`.
+   Expect `mode: DISARMED` and the strategy `running`. The example enables
+   the optional heartbeat with the policy timeout. It also enables the
+   controlled canary's customer-approval guard, which requires positive
+   approval evidence in each order review.
 
    Keep the read-only client and supervisor running across New York
    midnight when `drawdown_halt` is configured. The executor's account
@@ -379,12 +410,13 @@ A person answers an ASK later with `approve(executor, token, "name")`,
   not record comes back with `journaled: false`. While the port is not
   connected the executor stays up and refuses with
   `{:error, :port_not_ready}` until it reconnects.
-* **Armed or disarmed.** No ordinary order tool is sent unless the latest
-  mode record is `armed` (see "Arming"). Disarmed intents fetch no context:
-  a minimal `mode: dry_run` group closes `not_armed`, and `run/3` returns
-  `{:error, :not_armed}`. Mode is read again before `placing`, so disarming
-  also stops a parked or in-review group. Only the kill's human cancels
-  and declines bypass arming.
+* **Armed or disarmed.** Ordinary orders need an arm for the journal,
+  account, policy and, for Robinhood, the OAuth registration. Disarmed
+  intents fetch no context and close `not_armed`. A fresh arm starts a
+  new generation. The journal checks that generation and the halt fence
+  when accepting `placing`. Once that append is accepted, the send is
+  in flight and can have an unknown outcome. Human cancels of known
+  orders and declines of known approvals remain available while disarmed.
 * **Sessions.** `mode: :dry_run` (the default) refuses a session that is not
   marked `sandbox: true` or whose URL is on `robinhood.com`. `mode: :live`
   admits Robinhood; with `credential: [store: ..., auth: ...]` the session
@@ -420,9 +452,18 @@ They do not satisfy or waive the live-pagination evidence gate.
 ```sh
 mix raxol.broker.connect --account NUMBER   # policy file first, then sign-in, pin and drift report
 mix raxol.broker.inspect --sample "buy F 1 @ 12.25"
-mix raxol.broker.arm --account NUMBER       # checks, then type ARM
-mix raxol.broker.disarm
 ```
+
+After the supervisor starts, run these tasks in its owning IEx session.
+
+```elixir
+Mix.Task.rerun("raxol.broker.arm", ["--account", account])
+Mix.Task.rerun("raxol.broker.disarm")
+```
+
+A shell process cannot open the writer while the broker owns it. In IEx,
+an explicit `--journal` on a task that uses the running writer must match
+its directory. Replay and evidence read an explicitly selected path directly.
 
 `connect` refuses to run unless `broker.policy.exs` loads, so limits exist
 before a credential is stored. It signs in, stores the credential
@@ -448,9 +489,13 @@ confirmation shows whether Robinhood's own trade approvals are on
 (`human_must_approve_trades`), and the `armed` record keeps it. Only the
 owner can change that setting, in the app. `disarm` writes a `disarmed`
 record unconditionally.
-The journal commits arming only if its mode generation has not changed
-since the checks began and no halt marker exists. A kill or other mode
-change while the confirmation prompt waits requires starting arm again.
+The checked policy, pinned account and OAuth registration must match the
+executor configuration. The journal commits the arm only if its generation
+still matches and neither a halt marker nor an incomplete halt blocks it.
+Restarting with the same configuration preserves a bound arm. Historical
+arms without a complete binding, a changed account or policy, and a new
+OAuth registration require fresh confirmation. Token rotation within the
+same registration preserves the binding.
 An off setting refuses with `{:approvals_off, account}` before confirmation
 and writes nothing; an unreadable setting also refuses.
 
@@ -492,8 +537,10 @@ approval's `by` and the kill's trigger record. The terminal's operator is
 `terminal:<OS user>`. An SSH session's comes from the server's
 `:tenant_opts` for the authenticated user. LiveView uses
 `liveview:<user>` only when TEALive forwards an authenticated session
-identity with `authenticated_user_key: "user_id"` (requires the runtime
-identity-forwarding change). Protect the route with your application's
+identity with `authenticated_user_key: "user_id"`. Browser operator access
+requires the upstream runtime identity-forwarding change and a verified
+broker/runtime pairing. The locked broker package test alone does not
+exercise that pairing. Protect the route with your application's
 authentication; never set that session key from untrusted input. Missing or
 malformed identities and headless sessions remain read-only.
 
@@ -521,14 +568,19 @@ When the executor first connects, and every five minutes after
 
 | Open outcome | Read | Resolution |
 | --- | --- | --- |
-| `:unknown` or `crash_outcome_unknown` | every page of `get_equity_orders` (agent-initiated, since its day), matched on the `ref_id` sent | `placed` keeps counting; `absent` stops counting and frees the intent, only when every page was read, the `placing` is at least two minutes old (`:reconcile_min_age_ms`), and the review did not ask for the owner's approval |
+| `:unknown` or `crash_outcome_unknown` | every page of `get_equity_orders` (agent-initiated, since its day), matched on the `ref_id` sent | `placed` keeps counting; `absent` stops counting and frees the intent, only when every page and row identity are unambiguous, the `placing` is at least two minutes old (`:reconcile_min_age_ms`), and the review did not ask for the owner's approval |
 | `:pending_approval` | `get_trade_approvals` with the `approval_ids` from the place response, 100 per call | `approved` keeps counting; `declined` or `expired` releases the cap and frees the intent; still pending stays open |
 
 An order made from an approved proposal carries the approval id, not the
 `ref_id` sent, so an unknown order whose review asked for approval is never
 taken for absent: it keeps counting toward the daily cap. Only the journal's
 claimant, the executor, may write a `resolve` record.
-`Raxol.Broker.Executor.reconcile/2` runs it on demand.
+`Raxol.Broker.Executor.reconcile/2` runs it on demand. A partial failure
+returns `{:error, %{resolved: results, failures: failures}}` with only
+durably recorded resolutions in `results`. Orders and approvals with
+ambiguous identities keep their cap and duplicate reservations. Historical
+unresolved groups whose placing records lack an account stay reserved
+because the broker cannot prove which account to query.
 
 ## Kill switch and dead-man switch
 
@@ -539,35 +591,28 @@ Mix.Task.rerun("raxol.broker.beat")
 ```
 
 `Raxol.Broker.Halt.kill/1` (the task, or `K` then `y` on an operator's
-dashboard) disarms, stops every strategy runner, lists the account's open
-agent-initiated equity orders (`get_equity_orders`, `agent_initiated:
-true`, one listing per open state in lifecycle order, every page) and its
-pending trade approvals (`get_trade_approvals`, every page), then cancels
-each order and declines each approval through the executor, all in
-parallel, each call bounded (10 s by default), and journals a `halt`
-record naming the trigger and how each one ended. A cancel past the bound
-is journaled `unknown` with `:timeout` and reported; nothing is retried,
-but every kill uses its own intent ids, so running it again sends that
-cancel again. A listing that fails is reported as incomplete, and the
-orders that were read are still cancelled. `decline_trade_approval` is on
-the catalog's write allowlist and is reachable only through
-`Raxol.Broker.Executor.Place`. The baseline kill-to-all-cancelled latency
-against the Fake is in `bench/kill_latency.md`.
+dashboard) journals a disarm and an arming fence, stops the strategy runners,
+then lists pending approvals before scanning open agent-initiated equity
+orders (one listing per open state in lifecycle order, every page). It
+cancels recognized open orders and declines recognized pending approvals
+with up to 16 calls in flight, each bounded (10 s by default). A bounded rescan after
+decline attempts looks for orders created while approvals were settling.
+Incomplete listings and every write outcome are journaled. A timed-out
+cancel is recorded as `unknown`; a fresh sweep can retry it if it is still
+listed. The executor does not repeat acknowledged cancels or declines,
+including after restart. Check the Robinhood app for final order status.
 
 From another shell, `mix raxol.broker.kill --journal PATH` submits an empty,
-owner-checked 0600 `halt.request` in the private journal directory when the
-writer lock is held. Its presence blocks new orders and arming immediately.
-The broker's supervised `HaltRequest` polls every 100 ms, disarms once, and runs
-the same kill path, including cancels and declines. No node cookie or RPC
-endpoint is exposed, and the file accepts no payload or trade operation.
-Submission is **not cancellation confirmation**: inspect the halt journal
-and the Robinhood app. If the executor is not ready, the marker stays and
-an off-process worker waits for readiness with a bound and backoff, without
-repeated disarm/halt journal writes. Unsafe markers block trading and are
-reported with repair guidance, not repeatedly logged every poll.
-Without a running broker, the task opens the journal and disarms only.
-Cross-shell requests use the broker's default 10 s per-call bound;
-`--bound` overrides calls only when the task runs in the broker's VM.
+owner-checked 0600 `halt.request` to a journal whose writer lock is held.
+The marker blocks ordinary placement and arming immediately. The supervised
+worker polls every 100 ms and waits for a ready executor with backoff.
+Submission does not confirm any cancellation. Incomplete work keeps the
+marker and the journal's arming fence. After checking the reported issue
+and the app, rerun `Mix.Task.rerun("raxol.broker.kill")` in the owning IEx VM
+for a fresh sweep. Only a durably complete sweep clears the fence.
+Unsafe marker files must be repaired from the owner's shell. Without a
+running executor, the CLI records disarm and an incomplete halt. The
+`--bound` override applies to a kill run from the owning VM.
 
 `Raxol.Broker.Heartbeat` is the dead-man switch: with no beat within the
 policy's `dead_man_timeout` (24 hours by default, `:off` to disable) it
@@ -631,6 +676,29 @@ children = [
 ]
 ```
 
+### Offline disarmed setup
+
+Run this in `iex -S mix` from the package on a fresh journal path. The
+Fake uses an in-process session and a separate read client without loading
+operator credentials.
+
+```elixir
+alias Raxol.Broker.{Executor, Journal, Mode, PolicyFile, Supervisor}
+alias Raxol.Broker.MCP.Fake
+fake = Fake.start(trade_approvals: true)
+{:ok, policy} = PolicyFile.new(Decimal.new("25"), Decimal.new("100"))
+path = Path.join(System.tmp_dir!(), "broker-fake-#{System.unique_integer([:positive])}")
+{:ok, _broker} = Supervisor.start_link(
+  journal: [path: path],
+  executor: [session: Fake.session(fake), account_number: "FAKE-0001", policy: policy],
+  client: Fake.client_opts(fake),
+  feed: [interval: 15_000], strategies: [], heartbeat: []
+)
+:ok = Executor.await_port(Executor, 5_000)
+:ok = Journal.verify(Journal)
+:disarmed = Mode.current(Journal)
+```
+
 ## Decision journal
 
 `Raxol.Broker.Journal` is a hash-chained journal at `~/.raxol/broker/journal` (or
@@ -667,9 +735,11 @@ and outcome. Rules before a denying rule show `pass` (they allowed or asked)
 and rules after it `not run`, because the policy stops at the first DENY.
 Control characters in recorded text are printed escaped, never raw. The task
 reads without taking the writer lock, so it works while the broker runs, and
-refuses a journal whose chain does not verify. Account numbers, wherever
-they appear in recorded responses, print as `[account]` so a replay can be
-shared; `--unredacted` prints them.
+refuses a journal whose chain does not verify. Replay masks recognized
+account numbers by default; `--unredacted` shows them. Keep either replay
+private: it can include raw provider responses, order or approval IDs,
+exact amounts and other account details. Use the minimized evidence export
+below for sharing.
 
 ### Redacted checkpoint evidence
 

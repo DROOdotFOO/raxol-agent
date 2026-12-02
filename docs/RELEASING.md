@@ -110,6 +110,12 @@ schema differs from that capture, so a tag records exactly what may trade.
 - In `packages/raxol_broker/CHANGELOG.md`, replace `Unreleased` in the
   version heading with the date, in the release pull request.
 
+For a browser-operator release, record the exact broker integration commit
+and the exact runtime commit used via `RAXOL_PATH`. Require verification of
+authenticated identity forwarding with that pair and the broker's patched
+lockfile before enabling browser operator access. The canonical package
+gate uses the locked dependencies.
+
 ## 2. The gate
 
 From `packages/raxol_broker`, with the toolchain above and `MIX_ENV=test`:
