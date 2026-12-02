@@ -324,6 +324,39 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentRecoveryTest do
       end
     end
 
+    test "retained dispatch evidence survives sweeps while submission is pending" do
+      store = Checkpoint.ETS.new()
+
+      stub(fn conn ->
+        case conn.request_path do
+          "/api/intent/quote" ->
+            serve_quote(conn)
+
+          "/api/intent/execute" ->
+            :ok = Checkpoint.sweep_expired(store, System.system_time(:second) + 1_000_000_000)
+            assert {:ok, %{intent_id: "int_1"}} = Checkpoint.fetch(store, "pay-1")
+
+            Req.Test.json(conn, %{
+              "success" => true,
+              "intentId" => "int_1",
+              "status" => "executing",
+              "stealthAddress" => "0xstealth"
+            })
+        end
+      end)
+
+      ctx = %{
+        wallet: SpyWallet,
+        xochi_config: config(),
+        policy: policy(),
+        checkpoint: store,
+        idempotency_key: "pay-1",
+        retain_dispatch_checkpoint: true
+      }
+
+      assert {:ok, _} = ExecuteXochiIntent.run(base_params(%{}), ctx)
+    end
+
     test "records the in-flight intent in the checkpoint after submitting" do
       stub_quote_and_execute()
       ledger = start_supervised!({Ledger, [name: nil]})
