@@ -126,6 +126,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent.{Dispatch, Floor}
   alias Raxol.Payments.Actions.SpendGate
   alias Raxol.Payments.{Assets, Checkpoint, Failure, Router}
+  alias Raxol.Payments.Deployment
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Xochi.{Client, Stealth, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.QuoteRequest
@@ -242,7 +243,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
         Application.get_env(
           :raxol_payments,
           :require_checkpoint,
-          Raxol.Payments.Deployment.production?()
+          Deployment.production?()
         )
     end
   end

@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Actions.Payments.TransferTest do
 
   alias Raxol.Payments.Actions.Payments.Transfer
   alias Raxol.Payments.{Ledger, SpendingPolicy}
+  alias Raxol.Payments.Prices.Static
 
   defmodule StubWallet do
     @moduledoc false
@@ -70,7 +71,7 @@ defmodule Raxol.Payments.Actions.Payments.TransferTest do
       ledger: ledger,
       policy: policy(),
       agent_id: "a1",
-      price_fn: Raxol.Payments.Prices.Static.price_fn(%{"WETH" => "3000"})
+      price_fn: Static.price_fn(%{"WETH" => "3000"})
     }
 
     assert {:ok, %{amount: "0.0002", reserved: reserved}} =

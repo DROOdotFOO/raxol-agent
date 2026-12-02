@@ -21,6 +21,7 @@ defmodule Raxol.Payments.Wallets.Op do
   use Raxol.Core.Behaviours.BaseManager
 
   alias Raxol.Agent.Secret
+  alias Raxol.Payments.EIP712
 
   @default_chain_id 8453
 
@@ -147,7 +148,7 @@ defmodule Raxol.Payments.Wallets.Op do
        %{
          state
          | privkey: secret,
-           address: Raxol.Payments.EIP712.address_from_pubkey(pubkey)
+           address: EIP712.address_from_pubkey(pubkey)
        }}
     end
   end
@@ -175,7 +176,7 @@ defmodule Raxol.Payments.Wallets.Op do
 
     case ExSecp256k1.sign(hash, privkey) do
       {:ok, signature} ->
-        {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+        {:ok, EIP712.pack_signature(signature)}
 
       {:error, reason} ->
         {:error, {:sign_failed, reason}}
@@ -183,10 +184,10 @@ defmodule Raxol.Payments.Wallets.Op do
   end
 
   defp do_sign_typed_data(privkey, domain, types, message) do
-    with {:ok, hash} <- Raxol.Payments.EIP712.hash(domain, types, message) do
+    with {:ok, hash} <- EIP712.hash(domain, types, message) do
       case ExSecp256k1.sign(hash, privkey) do
         {:ok, signature} ->
-          {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+          {:ok, EIP712.pack_signature(signature)}
 
         {:error, reason} ->
           {:error, {:sign_failed, reason}}
@@ -197,7 +198,7 @@ defmodule Raxol.Payments.Wallets.Op do
   defp do_sign_hash(privkey, <<_::binary-size(32)>> = digest) do
     case ExSecp256k1.sign(digest, privkey) do
       {:ok, signature} ->
-        {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+        {:ok, EIP712.pack_signature(signature)}
 
       {:error, reason} ->
         {:error, {:sign_failed, reason}}

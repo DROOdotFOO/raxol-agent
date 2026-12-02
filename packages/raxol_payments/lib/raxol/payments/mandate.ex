@@ -47,6 +47,8 @@ defmodule Raxol.Payments.Mandate do
   not a transaction; the pin keeps the type hash stable across deployments.
   """
 
+  alias Raxol.Payments.EIP712
+
   @type scope :: String.t()
   @type hex_address :: String.t()
   @type hex_signature :: String.t()
@@ -189,7 +191,7 @@ defmodule Raxol.Payments.Mandate do
   @spec digest(t()) :: {:ok, <<_::256>>} | {:error, term()}
   def digest(%__MODULE__{} = m) do
     {domain, types, message} = typed_data(m)
-    Raxol.Payments.EIP712.hash(domain, types, message)
+    EIP712.hash(domain, types, message)
   end
 
   @doc """

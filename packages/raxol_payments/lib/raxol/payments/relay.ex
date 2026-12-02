@@ -9,7 +9,7 @@ defmodule Raxol.Payments.Relay do
 
   alias Raxol.Payments.Poll
   alias Raxol.Payments.Relay.Client
-  alias Raxol.Payments.Relay.Schemas.{QuoteRequest, ExecuteRequest, StatusResponse}
+  alias Raxol.Payments.Relay.Schemas.{ExecuteRequest, QuoteRequest, StatusResponse}
 
   @doc "Request a Tron cross-chain quote (with a deposit address)."
   @spec get_quote(Client.config(), QuoteRequest.t()) ::

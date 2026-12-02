@@ -28,6 +28,7 @@ defmodule Raxol.Payments.Xochi.StealthConformanceTest do
 
   use ExUnit.Case, async: true
 
+  alias Raxol.Agent.Secret
   alias Raxol.Payments.Xochi.Stealth
 
   @moduletag :stealth_conformance
@@ -66,12 +67,12 @@ defmodule Raxol.Payments.Xochi.StealthConformanceTest do
       {sp_priv, sp_pub} = keys.spending
       {vp_priv, vp_pub} = keys.viewing
 
-      assert hex(Raxol.Agent.Secret.reveal(sp_priv)) == norm(v["spending_priv"]),
+      assert hex(Secret.reveal(sp_priv)) == norm(v["spending_priv"]),
              "spending_priv (#{v["name"]})"
 
       assert hex(sp_pub) == norm(v["spending_pub"]), "spending_pub (#{v["name"]})"
 
-      assert hex(Raxol.Agent.Secret.reveal(vp_priv)) == norm(v["viewing_priv"]),
+      assert hex(Secret.reveal(vp_priv)) == norm(v["viewing_priv"]),
              "viewing_priv (#{v["name"]})"
 
       assert hex(vp_pub) == norm(v["viewing_pub"]), "viewing_pub (#{v["name"]})"

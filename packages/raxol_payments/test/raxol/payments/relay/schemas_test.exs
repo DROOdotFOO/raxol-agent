@@ -2,7 +2,7 @@ defmodule Raxol.Payments.Relay.SchemasTest do
   use ExUnit.Case, async: true
 
   alias Raxol.Payments.Relay.Schemas
-  alias Raxol.Payments.Relay.Schemas.{QuoteRequest, QuoteResponse, ExecuteRequest, StatusResponse}
+  alias Raxol.Payments.Relay.Schemas.{ExecuteRequest, QuoteRequest, QuoteResponse, StatusResponse}
 
   @tron Schemas.tron_chain_id()
   @tron_addr "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"

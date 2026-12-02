@@ -59,6 +59,7 @@ defmodule Raxol.Payments.Xochi.SwapAnnouncer do
       verified Xochi-side.
   """
 
+  alias Raxol.Payments.Deployment
   alias Raxol.Payments.Xochi.{AgentStream, SwapRouteStore}
   alias Raxol.Payments.Xochi.Schemas.{IntentStatus, QuoteRequest, QuoteResponse}
 
@@ -273,7 +274,7 @@ defmodule Raxol.Payments.Xochi.SwapAnnouncer do
         Application.get_env(
           :raxol_payments,
           :require_topic_mandate_binding,
-          Raxol.Payments.Deployment.production?()
+          Deployment.production?()
         )
     end
   end

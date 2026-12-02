@@ -23,7 +23,7 @@ defmodule Raxol.Payments.Relay.Client do
 
   alias Raxol.Agent.Secret
   alias Raxol.Payments.Redact
-  alias Raxol.Payments.Relay.Schemas.{QuoteRequest, QuoteResponse, ExecuteRequest, StatusResponse}
+  alias Raxol.Payments.Relay.Schemas.{ExecuteRequest, QuoteRequest, QuoteResponse, StatusResponse}
   alias Raxol.Payments.Xochi.Client, as: XochiClient
 
   @type config :: %{

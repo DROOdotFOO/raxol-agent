@@ -58,6 +58,7 @@ defmodule Raxol.Payments.Req.AutoPay do
 
   require Logger
 
+  alias Raxol.Payments.Headers
   alias Raxol.Payments.{Ledger, PolicyGate, Protocol, SpendingPolicy}
   alias Raxol.Payments.Req.CrossOrigin
 
@@ -140,7 +141,7 @@ defmodule Raxol.Payments.Req.AutoPay do
   defp handle_response({request, %Req.Response{status: 402} = response}, opts) do
     wallet = Keyword.fetch!(opts, :wallet)
     protocols = Keyword.get(opts, :protocols, @default_protocols)
-    headers = Raxol.Payments.Headers.flatten(response.headers)
+    headers = Headers.flatten(response.headers)
 
     with {:ok, protocol_mod, challenge} <- detect_and_parse(protocols, headers),
          :ok <- require_policy_unit(challenge, Keyword.fetch!(opts, :policy)) do

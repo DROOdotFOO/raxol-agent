@@ -21,6 +21,8 @@ defmodule Raxol.Payments.Conformance.Permit2ConformanceTest do
     @moduledoc false
     @behaviour Raxol.Payments.Wallet
 
+    alias Raxol.Payments.EIP712
+
     @key Base.decode16!("0000000000000000000000000000000000000000000000000000000000000001")
 
     @impl true
@@ -34,16 +36,16 @@ defmodule Raxol.Payments.Conformance.Permit2ConformanceTest do
 
     @impl true
     def sign_typed_data(domain, types, message) do
-      with {:ok, digest} <- Raxol.Payments.EIP712.hash(domain, types, message),
+      with {:ok, digest} <- EIP712.hash(domain, types, message),
            {:ok, signature} <- ExSecp256k1.sign(digest, @key) do
-        {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+        {:ok, EIP712.pack_signature(signature)}
       end
     end
 
     @impl true
     def sign_hash(<<digest::binary-size(32)>>) do
       {:ok, signature} = ExSecp256k1.sign(digest, @key)
-      {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+      {:ok, EIP712.pack_signature(signature)}
     end
   end
 

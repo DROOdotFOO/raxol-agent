@@ -1,8 +1,8 @@
 defmodule Raxol.Payments.SpendingHookTest do
   use ExUnit.Case, async: false
 
-  alias Raxol.Payments.{Ledger, SpendingHook, SpendingPolicy}
   alias Raxol.Payments.Directive.Pay
+  alias Raxol.Payments.{Ledger, SpendingHook, SpendingPolicy}
 
   setup do
     {:ok, ledger} =

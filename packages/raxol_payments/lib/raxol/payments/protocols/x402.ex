@@ -17,6 +17,8 @@ defmodule Raxol.Payments.Protocols.X402 do
 
   @behaviour Raxol.Payments.Protocol
 
+  alias Raxol.Payments.Assets
+  alias Raxol.Payments.Assets.UsdcDomains
   alias Raxol.Payments.Headers
 
   @impl true
@@ -146,7 +148,7 @@ defmodule Raxol.Payments.Protocols.X402 do
   # Refuse the challenge (ADR-0040 decision 6) until an FX rate gates the
   # conversion (decision 7).
   defp reject_fx_asset(network, asset) do
-    case Raxol.Payments.Assets.fx_peg(network, asset) do
+    case Assets.fx_peg(network, asset) do
       nil -> :ok
       peg -> {:error, {:unpriced_asset, %{network: network, asset: asset, peg: peg}}}
     end
@@ -159,8 +161,8 @@ defmodule Raxol.Payments.Protocols.X402 do
   # domain that is not its own. The chain comes from `network`, which must be
   # `eip155:<chain id>` (or absent, meaning Base).
   defp require_usdc(chain_id, asset) do
-    if Raxol.Payments.Assets.symbol_for(chain_id, asset) == "USDC" and
-         chain_id in Raxol.Payments.Assets.UsdcDomains.known_chain_ids(),
+    if Assets.symbol_for(chain_id, asset) == "USDC" and
+         chain_id in UsdcDomains.known_chain_ids(),
        do: :ok,
        else: {:error, {:unsupported_asset, %{chain_id: chain_id, asset: asset}}}
   end
@@ -212,7 +214,7 @@ defmodule Raxol.Payments.Protocols.X402 do
   # gated amount (a gate-bypass), so it is rejected before signing rather than
   # coerced.
   defp build_signed_payment(challenge, wallet, value, chain_id) do
-    %{name: name, version: version} = Raxol.Payments.Assets.UsdcDomains.lookup(chain_id)
+    %{name: name, version: version} = UsdcDomains.lookup(chain_id)
 
     domain = %{
       name: name,
@@ -284,12 +286,12 @@ defmodule Raxol.Payments.Protocols.X402 do
   # asset's registered decimals on the challenge's chain.
   def amount(challenge) do
     decimals =
-      Raxol.Payments.Assets.decimals(
+      Assets.decimals(
         Map.get(challenge, :chain_id, challenge.network),
         challenge.currency
       )
 
-    Raxol.Payments.Assets.to_human(challenge.price, decimals)
+    Assets.to_human(challenge.price, decimals)
   end
 
   # Parse the challenge price strictly as non-negative atomic units. Only an
@@ -320,7 +322,7 @@ defmodule Raxol.Payments.Protocols.X402 do
   # signed, so the challenge is rejected at parse time -- fail closed rather
   # than guess or crash.
   defp validate_positive_amount(amount) do
-    case Raxol.Payments.Assets.parse_atomic(amount) do
+    case Assets.parse_atomic(amount) do
       {:ok, _} -> :ok
       :error -> {:error, {:invalid_amount, amount}}
     end

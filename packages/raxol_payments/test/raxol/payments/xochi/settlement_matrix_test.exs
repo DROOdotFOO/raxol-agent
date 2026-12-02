@@ -23,6 +23,7 @@ defmodule Raxol.Payments.Xochi.SettlementMatrixTest do
 
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent
   alias Raxol.Payments.{Assets, Failure, Ledger, Router, SpendingPolicy}
+  alias Raxol.Payments.Prices.Static
   alias Raxol.Payments.Test.XochiIntentFixture
   alias Raxol.Payments.Xochi.Stealth
 
@@ -176,7 +177,7 @@ defmodule Raxol.Payments.Xochi.SettlementMatrixTest do
       agent_id: "a1",
       # WETH and RAXOL sources are priced into the dollar policy; at $1 every
       # 0.50 cell stays under per_request_max.
-      price_fn: Raxol.Payments.Prices.Static.price_fn(%{"WETH" => "1", "RAXOL" => "1"})
+      price_fn: Static.price_fn(%{"WETH" => "1", "RAXOL" => "1"})
     }
 
     ExecuteXochiIntent.run(params, ctx)

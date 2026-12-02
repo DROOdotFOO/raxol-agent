@@ -61,6 +61,8 @@ defmodule Raxol.Payments.Xochi.Client do
   """
 
   alias Raxol.Agent.Secret
+  alias Raxol.Payments.Req.AutoPay
+  alias Raxol.Payments.Req.Mandate
 
   alias Raxol.Payments.Xochi.Schemas.{
     DepositRouteRequest,
@@ -313,11 +315,11 @@ defmodule Raxol.Payments.Xochi.Client do
   end
 
   defp apply_auth(req, {:mandate, agent_wallet, opts}) do
-    Raxol.Payments.Req.Mandate.attach(req, [agent_wallet: agent_wallet] ++ opts)
+    Mandate.attach(req, [agent_wallet: agent_wallet] ++ opts)
   end
 
   defp apply_auth(req, {:x402, opts}) do
-    Raxol.Payments.Req.AutoPay.attach(req, Keyword.put(opts, :protocols, [:x402]))
+    AutoPay.attach(req, Keyword.put(opts, :protocols, [:x402]))
   end
 
   defp apply_auth(req, :none), do: req

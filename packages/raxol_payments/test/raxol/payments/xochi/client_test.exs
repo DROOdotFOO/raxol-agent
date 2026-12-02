@@ -1,6 +1,8 @@
 defmodule Raxol.Payments.Xochi.ClientTest do
   use ExUnit.Case, async: true
 
+  alias Raxol.Agent.Secret
+  alias Raxol.Payments.SpendingPolicy
   alias Raxol.Payments.Xochi.Client
   alias Raxol.Payments.Xochi.Schemas.{ExecuteRequest, ExecuteResponse}
 
@@ -33,7 +35,7 @@ defmodule Raxol.Payments.Xochi.ClientTest do
     test "a Secret-wrapped auth_token is revealed into the Bearer header" do
       config = %{
         base_url: "https://api.xochi.fi",
-        auth_token: Raxol.Agent.Secret.new("wrapped-jwt"),
+        auth_token: Secret.new("wrapped-jwt"),
         req_options: [plug: echo_plug(self())]
       }
 
@@ -45,7 +47,7 @@ defmodule Raxol.Payments.Xochi.ClientTest do
     end
 
     test "a Secret-wrapped member token is revealed into the Bearer header" do
-      config = config(auth: {:member, Raxol.Agent.Secret.new("member-jwt")})
+      config = config(auth: {:member, Secret.new("member-jwt")})
       assert {:ok, _} = Client.claim(config, @claim_params)
       assert_receive {:req, _method, _path, headers, _body}
       assert {"authorization", "Bearer member-jwt"} in downcase(headers)
@@ -72,7 +74,7 @@ defmodule Raxol.Payments.Xochi.ClientTest do
     test "x402 mode wires AutoPay without forcing an Authorization header" do
       # On a 200 the AutoPay response step is a no-op; this asserts the wiring
       # does not break the happy path or inject a Bearer/delegation header.
-      auth = {:x402, wallet: NoWallet, policy: Raxol.Payments.SpendingPolicy.dev()}
+      auth = {:x402, wallet: NoWallet, policy: SpendingPolicy.dev()}
       assert {:ok, _} = Client.claim(config(auth: auth), @claim_params)
       assert_receive {:req, _method, _path, headers, _body}
       refute has_header?(headers, "authorization")

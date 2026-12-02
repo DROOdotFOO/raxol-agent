@@ -54,6 +54,7 @@ defmodule Raxol.Payments.Actions.SpendGate do
   a failed payment does not permanently consume the agent's budget.
   """
 
+  alias Raxol.Payments.Deployment
   alias Raxol.Payments.{Ledger, PolicyGate, SpendingPolicy, SpendPricing}
 
   @type target :: {:domain, String.t()} | {:address, String.t()}
@@ -200,7 +201,7 @@ defmodule Raxol.Payments.Actions.SpendGate do
         Application.get_env(
           :raxol_payments,
           :require_policy,
-          Raxol.Payments.Deployment.production?()
+          Deployment.production?()
         )
     end
   end

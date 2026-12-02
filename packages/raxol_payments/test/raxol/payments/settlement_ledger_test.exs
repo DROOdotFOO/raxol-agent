@@ -1,6 +1,7 @@
 defmodule Raxol.Payments.SettlementLedgerTest do
   use ExUnit.Case, async: true
 
+  alias Raxol.Payments.Assets
   alias Raxol.Payments.SettlementLedger
 
   setup do
@@ -407,7 +408,7 @@ defmodule Raxol.Payments.SettlementLedgerTest do
         fee_collected: "100",
         fee_currency: symbol,
         fee_decimals: 6,
-        to_amount: Raxol.Payments.Assets.to_atomic(dollars, 6),
+        to_amount: Assets.to_atomic(dollars, 6),
         to_symbol: symbol,
         to_decimals: 6,
         gas_status: :confirmed

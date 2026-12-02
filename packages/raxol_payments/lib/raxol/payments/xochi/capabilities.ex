@@ -40,6 +40,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   """
 
   alias Raxol.Payments.{Assets, EIP712}
+  alias Raxol.Payments.Tron.Address
 
   @type vm_type :: :evm | :tvm | :svm
   @type role :: :origin | :destination
@@ -294,7 +295,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   def valid_address?(caps, chain_id, address) when is_binary(address) do
     case vm_type(caps, chain_id) do
       :evm -> Regex.match?(@evm_hex_re, address)
-      :tvm -> Raxol.Payments.Tron.Address.valid?(address)
+      :tvm -> Address.valid?(address)
       :svm -> Regex.match?(@solana_base58_re, address)
       nil -> false
     end
