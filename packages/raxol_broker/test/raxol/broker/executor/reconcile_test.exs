@@ -280,9 +280,12 @@ defmodule Raxol.Broker.Executor.ReconcileTest do
 
     assert Decimal.equal?(notional(ctx), d("250"))
 
+    assert {:ok, [%{"outcome" => "pending_approval"}] = recent} = Journal.recent(ctx.journal)
+
     GenServer.stop(ctx.executor)
     GenServer.stop(ctx.journal)
     Broker.start_journal!(ctx.journal_opts)
+    assert Journal.recent(ctx.journal) == {:ok, recent}
 
     assert {:ok, [%{"reconcile_issue" => "ambiguous_approval_identity"}]} =
              Journal.unresolved(ctx.journal)

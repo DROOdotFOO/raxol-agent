@@ -66,6 +66,9 @@ defmodule Raxol.Broker.Journal.Groups do
   defp collect(%{"kind" => "broker", "type" => "fill"} = record, {order, groups, fills}),
     do: {order, groups, [record | fills]}
 
+  # Reconciliation observations are independently recovered by the unresolved index.
+  defp collect(%{"kind" => "broker", "type" => "reconcile_issue"}, acc), do: acc
+
   defp collect(%{"kind" => "broker", "group_id" => id} = record, {order, groups, fills})
        when is_binary(id) do
     case Map.fetch(groups, id) do
