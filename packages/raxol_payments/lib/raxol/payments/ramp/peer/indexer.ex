@@ -3,24 +3,42 @@ defmodule Raxol.Payments.Ramp.Peer.Indexer do
   use GenServer
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
-  def query(server, query, variables),
-    do: GenServer.call(server, {:query, query, variables}, 15_000)
+  @query_timeout 15_000
+
+  def query(server, query, variables) do
+    deadline = System.monotonic_time(:millisecond) + @query_timeout
+    GenServer.call(server, {:query, query, variables, deadline}, @query_timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, :indexer_unavailable}
+  end
 
   @impl true
-  def init(opts), do: {:ok, %{options: opts, blocked_until: 0}}
-  @impl true
-  def handle_call({:query, query, variables}, _, state) do
-    now = Keyword.get(state.options, :now, fn -> System.system_time(:millisecond) end).()
+  def init(opts), do: {:ok, %{options: opts, blocked_until: nil}}
 
-    if now < state.blocked_until do
-      {:reply, {:error, :rate_limited}, state}
-    else
-      {reply, blocked} = fetch(state.options, query, variables, now)
-      {:reply, reply, %{state | blocked_until: blocked}}
+  @impl true
+  def handle_call({:query, query, variables, deadline}, _, state) do
+    remaining = deadline - System.monotonic_time(:millisecond)
+
+    cond do
+      remaining <= 0 ->
+        {:reply, {:error, :indexer_unavailable}, state}
+
+      state.blocked_until && clock(state.options) < state.blocked_until ->
+        {:reply, {:error, :rate_limited}, state}
+
+      true ->
+        {reply, blocked} = fetch(state.options, query, variables, remaining)
+        {:reply, reply, %{state | blocked_until: blocked}}
     end
   end
 
-  defp fetch(opts, query, variables, now) do
+  defp clock(opts),
+    do: Keyword.get(opts, :now, fn -> System.monotonic_time(:millisecond) end).()
+
+  defp wall_clock(opts),
+    do: Keyword.get(opts, :now, fn -> System.system_time(:millisecond) end).()
+
+  defp fetch(opts, query, variables, remaining) do
     request =
       Keyword.merge(Keyword.get(opts, :req_options, []),
         url: "https://indexer.zkp2p.xyz/v1/graphql",
@@ -29,50 +47,51 @@ defmodule Raxol.Payments.Ramp.Peer.Indexer do
         retry: false,
         redirect: false,
         decode_body: false,
-        receive_timeout: 10_000,
-        connect_options: [timeout: 5_000]
+        receive_timeout: min(10_000, remaining),
+        connect_options: [timeout: min(5_000, remaining)]
       )
 
     case Req.request(request) do
       {:ok, %{status: 429} = response} ->
-        {{:error, :rate_limited}, deadline(Req.Response.get_header(response, "retry-after"), now)}
+        wait = retry_delay(Req.Response.get_header(response, "retry-after"), wall_clock(opts))
+        {{:error, :rate_limited}, clock(opts) + wait}
 
       {:ok, %{status: 200, body: body}} when is_binary(body) and byte_size(body) <= 262_144 ->
         decode(body)
 
       _ ->
-        {{:error, :indexer_unavailable}, 0}
+        {{:error, :indexer_unavailable}, nil}
     end
   rescue
-    _ -> {{:error, :indexer_unavailable}, 0}
+    _ -> {{:error, :indexer_unavailable}, nil}
   catch
-    _, _ -> {{:error, :indexer_unavailable}, 0}
+    _, _ -> {{:error, :indexer_unavailable}, nil}
   end
 
   defp decode(body) do
     case Jason.decode(body) do
       {:ok, %{"data" => data} = envelope} when is_map(data) ->
         if Map.has_key?(envelope, "errors"),
-          do: {{:error, :indexer_unavailable}, 0},
-          else: {{:ok, data}, 0}
+          do: {{:error, :indexer_unavailable}, nil},
+          else: {{:ok, data}, nil}
 
       _ ->
-        {{:error, :indexer_unavailable}, 0}
+        {{:error, :indexer_unavailable}, nil}
     end
   end
 
-  defp deadline([value], now) when byte_size(value) <= 128 do
+  defp retry_delay([value], now) when byte_size(value) <= 128 do
     case Integer.parse(value) do
       {seconds, ""} when seconds >= 0 ->
-        now + max(1000, seconds * 1000)
+        max(1000, seconds * 1000)
 
       _ ->
         case Req.Utils.parse_http_date(value) do
-          {:ok, date} -> max(now + 1000, DateTime.to_unix(date, :millisecond))
-          _ -> now + 30_000
+          {:ok, date} -> max(1000, DateTime.to_unix(date, :millisecond) - now)
+          _ -> 30_000
         end
     end
   end
 
-  defp deadline(_, now), do: now + 30_000
+  defp retry_delay(_, _), do: 30_000
 end
