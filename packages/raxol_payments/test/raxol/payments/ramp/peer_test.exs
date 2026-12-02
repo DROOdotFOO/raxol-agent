@@ -56,6 +56,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
           assert sent[if(opts[:exact_token], do: "exactTokenAmount", else: "exactFiatAmount")] ==
                    if(opts[:exact_token], do: "99000000", else: "100000000")
 
+          assert sent["escrowAddresses"] == ["0x777777779d229cdf3110e9de47943791c26300ef"]
           assert sent["quotePreference"] == "EXCLUSIVE_BUYER_TEE"
           assert not Map.has_key?(sent, "amount")
 
@@ -124,7 +125,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
         "money" => %{"asset" => base["crypto"], "atomic" => "99000000"}
       })
 
-    assert {:ok, [offer]} = Ramps.discover(i, context(@body, exact_token: true))
+    assert {:ok, [offer]} = Ramps.discover(i, context(without_intent_pin(), exact_token: true))
     assert offer.bounds["minimum"]["atomic"] == "99000000"
 
     assert {:ok, preview} =
@@ -132,12 +133,50 @@ defmodule Raxol.Payments.Ramp.PeerTest do
                i,
                offer.offer_id,
                offer.capability_revision,
-               context(@body, exact_token: true)
+               context(without_intent_pin(), exact_token: true)
              )
 
     assert preview.pay["atomic"] == "10000"
     assert preview.receive["atomic"] == "99000000"
+
+    conflict =
+      update_in(@body, intent_path(), fn value ->
+        Map.put(value, "orchestratorAddress", "0x0000000000000000000000000000000000000003")
+      end)
+
+    assert {:error, :invalid_provider_response} =
+             Ramps.preview(
+               i,
+               offer.offer_id,
+               offer.capability_revision,
+               context(conflict, exact_token: true)
+             )
   end
+
+  test "an omitted intent orchestrator inherits only a matching required envelope pin" do
+    ctx = context(without_intent_pin())
+    assert %Ramp.Preview{} = PeerReadiness.verify(intent(), ctx)
+
+    conflict =
+      put_in(
+        without_intent_pin(),
+        ["responseObject", "orchestratorAddress"],
+        "0x0000000000000000000000000000000000000003"
+      )
+
+    assert {:error, :invalid_provider_response} = Ramps.discover(intent(), context(conflict))
+
+    for address <- [nil, "0x0000000000000000000000000000000000000003"] do
+      body = update_in(@body, intent_path(), &Map.put(&1, "orchestratorAddress", address))
+      assert {:error, :invalid_provider_response} = Ramps.discover(intent(), context(body))
+    end
+  end
+
+  defp without_intent_pin,
+    do: update_in(@body, intent_path(), &Map.delete(&1, "orchestratorAddress"))
+
+  defp intent_path,
+    do: ["responseObject", "platformQuotes", Access.at(0), "bestQuote", "intent"]
 
   test "changed price or fees invalidates revision" do
     assert {:ok, [offer]} = Ramps.discover(intent(), context())

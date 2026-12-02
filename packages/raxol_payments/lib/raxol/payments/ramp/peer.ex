@@ -22,7 +22,7 @@ defmodule Raxol.Payments.Ramp.Peer do
   @behaviour Raxol.Payments.Ramp.Provider
   alias Raxol.Payments.{Checkpoint, Ramp}
   alias Raxol.Payments.Ramp.{Coherence, Onramp}
-  alias Raxol.Payments.Ramp.Peer.{Discovery, Maker, OnrampReads}
+  alias Raxol.Payments.Ramp.Peer.{ABI, Discovery, Maker, OnrampReads}
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @disclosures %{
     "public_state" => ["base_settlement"],
@@ -168,6 +168,7 @@ defmodule Raxol.Payments.Ramp.Peer do
       "recipient" => intent.recipient,
       "destinationChainId" => 8453,
       "destinationToken" => @usdc,
+      "escrowAddresses" => [ABI.address("escrowV2")],
       amount_key => request_amount(intent),
       "mode" => "eligible",
       "quotePreference" => "EXCLUSIVE_BUYER_TEE"
@@ -290,9 +291,22 @@ defmodule Raxol.Payments.Ramp.Peer do
       q["intent"]["fiatCurrencyCode"] == i.fiat["currency"] and
       q["intent"]["chainId"] == "8453" and
       String.downcase(q["intent"]["toAddress"]) == String.downcase(i.recipient) and
-      String.downcase(q["intent"]["orchestratorAddress"]) ==
-        String.downcase(d["orchestratorAddress"]) and
+      intent_orchestrator?(q["intent"], d["orchestratorAddress"]) and
       eligible_quote?(q)
+  end
+
+  # normalize/3 has already matched the required envelope to the trusted pin.
+  defp intent_orchestrator?(intent, orchestrator) do
+    case Map.fetch(intent, "orchestratorAddress") do
+      :error ->
+        true
+
+      {:ok, address} when is_binary(address) ->
+        String.downcase(address) == String.downcase(orchestrator)
+
+      _ ->
+        false
+    end
   end
 
   defp eligible_quote?(q),
