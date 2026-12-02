@@ -53,7 +53,7 @@ defmodule Raxol.Broker.Executor.Read do
           {:ok, list()} | {:error, list(), term()}
   def listing_partial(port, catalog, tool, args, keys, timeout) do
     case Catalog.permit(catalog, tool, :read) do
-      :ok -> pages(port, tool, args, keys, timeout, @max_pages, [], MapSet.new())
+      :ok -> pages(port, tool, args, keys, timeout, @max_pages, [], [])
       {:error, reason} -> {:error, [], reason}
     end
   end
@@ -67,7 +67,7 @@ defmodule Raxol.Broker.Executor.Read do
         {:ok, flatten([items | acc])}
 
       {:ok, items, next} ->
-        if MapSet.member?(seen, next) do
+        if next in seen do
           {:error, flatten([items | acc]), :repeated_cursor}
         else
           pages(
@@ -78,7 +78,7 @@ defmodule Raxol.Broker.Executor.Read do
             timeout,
             left - 1,
             [items | acc],
-            MapSet.put(seen, next)
+            [next | seen]
           )
         end
 

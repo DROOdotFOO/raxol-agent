@@ -96,7 +96,7 @@ defmodule Raxol.Broker.Executor.Review do
   Returns `{:ok, response, warnings}` where `response` is the string-keyed
   map journaled as the review record.
   """
-  @spec run(Port.t(), Catalog.session(), Intent.t(), String.t(), timeout()) ::
+  @spec run(Port.t() | nil, Catalog.session(), Intent.t(), String.t(), timeout()) ::
           {:ok, map(), [String.t()]} | {:error, term()}
   def run(port, catalog, %Intent{} = intent, account, timeout) do
     case tool(intent) do

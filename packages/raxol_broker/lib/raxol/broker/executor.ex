@@ -1590,7 +1590,7 @@ defmodule Raxol.Broker.Executor do
   defp halt_orders_listed(state, %{first: first}, bound, orders, approvals) do
     case port_up(state) do
       :ok ->
-        attempted = MapSet.new(first.results, &{&1.kind, &1.id})
+        attempted = Map.new(first.results, &{{&1.kind, &1.id}, true})
         cancels = halt_intents(orders, :cancel, attempted)
         results = first.results ++ send_halt_orders(state, bound, cancels)
         orders = merge_listings(first.orders, orders, [])
@@ -1606,8 +1606,8 @@ defmodule Raxol.Broker.Executor do
     case port_up(state) do
       :ok ->
         intents =
-          halt_intents(orders, :cancel, MapSet.new()) ++
-            halt_intents(approvals, :decline, MapSet.new())
+          halt_intents(orders, :cancel, %{}) ++
+            halt_intents(approvals, :decline, %{})
 
         summary = %{
           orders: orders,
@@ -1739,7 +1739,7 @@ defmodule Raxol.Broker.Executor do
     nonce = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
 
     for id <- listed_ids(listed),
-        not MapSet.member?(attempted, {kind, id}) do
+        not Map.has_key?(attempted, {kind, id}) do
       build = if kind == :cancel, do: &Intent.cancel/2, else: &Intent.decline/2
       intent_id = "halt-#{kind}-#{Place.ref_id(id)}-#{nonce}"
       {:ok, intent} = build.(id, provenance: :human, id: intent_id)
