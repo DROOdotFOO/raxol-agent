@@ -139,6 +139,7 @@ defmodule Raxol.Payments.Ramp.Composition do
     end
   end
 
+  defp retryable_route?(%{receipt: %{delivery_unverified: true}}), do: false
   defp retryable_route?(%{state: :failed, operation: nil}), do: true
 
   defp retryable_route?(%{state: :failed, receipt: %{failure_code: code}}),
@@ -424,6 +425,10 @@ defmodule Raxol.Payments.Ramp.Composition do
         when is_map_key(clean, :composition_attempt_ref) ->
           {:terminal_failure, operation, :never_dispatched}
 
+        {:error, %Failure{detail: {:composition_terminal, status, delivery}}}
+        when is_map_key(clean, :composition_attempt_ref) ->
+          {:terminal_failure, operation, status, delivery}
+
         {:error, %Failure{detail: {:composition_terminal, status}}}
         when is_map_key(clean, :composition_attempt_ref) ->
           {:terminal_failure, operation, status}
@@ -483,11 +488,20 @@ defmodule Raxol.Payments.Ramp.Composition do
     put_in(record.xochi, put_accounting(xochi, delivered and not finished))
   end
 
-  defp apply_result(record, :xochi, {:terminal_failure, operation, reason}) do
-    delivered = record.xochi.state == :completed
+  defp apply_result(record, :xochi, {:terminal_failure, operation, reason}),
+    do: apply_result(record, :xochi, {:terminal_failure, operation, reason, %{}})
+
+  defp apply_result(record, :xochi, {:terminal_failure, operation, reason, observed}) do
+    delivered = record.xochi.state == :completed or spendable_delivery?(record, observed)
     state = if delivered, do: :completed, else: :failed
     receipt = %{intent_id: operation, failure_code: reason}
-    delivery = established_delivery(record, %{})
+
+    receipt =
+      if observed == :unverified_delivery,
+        do: Map.put(receipt, :delivery_unverified, true),
+        else: receipt
+
+    delivery = established_delivery(record, observed)
     xochi = route_receipt(record.xochi, operation, state, receipt, delivery)
     put_in(record.xochi, put_accounting(xochi, false))
   end
@@ -522,6 +536,9 @@ defmodule Raxol.Payments.Ramp.Composition do
     updated = route_receipt(xochi, operation, state, Map.merge(receipt, delivery), nil)
     Map.put(updated, :delivery, delivery)
   end
+
+  defp spendable_delivery?(%{xochi: %{budget: _}, plan: %{route: route}}, receipt),
+    do: SettlementState.spendable_delivery?(receipt, route)
 
   defp spendable_delivery?(record, receipt) do
     confirmed = receipt[:settlement_confirmed] == true and receipt[:legs_withheld] != true

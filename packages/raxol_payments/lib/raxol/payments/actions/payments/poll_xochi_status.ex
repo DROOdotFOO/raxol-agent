@@ -128,6 +128,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
     :global.trans({{__MODULE__, ctx.checkpoint, ref}, self()}, fn ->
       ctx = Map.put(ctx, :delivery_key, key)
+      ctx = Map.put(ctx, :delivery_route, delivery_route(ctx, id))
 
       with :ok <- restore_parent_delivery(ctx, id) do
         params
@@ -164,7 +165,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp restore_parent_delivery(ctx, id) do
     case composition_leg(ctx, id) do
-      {:ok, %{state: :completed, operation: ^id} = leg} ->
+      {:ok, %{state: :completed, operation: ^id} = leg, _route} ->
         # Older parents already exposed the verified receipt without a child
         # delivery checkpoint. Only restore it from the exact durable parent.
         facts = leg[:delivery] || Map.put(leg.receipt || %{}, :legs_withheld, false)
@@ -180,11 +181,12 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id
        )
        when is_binary(composition) do
-    with {:ok, %{xochi: %{attempt: attempt, budget: {^agent, ^identity}} = leg}} <-
+    with {:ok,
+          %{plan: %{route: route}, xochi: %{attempt: attempt, budget: {^agent, ^identity}} = leg}} <-
            Checkpoint.fetch(ctx.checkpoint, "ramp_composition:" <> composition),
          ^ref <- Checkpoint.derive_key(["ramp-route", composition, attempt]),
          true <- leg.operation in [nil, id] do
-      {:ok, leg}
+      {:ok, leg, route}
     else
       _ -> :error
     end
@@ -192,43 +194,88 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp composition_leg(_, _), do: :error
 
+  defp delivery_route(ctx, id) do
+    case composition_leg(ctx, id) do
+      {:ok, _, route} -> route
+      :error -> %{}
+    end
+  end
+
   defp absence_safe?(%{delivery_key: key} = ctx, id) do
     Checkpoint.fetch(ctx.checkpoint, key) == :error and
-      match?({:ok, %{state: state}} when state != :completed, composition_leg(ctx, id))
+      match?({:ok, %{state: state}, _} when state != :completed, composition_leg(ctx, id))
   end
 
   defp absence_safe?(_, _), do: true
 
   defp remember_delivery(_, nil), do: :ok
 
-  defp remember_delivery(%{delivery_key: key, checkpoint: store}, observed) do
+  defp remember_delivery(%{delivery_key: key, checkpoint: store, delivery_route: route}, observed) do
+    observation = %{observation: observed}
+
     case Checkpoint.fetch(store, key) do
       :error ->
-        Checkpoint.put_new(store, key, observed)
+        Checkpoint.put_new(store, key, observation)
 
-      {:ok, established} ->
-        facts = Map.merge(observed, established, fn _, new, old -> old || new end)
-        if facts == established, do: :ok, else: Checkpoint.put(store, key, facts)
+      {:ok, %{observation: established}} ->
+        if SettlementState.spendable_delivery?(observed, route) and
+             not SettlementState.spendable_delivery?(established, route),
+           do: Checkpoint.put(store, key, observation),
+           else: :ok
+
+      {:ok, _legacy} ->
+        # Older flat rows can protect the charge, but might combine fields
+        # from different observations. Only a new whole view can supersede them.
+        if SettlementState.spendable_delivery?(observed, route),
+          do: Checkpoint.put(store, key, observation),
+          else: :ok
     end
   end
 
   defp remember_delivery(_, _), do: :ok
 
-  defp with_delivery({:ok, receipt}, ctx, _id) do
+  defp read_delivery(ctx) do
     case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
+      {:ok, %{observation: facts}} -> {:ok, facts}
+      _ -> :error
+    end
+  end
+
+  defp with_delivery({:ok, receipt}, ctx, _id) do
+    case read_delivery(ctx) do
       {:ok, facts} -> {:ok, Map.put(receipt, :delivery, facts)}
       :error -> {:ok, receipt}
     end
   end
 
   defp with_delivery({:error, %Failure{detail: :conflicting_absence}} = error, ctx, id) do
-    case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
+    case read_delivery(ctx) do
       {:ok, facts} ->
         {:ok,
          %{intent_id: id, status: "in_doubt", terminal: false, delivery: facts, reconciling: true}}
 
       :error ->
         error
+    end
+  end
+
+  defp with_delivery(
+         {:error, %Failure{detail: {:composition_terminal, status}} = failure},
+         ctx,
+         _
+       ) do
+    case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
+      {:ok, %{observation: facts}} ->
+        {:error, %{failure | detail: {:composition_terminal, status, facts}}}
+
+      {:ok, legacy} ->
+        if SettlementState.spendable_delivery?(legacy, ctx.delivery_route),
+          do:
+            {:error, %{failure | detail: {:composition_terminal, status, :unverified_delivery}}},
+          else: {:error, failure}
+
+      :error ->
+        {:error, failure}
     end
   end
 

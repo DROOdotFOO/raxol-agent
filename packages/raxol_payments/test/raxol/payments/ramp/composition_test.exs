@@ -852,6 +852,162 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     refute_received :route_dispatched
   end
 
+  for {first, next} <- [
+        {{"public", nil}, {"stealth", 8453}},
+        {{nil, 8453}, {"public", 42_161}}
+      ] do
+    test "separate partial facts cannot establish Base delivery #{inspect(first)}" do
+      {plan, context} = setup_plan("offramp")
+      ledger = start_supervised!({Ledger, []})
+      provider = start_supervised!({Agent, fn -> unquote(Macro.escape(first)) end})
+
+      c =
+        built_in_route(
+          context,
+          ledger,
+          fn -> 0 end,
+          delivery_fixture(provider, String.duplicate("C", 43))
+        )
+
+      assert {:ok, _} = Composition.create("c", plan, c)
+      assert {:ok, _} = Composition.advance("c", :xochi, :approve, c)
+      assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :status, c)
+
+      Agent.update(provider, fn _ -> unquote(Macro.escape(next)) end)
+      assert {:ok, %{xochi: %{state: :pending}}} = Composition.advance("c", :xochi, :status, c)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+
+      Agent.update(provider, fn _ -> "settling" end)
+
+      assert {:ok,
+              %{
+                xochi: %{
+                  state: :completed,
+                  delivery: %{settlement_type: "public", settlement_chain_id: 8453}
+                }
+              }} =
+               Composition.advance("c", :xochi, :status, c)
+
+      Agent.update(provider, fn _ -> unquote(Macro.escape(next)) end)
+
+      assert {:ok,
+              %{
+                xochi: %{
+                  state: :completed,
+                  delivery: %{settlement_type: "public", settlement_chain_id: 8453}
+                }
+              }} =
+               Composition.advance("c", :xochi, :status, c)
+    end
+  end
+
+  for {terminal, failure, interrupt_first, total} <- [
+        {"expired", :expired, true, "0.5"},
+        {"refunded", :refunded, true, "0"},
+        {"refunded", :refunded, false, "0"}
+      ] do
+    test "delivery survives #{terminal} and replay (initial interruption: #{interrupt_first})" do
+      {plan, context} = setup_plan("offramp")
+      ledger = start_supervised!({Ledger, []})
+      provider = start_supervised!({Agent, fn -> "settling" end})
+
+      c =
+        built_in_route(
+          context,
+          ledger,
+          fn -> 0 end,
+          delivery_fixture(provider, String.duplicate("C", 43))
+        )
+
+      assert {:ok, _} = Composition.create("c", plan, c)
+      assert {:ok, _} = Composition.advance("c", :xochi, :approve, c)
+      assert_received :route_dispatched
+
+      if unquote(interrupt_first) do
+        interrupt_delivery_status(c)
+        assert {:ok, %{xochi: %{state: :in_doubt}}} = Composition.status("c", c)
+      else
+        assert {:ok, %{xochi: %{state: :completed}}} =
+                 Composition.advance("c", :xochi, :status, c)
+      end
+
+      Agent.update(provider, fn _ -> unquote(terminal) end)
+      interrupt_delivery_status(c)
+      assert Decimal.equal?(route_total(c), Decimal.new(unquote(total)))
+
+      assert {:ok,
+              %{
+                xochi: %{
+                  state: :completed,
+                  accounting_pending: false,
+                  delivery: %{settlement_type: "public", settlement_chain_id: 8453},
+                  receipt: %{failure_code: unquote(failure)}
+                }
+              }} = Composition.advance("c", :xochi, :status, c)
+
+      assert Decimal.equal?(route_total(c), Decimal.new(unquote(total)))
+      assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, c)
+      assert {:ok, %{peer: %{state: :completed}}} = Composition.advance("c", :peer, :approve, c)
+      refute_received :route_dispatched
+    end
+  end
+
+  defp interrupt_delivery_status(context) do
+    {pid, monitor} =
+      spawn_monitor(fn ->
+        Process.put(:interrupt_delivery, true)
+        Composition.advance("c", :xochi, :status, context)
+      end)
+
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}
+  end
+
+  test "legacy child-only delivery without provenance cannot authorize either leg" do
+    {plan, context} = setup_plan("offramp")
+    ledger = start_supervised!({Ledger, []})
+    provider = start_supervised!({Agent, fn -> "settling" end})
+
+    c =
+      built_in_route(
+        context,
+        ledger,
+        fn -> 0 end,
+        delivery_fixture(provider, String.duplicate("C", 43))
+      )
+
+    assert {:ok, _} = Composition.create("c", plan, c)
+    assert {:ok, _} = Composition.advance("c", :xochi, :approve, c)
+    interrupt_delivery_status(c)
+
+    ref = Checkpoint.derive_key(["ramp-route", "c", 1])
+
+    key =
+      Checkpoint.derive_key([
+        :xochi_delivery,
+        "https://xochi.test",
+        "agent:route-agent",
+        ref,
+        "int_1"
+      ])
+
+    assert {:ok, %{observation: old_facts}} = Checkpoint.fetch(c.checkpoint, key)
+    :ok = Checkpoint.put(c.checkpoint, key, old_facts)
+    Agent.update(provider, fn _ -> "refunded" end)
+
+    assert {:ok,
+            %{
+              xochi: %{
+                state: :failed,
+                receipt: %{delivery_unverified: true, failure_code: :refunded}
+              }
+            }} =
+             Composition.advance("c", :xochi, :status, c)
+
+    assert Decimal.equal?(route_total(c), 0)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :xochi, :approve, c)
+    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, c)
+  end
+
   defp delivery_fixture(provider, token) do
     fn conn ->
       case conn.request_path do
@@ -876,6 +1032,16 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
           delivery_response(conn, status)
       end
     end
+  end
+
+  defp delivery_response(conn, {type, chain}) do
+    Req.Test.json(conn, %{
+      "intent_id" => "int_1",
+      "status" => "settling",
+      "settlement_type" => type,
+      "settlement_chain_id" => chain,
+      "settlement_confirmed" => true
+    })
   end
 
   defp delivery_response(conn, "missing") do
