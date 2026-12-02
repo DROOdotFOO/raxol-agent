@@ -13,6 +13,8 @@ defmodule Raxol.Payments.Deployment do
   primarily so tests can exercise the production path.
   """
 
+  alias Raxol.Core.Boundary.Evaluation
+
   @doc """
   True when running as a deployed release (or forced via override).
 
@@ -119,7 +121,7 @@ defmodule Raxol.Payments.Deployment do
     if production?() and repl_exposed?() do
       raise ArgumentError,
             "This node holds signing keys and also exposes the interactive REPL " <>
-              "(#{Raxol.Core.Boundary.Evaluation.env_var()}=true). Move the REPL " <>
+              "(#{Evaluation.env_var()}=true). Move the REPL " <>
               "to a node that cannot sign."
     end
 
@@ -132,7 +134,7 @@ defmodule Raxol.Payments.Deployment do
   # only ever refuses more co-locations, whereas teaching the demo about it
   # would enable more evaluation. The asymmetry is the safe direction.
   defp repl_exposed? do
-    Raxol.Core.Boundary.Evaluation.exposed?() or
+    Evaluation.exposed?() or
       Application.get_env(:raxol_payments, :repl_exposed, false) == true
   end
 end

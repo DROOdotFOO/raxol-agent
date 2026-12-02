@@ -61,6 +61,8 @@ defmodule Raxol.Broker.MCP.Client do
   require Logger
 
   alias Raxol.Agent.Auth.Credential
+  alias Raxol.Broker.MCP.Fake
+  alias Raxol.Broker.Session
   alias Raxol.Broker.CredentialStore
   alias Raxol.Broker.MCP.Client.{Backoff, Refresh, State}
   alias Raxol.Broker.Redact
@@ -70,7 +72,7 @@ defmodule Raxol.Broker.MCP.Client do
   alias Raxol.MCP.Client.Era
   alias Raxol.MCP.Client.Reservation
 
-  @default_url "https://agent.robinhood.com/mcp/trading"
+  @default_url Session.url()
   @default_skew 300
   @default_connect_timeout 30_000
   @default_call_timeout 60_000
@@ -84,6 +86,14 @@ defmodule Raxol.Broker.MCP.Client do
   def start_link(opts) do
     {gen_opts, opts} = Keyword.split(opts, [:name])
     GenServer.start_link(__MODULE__, opts, gen_opts)
+  end
+
+  @doc "The authenticated bearer fingerprint and whether the connection is the in-process Fake."
+  @spec arm_session(GenServer.server()) :: {:ok, String.t(), boolean()} | {:error, term()}
+  def arm_session(server) do
+    GenServer.call(server, :arm_session)
+  catch
+    :exit, _reason -> {:error, :client_down}
   end
 
   @doc "The allowed (read-only) tools, from the list fetched at connect."
@@ -181,6 +191,19 @@ defmodule Raxol.Broker.MCP.Client do
     do: {:reply, {:ok, live}, state}
 
   def handle_call(:live_tools, _from, state), do: {:reply, {:error, :not_connected}, state}
+
+  def handle_call(:arm_session, _from, %State{status: :ready} = state) do
+    %{url: url, mcp: opts} = state.config
+
+    if Session.armable?(url, opts) do
+      fake? = Fake.session?(url, opts)
+      {:reply, {:ok, Session.fingerprint(state.credential, fake?), fake?}, state}
+    else
+      {:reply, {:error, :unverified_arming_session}, state}
+    end
+  end
+
+  def handle_call(:arm_session, _from, state), do: {:reply, {:error, :not_connected}, state}
 
   def handle_call({:list_tools, _timeout}, _from, %State{status: :unauthorized} = state),
     do: {:reply, {:error, :unauthorized}, state}

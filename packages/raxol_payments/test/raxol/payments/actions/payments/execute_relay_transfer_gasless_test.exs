@@ -5,8 +5,10 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
   use Raxol.Payments.Test.ExecuteRelayTransferCase, async: false
 
   alias Raxol.Payments.Actions.Payments.{ExecuteRelayTransfer, PollRelayStatus}
-  alias Raxol.Payments.Relay.Broadcaster
+  alias Raxol.Payments.Actions.SpendGate
   alias Raxol.Payments.{Checkpoint, Failure, Ledger}
+  alias Raxol.Payments.Protocols.Permit2
+  alias Raxol.Payments.Relay.Broadcaster
 
   @usdc_base "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"
 
@@ -48,7 +50,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
         "domain" => %{
           "name" => "Permit2",
           "chainId" => 8453,
-          "verifyingContract" => Raxol.Payments.Protocols.Permit2.verifying_contract()
+          "verifyingContract" => Permit2.verifying_contract()
         },
         "primaryType" => "PermitWitnessTransferFrom",
         "types" => %{
@@ -263,7 +265,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
                PollRelayStatus.run(%{transfer_id: "t_1"}, context)
 
       assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
-      assert :noop = Raxol.Payments.Actions.SpendGate.release_by_intent(context, "t_1")
+      assert :noop = SpendGate.release_by_intent(context, "t_1")
       assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
     end
 

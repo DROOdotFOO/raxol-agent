@@ -26,22 +26,24 @@ defmodule Raxol.Payments.Actions.Payments.XochiAnnounceWiringTest do
     @moduledoc false
     @behaviour Raxol.Payments.Checkpoint
 
-    @impl true
-    def fetch(table, key), do: Raxol.Payments.Checkpoint.ETS.fetch(table, key)
+    alias Raxol.Payments.Checkpoint.ETS
 
     @impl true
-    def put(table, key, record), do: Raxol.Payments.Checkpoint.ETS.put(table, key, record)
+    def fetch(table, key), do: ETS.fetch(table, key)
+
+    @impl true
+    def put(table, key, record), do: ETS.put(table, key, record)
 
     @impl true
     def put_new(table, key, record),
-      do: Raxol.Payments.Checkpoint.ETS.put_new(table, key, record)
+      do: ETS.put_new(table, key, record)
 
     @impl true
     def delete(_table, _key), do: raise("crash before token cleanup")
 
     @impl true
     def sweep_expired(table, now),
-      do: Raxol.Payments.Checkpoint.ETS.sweep_expired(table, now)
+      do: ETS.sweep_expired(table, now)
   end
 
   setup do

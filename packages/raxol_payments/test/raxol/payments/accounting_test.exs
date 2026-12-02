@@ -2,6 +2,7 @@ defmodule Raxol.Payments.AccountingTest do
   # async: false -- reads/writes process-global OS env vars.
   use ExUnit.Case, async: false
 
+  alias Raxol.Agent.Secret
   alias Raxol.Payments.Accounting
 
   @env_vars ~w(
@@ -75,7 +76,7 @@ defmodule Raxol.Payments.AccountingTest do
 
       assert enabled?
 
-      assert Map.new(opts[:rpc_urls], fn {id, url} -> {id, Raxol.Agent.Secret.reveal(url)} end) ==
+      assert Map.new(opts[:rpc_urls], fn {id, url} -> {id, Secret.reveal(url)} end) ==
                %{}
 
       assert opts[:solver_address] == nil
@@ -92,7 +93,7 @@ defmodule Raxol.Payments.AccountingTest do
 
       {opts, _} = Accounting.env_config()
 
-      assert Map.new(opts[:rpc_urls], fn {id, url} -> {id, Raxol.Agent.Secret.reveal(url)} end) ==
+      assert Map.new(opts[:rpc_urls], fn {id, url} -> {id, Secret.reveal(url)} end) ==
                %{
                  1 => "https://eth.example",
                  8453 => "https://base.example",
@@ -262,11 +263,11 @@ defmodule Raxol.Payments.AccountingTest do
       {opts, true} = Accounting.env_config()
 
       assert Map.new(opts[:fx][:rpc_urls], fn {id, url} ->
-               {id, Raxol.Agent.Secret.reveal(url)}
+               {id, Secret.reveal(url)}
              end) ==
                %{8453 => "https://base.example"}
 
-      assert Raxol.Agent.Secret.reveal(opts[:fx][:sleuth_api_key]) == "k-123"
+      assert Secret.reveal(opts[:fx][:sleuth_api_key]) == "k-123"
       refute inspect(opts) =~ "k-123"
     end
   end

@@ -4,8 +4,8 @@ defmodule Raxol.Payments.AccountingWiringTest do
   # (as Raxol.Earn.Supervisor does), interoperating end-to-end.
   use ExUnit.Case, async: false
 
-  alias Raxol.Payments.{RebalanceMonitor, RebalancePolicy, SettlementAccountant, SettlementLedger}
   alias Raxol.Payments.ChainReader.Stub
+  alias Raxol.Payments.{RebalanceMonitor, RebalancePolicy, SettlementAccountant, SettlementLedger}
 
   test "named ledger + accountant + monitor start and interoperate" do
     uniq = System.unique_integer([:positive])

@@ -7,11 +7,13 @@ defmodule Raxol.Broker.Executor.Parked do
 
   @type prompts :: [{Policy.rule_id(), String.t()}]
   @type group :: %{
+          authorization: reference(),
           intent: Intent.t(),
           context: Context.t(),
           receipt: ReviewReceipt.t(),
           prompts: prompts(),
           customer_approval_required: boolean(),
+          expires_at: DateTime.t(),
           seq: integer()
         }
   @type t :: %{optional(String.t()) => group()}
@@ -20,14 +22,16 @@ defmodule Raxol.Broker.Executor.Parked do
   def new, do: %{}
 
   @doc "Park a reviewed group whose post-review verdict was ASK."
-  @spec put(t(), String.t(), map(), ReviewReceipt.t(), prompts()) :: t()
-  def put(parked, group_id, pending, receipt, prompts) do
+  @spec put(t(), String.t(), map(), ReviewReceipt.t(), prompts(), DateTime.t()) :: t()
+  def put(parked, group_id, pending, receipt, prompts, expires_at) do
     group = %{
+      authorization: pending.authorization,
       intent: pending.intent,
       context: pending.context,
       receipt: receipt,
       prompts: prompts,
       customer_approval_required: pending.customer_approval_required,
+      expires_at: expires_at,
       seq: System.unique_integer([:monotonic])
     }
 
@@ -35,12 +39,19 @@ defmodule Raxol.Broker.Executor.Parked do
   end
 
   @doc "`[%{group_id, intent, prompts}]`, oldest first."
-  @spec list(t()) :: [%{group_id: String.t(), intent: Intent.t(), prompts: prompts()}]
+  @spec list(t()) :: [
+          %{
+            group_id: String.t(),
+            intent: Intent.t(),
+            prompts: prompts(),
+            expires_at: DateTime.t()
+          }
+        ]
   def list(parked) do
     parked
     |> Enum.sort_by(fn {_id, group} -> group.seq end)
     |> Enum.map(fn {id, group} ->
-      %{group_id: id, intent: group.intent, prompts: group.prompts}
+      %{group_id: id, intent: group.intent, prompts: group.prompts, expires_at: group.expires_at}
     end)
   end
 

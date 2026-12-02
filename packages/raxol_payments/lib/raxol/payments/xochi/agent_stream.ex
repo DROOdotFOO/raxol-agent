@@ -57,6 +57,8 @@ defmodule Raxol.Payments.Xochi.AgentStream do
 
   require Logger
 
+  alias Raxol.Payments.Eip191
+  alias Raxol.Payments.EIP712
   alias Raxol.Payments.Redact
   alias Raxol.Payments.Xochi.Client
 
@@ -173,7 +175,7 @@ defmodule Raxol.Payments.Xochi.AgentStream do
   @spec sign_event(module(), String.t(), event()) ::
           {:ok, String.t()} | {:error, term()}
   def sign_event(wallet, topic_id, event) do
-    digest = Raxol.Payments.Eip191.digest(digest_message(topic_id, event))
+    digest = Eip191.digest(digest_message(topic_id, event))
 
     case wallet.sign_hash(digest) do
       {:ok, sig} when byte_size(sig) == 65 ->
@@ -200,9 +202,9 @@ defmodule Raxol.Payments.Xochi.AgentStream do
   def recover_signer(topic_id, event, hex)
       when is_binary(hex) and byte_size(hex) == 130 do
     with {:ok, {r, s, recovery_id}} <- decode_signature(hex),
-         digest = Raxol.Payments.Eip191.digest(digest_message(topic_id, event)),
+         digest = Eip191.digest(digest_message(topic_id, event)),
          {:ok, pubkey} <- ExSecp256k1.recover(digest, r, s, recovery_id) do
-      {:ok, Raxol.Payments.EIP712.address_from_pubkey(pubkey)}
+      {:ok, EIP712.address_from_pubkey(pubkey)}
     else
       _ -> {:error, :invalid_signature}
     end

@@ -14,19 +14,32 @@ defmodule Raxol.Broker.Executor.Review do
   ## Warnings, fail closed
 
   A response with `isError` set fails the review (no order). Each text
-  content block is decoded as JSON. A body is readable only through its
-  `"alerts"` and `"warnings"` keys, and each of those that is present must
-  hold a list; every entry of those lists is a warning. A `"quote"` alone
-  says nothing about warnings. Every entry of an `"errors"` list is a
-  warning too. Each of these counts as one warning,
+  content block is decoded as JSON. Robinhood answers `{"data": {...},
+  "guide": "..."}` and lists its pre-trade alerts (buying power, pattern day
+  trader, halts) in `data.order_checks`, an object that is `{}` when there
+  are none (recorded in `test/fixtures/robinhood/review_equity_order.json`).
+  So a body is read through `data.order_checks` when it has one:
+
+    * `{}` is no warning;
+    * every entry of a non-empty object is a warning, `"<name>: <message>"`
+      when the entry is a string or holds a string `"message"`, and
+      `"order check <name>"` for any other shape: an entry this stage does
+      not know is still a warning, never skipped;
+    * a list is one warning per element; anything else is unreadable.
+
+  A body without `data.order_checks` (the Fake answers in its own shape) is
+  read through its `"alerts"` and `"warnings"` keys, and each of those that
+  is present must hold a list; every entry of those lists is a warning. A
+  `"quote"` alone says nothing about warnings. Every entry of an `"errors"`
+  list is a warning too. Each of these counts as one warning,
   `"unreadable review response"`, so a response this stage cannot read asks
   a human instead of allowing:
 
     * empty content (this also covers a server that answers only in
       `structuredContent`, which the client does not expose);
     * a block that is not text or not a JSON object;
-    * a JSON object with neither `"alerts"` nor `"warnings"` (including one
-      with only a `"quote"`);
+    * a JSON object with none of `data.order_checks`, `"alerts"` or
+      `"warnings"` (including one with only a `"quote"`);
     * an `"alerts"`, `"warnings"` or `"errors"` key whose value is `null` or
       anything else that is not a list.
 
@@ -43,9 +56,9 @@ defmodule Raxol.Broker.Executor.Review do
   Anything else, an absent key included, is false, and
   `Raxol.Broker.Executor.Place` then reads a successful place as an order.
 
-  That recording also shows Robinhood's alerts are `data.order_checks`, an
-  object that is `{}` when there are none. This module does not read that
-  shape, so a real review is `"unreadable review response"` and asks.
+  A non-empty buying-power alert is recorded in
+  `test/fixtures/robinhood/review_equity_order_checks.json`. Its `alertType`
+  and detail object are both warnings under the reader above.
   """
 
   alias Raxol.Broker.Executor.Port
@@ -56,9 +69,12 @@ defmodule Raxol.Broker.Executor.Review do
   @unreadable "unreadable review response"
   @approval "customer_approval_required"
 
-  @doc "The review tool for `intent`: a name, `:none` for a cancel, or `{:error, {:no_adapter, kind}}`."
+  @doc """
+  The review tool for `intent`: a name, `:none` for a cancel or a decline,
+  or `{:error, {:no_adapter, kind}}`.
+  """
   @spec tool(Intent.t()) :: {:ok, String.t() | :none} | {:error, {:no_adapter, atom()}}
-  def tool(%Intent{kind: :cancel}), do: {:ok, :none}
+  def tool(%Intent{kind: kind}) when kind in [:cancel, :decline], do: {:ok, :none}
 
   def tool(%Intent{kind: kind} = intent),
     do: if(equity?(intent), do: {:ok, "review_equity_order"}, else: {:error, {:no_adapter, kind}})
@@ -80,12 +96,12 @@ defmodule Raxol.Broker.Executor.Review do
   Returns `{:ok, response, warnings}` where `response` is the string-keyed
   map journaled as the review record.
   """
-  @spec run(Port.t(), Catalog.session(), Intent.t(), String.t(), timeout()) ::
+  @spec run(Port.t() | nil, Catalog.session(), Intent.t(), String.t(), timeout()) ::
           {:ok, map(), [String.t()]} | {:error, term()}
   def run(port, catalog, %Intent{} = intent, account, timeout) do
     case tool(intent) do
       {:ok, :none} ->
-        {:ok, %{"tool" => nil, "note" => "cancel has no review tool"}, []}
+        {:ok, %{"tool" => nil, "note" => "#{intent.kind} has no review tool"}, []}
 
       {:ok, tool} ->
         with :ok <- Catalog.permit(catalog, tool, :review) do
@@ -133,12 +149,31 @@ defmodule Raxol.Broker.Executor.Review do
   defp warnings(:unreadable), do: [@unreadable]
   defp warnings(body), do: body_warnings(body) ++ error_warnings(body)
 
+  defp body_warnings(%{"data" => %{"order_checks" => checks}}), do: order_checks(checks)
+
   defp body_warnings(body) do
     case Enum.filter(["alerts", "warnings"], &is_map_key(body, &1)) do
       [] -> [@unreadable]
       keys -> Enum.flat_map(keys, &listed(Map.fetch!(body, &1)))
     end
   end
+
+  # Every entry is a warning, read or not: an unknown check is never skipped.
+  defp order_checks(checks) when is_map(checks) do
+    checks
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {name, check} -> order_check(name, check) end)
+  end
+
+  defp order_checks(checks) when is_list(checks), do: Enum.map(checks, &describe/1)
+  defp order_checks(_other), do: [@unreadable]
+
+  defp order_check(name, message) when is_binary(message), do: "#{name}: #{message}"
+
+  defp order_check(name, %{"message" => message}) when is_binary(message),
+    do: "#{name}: #{message}"
+
+  defp order_check(name, _check), do: "order check #{name}"
 
   defp error_warnings(%{"errors" => errors}), do: listed(errors)
   defp error_warnings(_body), do: []
@@ -152,8 +187,9 @@ defmodule Raxol.Broker.Executor.Review do
 
   @doc """
   The arguments of an equity order for `intent` against `account`, as the
-  review and place tools take them (all values strings). Cancels take the
-  broker order id.
+  review and place tools take them (all values strings). Equity orders
+  explicitly pin the documented GFD and regular-hours defaults for the audit
+  envelope. Cancels take only the account and broker order id.
   """
   @spec order_args(Intent.t(), String.t()) :: map()
   def order_args(%Intent{kind: :cancel, order_id: order_id}, account),
@@ -163,7 +199,9 @@ defmodule Raxol.Broker.Executor.Review do
     %{
       "account_number" => account,
       "symbol" => intent.symbol,
-      "side" => Atom.to_string(intent.side)
+      "side" => Atom.to_string(intent.side),
+      "time_in_force" => "gfd",
+      "market_hours" => "regular_hours"
     }
     |> Map.merge(kind_args(intent))
   end

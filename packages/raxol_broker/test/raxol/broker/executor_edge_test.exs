@@ -37,7 +37,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
 
       refute_received {:hostile, _callback}
       assert records(ctx.path) == before
-      assert Fake.calls(ctx.server) == []
+      assert sent(ctx.server) == []
       assert Process.alive?(executor)
       assert {:ok, %{status: :placed}} = Executor.run(executor, intent, context())
     end
@@ -112,6 +112,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
 
       Agent.update(dns, fn _ -> :ok end)
       assert :ok = Executor.await_port(executor, 5_000)
+      :ok = Raxol.Broker.Test.Broker.bind_fixture_arm!(ctx.journal)
       assert Process.alive?(executor)
       assert {:ok, %{status: :placed}} = Executor.run(executor, limit("reborn"), context())
     end
@@ -194,7 +195,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       assert_receive {:DOWN, ^ref, :process, ^executor, {:journal_down, {:writer_stalled, 50}}},
                      5_000
 
-      assert Fake.calls(ctx.server) == []
+      assert sent(ctx.server) == []
     end
   end
 
@@ -214,7 +215,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       refute_received {:hostile, _callback}
       assert Process.alive?(executor)
       assert records(ctx.path) == before
-      assert Fake.calls(ctx.server) == []
+      assert sent(ctx.server) == []
     end
 
     test "a port client stopped with a struct reason runs no protocol and reconnects", ctx do
@@ -251,7 +252,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
 
       assert Process.alive?(executor)
       assert groups_for(ctx.path, "odd-calendar") == []
-      assert Fake.calls(ctx.server) == []
+      assert sent(ctx.server) == []
     end
 
     test "a stale :drain during a review is ignored; the queued run completes", ctx do
@@ -293,7 +294,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
              ]
     end
 
-    test "a port gone before the place call is :failed, not_sent; a re-run places", ctx do
+    test "a port lost after review sends nothing and the intent can be retried", ctx do
       executor = start_executor!(ctx, reconnect_ms: 10)
       %{port: {PortMCP, %{pid: client}}} = :sys.get_state(executor)
       test_pid = self()
@@ -310,9 +311,8 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       run = Task.async(fn -> Executor.run(executor, intent, context()) end)
       assert_receive {:reviewing, hook}, 5_000
 
-      # The review result reaches the executor's mailbox while it is
-      # suspended; the client then dies, so its EXIT queues behind the
-      # result and the place call meets a dead pid.
+      # Let review complete before the client's EXIT. The final asynchronous
+      # clock check gives the executor another chance to refuse the dead port.
       %{busy: %{pid: review}} = :sys.get_state(executor)
       :ok = :sys.suspend(executor)
       review_ref = Process.monitor(review)
@@ -323,9 +323,9 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       assert_receive {:DOWN, ^client_ref, :process, ^client, _}, 5_000
       :ok = :sys.resume(executor)
 
-      assert {:ok, %{status: :failed, response: %{"not_sent" => true}, journaled: true}} =
-               Task.await(run)
-
+      assert {:error, :port_not_ready} = Task.await(run)
+      [gid] = groups_for(ctx.path, "noproc")
+      refute "placing" in types(ctx.path, gid)
       assert Fake.calls(ctx.server, "place_") == []
 
       Fake.on_call(ctx.server, "review_equity_order", fn _args -> :answer end)
@@ -363,7 +363,7 @@ defmodule Raxol.Broker.ExecutorEdgeTest do
       assert {:error, {:tool_refused, "review_equity_order", :unknown}} =
                Executor.run(executor, limit("drifted-review"), context())
 
-      assert Fake.calls(fake) == []
+      assert sent(fake) == []
     end
 
     test "a served place tool the capture lacks is :unknown and logged at :error", ctx do

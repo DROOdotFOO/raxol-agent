@@ -7,9 +7,10 @@ defmodule Raxol.Payments.Xochi.StealthE2ETest do
   """
   use ExUnit.Case, async: true
 
-  alias Raxol.Payments.Xochi.Stealth
   alias Raxol.Agent.Secret
+  alias Raxol.Payments.FeeSchedule
   alias Raxol.Payments.{PrivacyTier, Router}
+  alias Raxol.Payments.Xochi.Stealth
 
   defp generate_keypair do
     priv = :crypto.strong_rand_bytes(32)
@@ -245,8 +246,8 @@ defmodule Raxol.Payments.Xochi.StealthE2ETest do
 
       refute Map.has_key?(tier, :fee_bps)
       assert tier.settlement == :stealth
-      assert Raxol.Payments.FeeSchedule.tier_for_score(30) == :trusted
-      assert Raxol.Payments.FeeSchedule.headline_bps(:trusted, :stable) == 19
+      assert FeeSchedule.tier_for_score(30) == :trusted
+      assert FeeSchedule.headline_bps(:trusted, :stable) == 19
     end
 
     test "stealth tier retains wallet + amount ranges only" do

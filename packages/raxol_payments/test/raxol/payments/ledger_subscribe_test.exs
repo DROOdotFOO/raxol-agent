@@ -2,6 +2,7 @@ defmodule Raxol.Payments.LedgerSubscribeTest do
   use ExUnit.Case, async: false
 
   alias Raxol.Payments.{Ledger, SpendingPolicy}
+  alias Raxol.Payments.Telemetry
 
   describe "freeze/unfreeze" do
     setup do
@@ -69,7 +70,7 @@ defmodule Raxol.Payments.LedgerSubscribeTest do
 
       :telemetry.attach_many(
         handler_id,
-        Map.keys(Raxol.Payments.Telemetry.events()),
+        Map.keys(Telemetry.events()),
         fn event, measurements, metadata, _ ->
           send(parent, {:telemetry, event, measurements, metadata})
         end,

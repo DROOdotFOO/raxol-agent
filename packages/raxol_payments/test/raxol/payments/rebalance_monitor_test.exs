@@ -1,8 +1,9 @@
 defmodule Raxol.Payments.RebalanceMonitorTest do
   use ExUnit.Case, async: true
 
-  alias Raxol.Payments.{RebalanceMonitor, RebalancePolicy, SettlementLedger}
+  alias Raxol.Payments.Assets
   alias Raxol.Payments.ChainReader.Stub
+  alias Raxol.Payments.{RebalanceMonitor, RebalancePolicy, SettlementLedger}
 
   defp policy do
     %RebalancePolicy{
@@ -85,7 +86,7 @@ defmodule Raxol.Payments.RebalanceMonitorTest do
     end
 
     defp usdc_reader do
-      {:ok, token} = Raxol.Payments.Assets.address(8453, "USDC")
+      {:ok, token} = Assets.address(8453, "USDC")
       Stub.new(erc20: %{{8453, token, "0xsolver"} => 20_000_000})
     end
 
@@ -100,7 +101,7 @@ defmodule Raxol.Payments.RebalanceMonitorTest do
             fee_collected: "100",
             fee_currency: "USDC",
             fee_decimals: 6,
-            to_amount: Raxol.Payments.Assets.to_atomic(dollars, 6),
+            to_amount: Assets.to_atomic(dollars, 6),
             to_symbol: "USDC",
             to_decimals: 6,
             gas_status: :confirmed

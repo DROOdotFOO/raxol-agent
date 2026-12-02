@@ -3,8 +3,9 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferTest do
   use Raxol.Payments.Test.ExecuteRelayTransferCase, async: false
 
   alias Raxol.Payments.Actions.Payments.{ExecuteRelayTransfer, PollRelayStatus}
-  alias Raxol.Payments.Relay.Broadcaster
   alias Raxol.Payments.{Checkpoint, Failure, Ledger}
+  alias Raxol.Payments.Prices.Static
+  alias Raxol.Payments.Relay.Broadcaster
 
   @tron 728_126_428
   @tron_addr "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
@@ -227,7 +228,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferTest do
         Map.merge(
           %{
             policy: policy(%{per_request_max: Decimal.new("10"), session_max: Decimal.new("50")}),
-            price_fn: Raxol.Payments.Prices.Static.price_fn(%{"WETH" => "3000"})
+            price_fn: Static.price_fn(%{"WETH" => "3000"})
           },
           overrides
         )

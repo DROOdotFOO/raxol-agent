@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Prices.FXTest do
 
   import ExUnit.CaptureLog
 
+  alias Raxol.Payments.Assets
   alias Raxol.Payments.Prices.FX
 
   @fallback_price Decimal.new("2500")
@@ -17,7 +18,7 @@ defmodule Raxol.Payments.Prices.FXTest do
         FX.price_fn([sleuth_api_key: "key\r\nx-injected: 1", rpc_urls: %{}], fallback())
       end)
 
-    for symbol <- Map.keys(Raxol.Payments.Assets.fx_pegs()) do
+    for symbol <- Map.keys(Assets.fx_pegs()) do
       assert price.(symbol) == nil
       # Any casing: `Assets` compares symbols case-insensitively.
       assert price.(String.downcase(symbol)) == nil

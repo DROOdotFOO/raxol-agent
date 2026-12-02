@@ -12,6 +12,34 @@ defmodule Raxol.Broker.JournalTest do
   @t0 JournalCase.t0()
   @day JournalCase.day()
 
+  test "placing checks the claimed account and generation at the journal boundary", %{opts: opts} do
+    start!(opts)
+    journal = opts[:name]
+    context = context()
+    binding = Map.put(Journal.authorization("FAKE-0001", context.policy), "session_binding", nil)
+    :ok = Journal.claim(journal, binding)
+    {:ok, generation} = Journal.arm_generation(journal)
+    :ok = Journal.record_armed(binding, journal, generation)
+    generation = Journal.placement_generation(journal, binding)
+
+    intent = limit("2")
+
+    {:ok, id} =
+      Journal.open_group(intent, context, journal, mode: :armed, authorization: generation)
+
+    intent
+    |> placed_entries(context)
+    |> Enum.take(3)
+    |> Enum.each(&assert(:ok = Journal.append_to_group(id, &1, journal)))
+
+    :ok = Journal.record_disarmed(%{"by" => "operator"}, journal)
+    {:ok, fresh} = Journal.arm_generation(journal)
+    :ok = Journal.record_armed(binding, journal, fresh)
+
+    assert {:error, :not_armed} = Journal.append_to_group(id, {:placing}, journal)
+    assert {:ok, nil} = Journal.placing_for_intent(intent.id, journal)
+  end
+
   describe "writing groups" do
     test "a whole group lands as contiguous records sharing one group id", %{
       opts: opts,

@@ -28,10 +28,10 @@ defmodule Raxol.Broker.ExecutorTest do
                ~w(intent context verdict review verdict placing order)
 
       [intent_record | _] = group(ctx.path, gid)
-      assert intent_record["mode"] == "dry_run"
+      assert intent_record["mode"] == "armed"
 
       assert [{"review_equity_order", review}, {"place_equity_order", place}] =
-               Fake.calls(ctx.server)
+               sent(ctx.server)
 
       refute Map.has_key?(review, "ref_id")
       assert place["ref_id"] == Place.ref_id("int-allow")
@@ -97,7 +97,7 @@ defmodule Raxol.Broker.ExecutorTest do
       assert Executor.run(executor, option, context()) == {:error, {:no_adapter, :option}}
       assert Executor.run(executor, advanced, context()) == {:error, {:no_adapter, :advanced}}
 
-      assert Fake.calls(ctx.server) == []
+      assert sent(ctx.server) == []
       assert Journal.open_groups(ctx.journal) == {:ok, []}
       assert groups_for(ctx.path, "no-adapter-option") == []
       assert groups_for(ctx.path, "no-adapter-advanced") == []
@@ -146,26 +146,63 @@ defmodule Raxol.Broker.ExecutorTest do
   end
 
   describe "day window" do
-    test "is a rolling 24 hours from the executor's clock, with no caller input", ctx do
-      refute function_exported?(Executor, :run, 4)
-      refute function_exported?(Executor, :approve, 4)
-
-      {:ok, now} = Agent.start_link(fn -> DateTime.add(@t0, -23, :hour) end)
+    # Two $250 orders against a $400 cap: the second is denied until the day
+    # turns at New York midnight.
+    defp day_window!(ctx, start) do
+      {:ok, now} = Agent.start_link(fn -> start end)
       clock = fn -> Agent.get(now, & &1) end
       restart_journal!(ctx, clock: clock)
       executor = start_executor!(ctx, policy: policy("1000", "400"), clock: clock)
+      {executor, fn at -> Agent.update(now, fn _ -> at end) end}
+    end
 
-      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("day-1"), context())
+    test "resets at New York midnight, not UTC midnight, across the spring DST change", ctx do
+      {executor, set} = day_window!(ctx, ~U[2026-03-06 23:30:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("spring-1"), context())
 
-      # 23 hours later the first order still counts...
-      Agent.update(now, fn _ -> @t0 end)
+      # UTC has turned, New York (EST) has not.
+      set.(~U[2026-03-07 00:30:00.000000Z])
 
-      assert {:deny, _gid, {:daily_notional_cap, _}} =
-               Executor.run(executor, limit("day-2"), context())
+      assert {:deny, _, {:daily_notional_cap, _}} =
+               Executor.run(executor, limit("spring-2"), context())
 
-      # ...and 25 hours later it no longer does.
-      Agent.update(now, fn _ -> DateTime.add(@t0, 2, :hour) end)
-      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("day-3"), context())
+      # The next trading day starts at midnight EDT after the weekend change.
+      set.(~U[2026-03-09 04:00:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("spring-3"), context())
+
+      # Still that Monday in New York.
+      set.(~U[2026-03-10 03:59:00.000000Z])
+
+      assert {:deny, _, {:daily_notional_cap, _}} =
+               Executor.run(executor, limit("spring-4"), context())
+
+      # Midnight EDT.
+      set.(~U[2026-03-10 04:00:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("spring-5"), context())
+    end
+
+    test "resets at New York midnight on both sides of the autumn DST change", ctx do
+      {executor, set} = day_window!(ctx, ~U[2026-10-30 23:30:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("fall-1"), context())
+
+      set.(~U[2026-10-31 03:59:59.000000Z])
+
+      assert {:deny, _, {:daily_notional_cap, _}} =
+               Executor.run(executor, limit("fall-2"), context())
+
+      # The next trading day starts at midnight EST after the weekend change.
+      set.(~U[2026-11-02 05:00:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("fall-3"), context())
+
+      # Still Monday in New York, an hour past where EDT would have turned.
+      set.(~U[2026-11-03 04:30:00.000000Z])
+
+      assert {:deny, _, {:daily_notional_cap, _}} =
+               Executor.run(executor, limit("fall-4"), context())
+
+      # Midnight EST.
+      set.(~U[2026-11-03 05:00:00.000000Z])
+      assert {:ok, %{status: :placed}} = Executor.run(executor, limit("fall-5"), context())
     end
   end
 
@@ -194,7 +231,7 @@ defmodule Raxol.Broker.ExecutorTest do
                Executor.approve(ctx.executor, gid, "droo@terminal")
 
       assert types(ctx.path, gid) ==
-               ~w(intent context verdict review verdict approval verdict placing order)
+               ~w(intent context verdict review verdict context approval verdict placing order)
 
       assert Fake.calls(ctx.server, "place_") == ["place_equity_order"]
       assert Executor.parked(ctx.executor) == []
@@ -339,6 +376,7 @@ defmodule Raxol.Broker.ExecutorTest do
 
       restart_journal!(ctx, clock: clock)
       executor = start_executor!(ctx)
+      Agent.update(calls, fn _ -> 0 end)
 
       assert {:error, _reason} = Executor.run(executor, limit("refused"), context())
       assert Fake.calls(ctx.server, "review_") == ["review_equity_order"]
@@ -371,7 +409,7 @@ defmodule Raxol.Broker.ExecutorTest do
       assert {:error, {:journal_damaged, _}} =
                Executor.run(executor, limit("second"), context())
 
-      assert length(Fake.calls(ctx.server)) == 2
+      assert length(sent(ctx.server)) == 2
     end
 
     test "an order the journal cannot record is still :ok, with journaled: false", ctx do

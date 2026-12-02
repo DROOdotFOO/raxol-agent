@@ -1,9 +1,10 @@
 defmodule Raxol.Payments.Relay.ClientTest do
   use ExUnit.Case, async: true
 
+  alias Raxol.Agent.Secret
   alias Raxol.Payments.Relay.Client
   alias Raxol.Payments.Relay.Schemas
-  alias Raxol.Payments.Relay.Schemas.{QuoteRequest, ExecuteRequest}
+  alias Raxol.Payments.Relay.Schemas.{ExecuteRequest, QuoteRequest}
 
   @tron Schemas.tron_chain_id()
   @tron_addr "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
@@ -45,7 +46,7 @@ defmodule Raxol.Payments.Relay.ClientTest do
     end
 
     test "a Secret-wrapped token is sent as the Bearer" do
-      config = %{config() | auth_token: Raxol.Agent.Secret.new("wrapped")}
+      config = %{config() | auth_token: Secret.new("wrapped")}
       Client.get_status(config, "t_1")
       assert_received {:auth, ["Bearer wrapped"]}
     end

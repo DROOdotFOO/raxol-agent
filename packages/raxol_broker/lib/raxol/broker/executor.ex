@@ -10,9 +10,17 @@ defmodule Raxol.Broker.Executor do
       placing      Raxol.Broker.Executor.Place, with the ReviewReceipt
       order        :placed | :pending_approval | :failed | :unknown
 
-  The executor sets the context's `policy`, `today_notional` (rolling 24 h
-  back from `:clock`), `orders_last_minute` and `review_warnings`. Intent
-  and context are rebuilt from plain data in the caller and again here.
+  The executor builds the policy context from its own read tools and journal.
+  Daily notional resets at midnight in New York. Failed reads leave fields
+  unknown and rules that need those fields deny. The caller's inputs are
+  normalized in the caller and again before use. A verified day-boundary observation supplies the drawdown baseline.
+
+  ## Drawdown breaker
+
+  A pre-review DENY by `:drawdown_breaker` (today's loss past the policy's
+  `drawdown_halt`) also halts the broker: `Raxol.Broker.Halt.pause/2`
+  disarms, journals a `halt` record and pauses every strategy runner. Only
+  a fresh arm resumes them.
 
   ## Guards
 
@@ -41,23 +49,69 @@ defmodule Raxol.Broker.Executor do
   Parked groups live in this process; on start every open group is closed
   with `:executor_restarted`.
 
-  The review runs in a task, so `parked/2` and `await_port/2` answer during
+  Context, review and approval refresh run in tasks, so `parked/2` and `await_port/2` answer during
   it; other calls queue (a dead caller is dropped). The port
   (`Raxol.Broker.Executor.Port.MCP`) connects after `init/1`; until it is
   ready `run/3` and `approve/3` are `{:error, :port_not_ready}`. A dead port
   reconnects with backoff (doubling to 60 s), never restarting the executor.
+
+  The dashboard shows parked groups. A group still parked after the
+  policy's `ask_timeout` gets a post-review DENY, even without a dashboard.
+  Halt interrupts an ordinary read. Approval refreshes the context before journaling approval.
+
+  ## Reconciliation
+
+  Counted groups whose outcome is open (`Raxol.Broker.Journal.unresolved/1`)
+  are checked against Robinhood once the port first connects and every
+  `:reconcile_ms` after:
+
+    * an order journaled `:unknown`, or closed `crash_outcome_unknown`, is
+      looked up by the `ref_id` its place sent in every page of
+      `get_equity_orders` (agent-initiated, since its day). Found, it is
+      resolved `placed` and keeps counting. It is resolved `absent` (it
+      stops counting and its intent may be sent again; Robinhood
+      deduplicates on `ref_id` in any case) only when every page was read,
+      its `placing` is at least `:reconcile_min_age_ms` old (default
+      120_000, so an order still on its way is not taken for a lost one),
+      and its review did not ask for the owner's approval: an order made
+      from an approved proposal carries the approval id, not the `ref_id`,
+      so for those absence proves nothing and the group keeps counting;
+    * a `:pending_approval` proposal is read back with `get_trade_approvals`
+      (`approval_ids`, from its place response, 100 per call). `approved`
+      keeps counting; `declined` or `expired` releases the cap and the
+      intent.
+
+  Each resolution is a `resolve` record in the journal.
+
+  ## Mode
+
+  Disarmed ordinary orders are journaled as dry runs and end before review.
+  The journal checks the attempt's armed generation and configuration before
+  accepting placing. Human cleanup of known order and approval IDs remains
+  available while disarmed. The default :dry_run option requires
+  a sandbox session. :live allows Robinhood sessions. Live arming and placement also respect any pending halt request.
+
+  ## Live session
+
+  The optional :credential configuration loads a stored credential and
+  refreshes it through Raxol.Broker.Session before expiry or on a 401.
+  Reconnection waits for any review in progress to finish.
+  A refused refresh grant disarms the broker until a new sign-in and arm.
 
   ## Options
 
   Required: `:policy` (`{:invalid_policy, r}`), `:session` (a sandboxed
   `Raxol.MCP.Client` spec, `:session_required`), `:account_number`.
   Optional: `:journal` (atom or pid, `{:invalid_journal, v}`), `:mode`
-  (`:armed` is `:not_armed`), `:clock` (zero-arity, UTC `DateTime`, 5 s;
+  (`:dry_run` or `:live`), `:clock` (zero-arity, UTC `DateTime`, 5 s;
   a bad result is `{:error, {:context, r}}`), `:review_timeout`,
   `:place_timeout` (default 30 s) and `:reconnect_ms` (default 1 s), all ms
-  in 1..4_294_000_000 (`{:invalid_timeout, key, v}`), `:name`. These stop
-  the start; `:shutdown` (default `place_timeout + 5_000`) raises in
+  in 1..4_294_000_000 (`{:invalid_timeout, key, v}`), `:name`. The optional `:strategies` supervisor receives
+  drawdown pauses. Invalid options stop startup; `:shutdown` (default `place_timeout + 5_000`) raises in
   `child_spec/1`. A second executor on a journal gets `{:journal_claimed, pid}`.
+  Set `:require_customer_approval` to require a positive upstream approval flag.
+
+  See `reconcile/2` and the reconciliation section for its timing options.
   """
 
   use GenServer
@@ -65,16 +119,31 @@ defmodule Raxol.Broker.Executor do
   require Logger
 
   alias Raxol.Agent.Secret
-  alias Raxol.Broker.Executor.{Options, Parked, Place, Port, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.{Options, Parked, Place, Port, Read, Review, ReviewReceipt}
   alias Raxol.Broker.Executor.Port.MCP, as: PortMCP
-  alias Raxol.Broker.{Intent, Journal, Plain, Policy}
-  alias Raxol.Broker.Policy.Context
+  alias Raxol.Agent.Auth.Credential
+
+  alias Raxol.Broker.{
+    AccountPin,
+    Halt,
+    Intent,
+    Journal,
+    MarketCalendar,
+    Mode,
+    Clock,
+    Policy
+  }
+
+  alias Raxol.Broker.MCP.Fake
+  alias Raxol.Broker.Session
+  alias Raxol.Broker.Journal.Codec
+  alias Raxol.Broker.Policy.{Context, ContextBuilder}
   alias Raxol.Broker.Tools.Catalog
   import Raxol.Broker.Redact, only: [collapse: 1, shape: 1]
 
-  @clock_timeout 5_000
   @max_backoff 60_000
   @max_timeout Options.max_timeout()
+  @refresh_retry_ms 60_000
 
   @type placed :: %{
           required(:group_id) => String.t(),
@@ -128,9 +197,44 @@ defmodule Raxol.Broker.Executor do
       when is_binary(token) and is_atom(reason) and not is_nil(reason),
       do: GenServer.call(server, {:close, token, reason}, :infinity)
 
-  @doc "Parked ASKs: `[%{group_id, intent, prompts}]`, oldest first."
+  @doc "Parked ASKs: `[%{group_id, intent, prompts, expires_at}]`, oldest first."
   @spec parked(GenServer.server(), timeout()) :: [map()]
   def parked(server, timeout \\ :infinity), do: GenServer.call(server, :parked, timeout)
+
+  @doc "The account this executor sends orders for (its `:account_number`)."
+  @spec account(GenServer.server(), timeout()) :: String.t()
+  def account(server, timeout \\ 5_000), do: GenServer.call(server, :account, timeout)
+
+  @doc """
+  The kill switch's order step: list the account's open agent-initiated
+  equity orders (`get_equity_orders` with `agent_initiated: true`, once
+  per open state, every page) and its pending trade approvals
+  (`get_trade_approvals`, every page), then cancel every order and decline
+  every approval through `Raxol.Broker.Executor.Place`, all at once, each
+  call bounded by `bound` milliseconds. Every cancel and decline is its own
+  journaled group. A later kill may retry an unconfirmed outcome after
+  a fresh listing. A durable success is never replayed. Cleanup intents use
+  `:human` provenance and run whatever the mode.
+
+  `{:ok, %{orders: listed, approvals: listed, results: results}}`, where a
+  listing is `{:ok, ids}`, or `{:error, {:incomplete, ids, reasons}}` when
+  some listing failed (the ids that were read are still cancelled), and
+  `results` are `%{kind, id, group_id, outcome}`; or `{:error,
+  :port_not_ready}`.
+  """
+  @spec halt_orders(GenServer.server(), pos_integer()) :: {:ok, map()} | {:error, term()}
+  def halt_orders(server, bound) when is_integer(bound) and bound > 0,
+    do: GenServer.call(server, {:halt_orders, bound}, :infinity)
+
+  @doc """
+  Reconcile now (see "Reconciliation"), each read bounded by `bound`
+  milliseconds: `{:ok, [%{group_id, intent_id, resolution}]}` for the
+  groups it durably resolved. Partial failures return
+  `{:error, %{resolved: results, failures: failures}}`.
+  """
+  @spec reconcile(GenServer.server(), pos_integer()) :: {:ok, [map()]} | {:error, term()}
+  def reconcile(server, bound \\ Options.default_timeout()) when is_integer(bound) and bound > 0,
+    do: GenServer.call(server, {:reconcile, bound}, :infinity)
 
   @doc """
   Wait until the port session is ready: `:ok`, or `{:error, :port_not_ready}`
@@ -166,7 +270,9 @@ defmodule Raxol.Broker.Executor do
     with {:ok, config} <- Options.check(opts),
          {:ok, client_spec} <- prepare_port(config),
          {:ok, journal_ref} <- monitor_journal(config.journal),
-         :ok <- safe(fn -> Journal.claim(config.journal) end) do
+         binding = configured_binding(config),
+         :ok <- safe(fn -> Journal.claim(config.journal, binding) end),
+         :ok <- invalidate_replaced_session(config.journal, binding) do
       state = base_state(config, client_spec, journal_ref)
       close_orphans(state)
       {:ok, state, {:continue, :connect}}
@@ -175,14 +281,50 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  # Pure: refuses a live spec before anything connects.
-  defp prepare_port(config),
-    do:
-      PortMCP.prepare(config.session,
-        mode: :dry_run,
-        call_timeout: max(config.review_timeout, config.place_timeout),
-        reconnect_ms: config.reconnect_ms
-      )
+  # Pure: refuses a live spec in dry run before anything connects.
+  defp prepare_port(config) do
+    PortMCP.prepare(session_spec(config.session, config.credential),
+      mode: config.mode,
+      call_timeout: max(config.review_timeout, config.place_timeout),
+      reconnect_ms: config.reconnect_ms
+    )
+  end
+
+  defp session_spec(session, nil), do: session
+  defp session_spec(session, %{credential: credential}), do: Session.spec(credential, session)
+
+  defp configured_binding(config) do
+    fields = Journal.authorization(config.account, config.policy)
+
+    Map.merge(fields, %{
+      "session_binding" => session_binding(config),
+      "customer_approval_guard" => config.require_customer_approval
+    })
+  end
+
+  defp session_binding(%{session: session, credential: nil}) do
+    if Fake.session?(session[:url], session),
+      do: nil,
+      else: "unverified"
+  end
+
+  defp session_binding(%{session: session, credential: %{credential: credential}}) do
+    url = Keyword.get(session, :url, Session.url())
+
+    if Session.armable?(url, session),
+      do: Session.fingerprint(credential, Fake.session?(url, session)),
+      else: "unverified"
+  end
+
+  defp invalidate_replaced_session(journal, %{"session_binding" => next}) do
+    with {:ok, :armed, %{"session_binding" => previous} = record} when previous != next <-
+           Journal.mode(journal),
+         true <- Journal.bound_arm?(journal, record) do
+      safe(fn -> Mode.disarm("credential_changed", journal: journal, by: "executor") end)
+    else
+      _ -> :ok
+    end
+  end
 
   # The claim lives in the journal's memory, so a journal restart drops it.
   # The executor stops with the journal; its supervisor restarts it, and the
@@ -199,13 +341,23 @@ defmodule Raxol.Broker.Executor do
   defp base_state(config, client_spec, journal_ref) do
     %{
       journal: config.journal,
+      binding: configured_binding(config),
       journal_ref: journal_ref,
       clock: config.clock,
+      strategies: config.strategies,
+      mode: config.mode,
       account: config.account,
       policy: config.policy,
+      require_customer_approval: config.require_customer_approval,
       review_timeout: config.review_timeout,
       place_timeout: config.place_timeout,
       key: Secret.new(:crypto.strong_rand_bytes(32)),
+      session: config.session,
+      credential: config.credential,
+      refresh: nil,
+      refresh_timer: nil,
+      pending_session: nil,
+      restart_port: false,
       client_spec: client_spec,
       port: nil,
       port_status: :connecting,
@@ -216,7 +368,10 @@ defmodule Raxol.Broker.Executor do
       port_waiters: %{},
       parked: Parked.new(),
       busy: nil,
-      queue: :queue.new()
+      queue: :queue.new(),
+      reconcile_ms: config.reconcile_ms,
+      reconcile_min_age_ms: config.reconcile_min_age_ms,
+      reconciled: false
     }
   end
 
@@ -229,12 +384,14 @@ defmodule Raxol.Broker.Executor do
 
       {:error, reason} ->
         Logger.warning(
-          "[Broker.Executor] could not list open groups: #{inspect(reason, structs: false)}"
+          "[Broker.Executor] could not list open groups: #{inspect(collapse(reason), structs: false)}"
         )
     end
   end
 
   @impl GenServer
+  def handle_call(:account, _from, state), do: {:reply, state.account, state}
+
   def handle_call(:parked, _from, state) do
     {:reply, Parked.list(state.parked), state}
   end
@@ -251,8 +408,27 @@ defmodule Raxol.Broker.Executor do
   def handle_call({:await_port, timeout}, _from, state),
     do: {:reply, {:error, {:invalid_timeout, :await_port, timeout}}, state}
 
-  # Nothing jumps the queue: a request that arrives while earlier ones wait
-  # for their `:drain` turn is queued behind them.
+  # Halt alone bypasses ordinary work. Read tasks never own the journal
+  # claim or a receipt key, and their refs are discarded before cancellation.
+  def handle_call(
+        {:halt_orders, _bound} = request,
+        {pid, _tag} = from,
+        %{busy: %{stage: :halt}} = state
+      ) do
+    entry = {request, from, Process.monitor(pid)}
+    {:noreply, %{state | queue: :queue.in_r(entry, state.queue)}}
+  end
+
+  def handle_call({:halt_orders, _bound} = request, from, state) do
+    state = interrupt_read(state)
+
+    case dispatch(request, from, state) do
+      {:reply, reply, state} -> {:reply, reply, drain_later(state)}
+      {:await, state} -> {:noreply, state}
+    end
+  end
+
+  # Ordinary requests keep arrival order, even while waiting for :drain.
   def handle_call(request, {pid, _tag} = from, state) do
     if state.busy == nil and :queue.is_empty(state.queue) do
       case dispatch(request, from, state) do
@@ -266,12 +442,12 @@ defmodule Raxol.Broker.Executor do
   end
 
   @impl GenServer
-  def handle_continue(:connect, state), do: {:noreply, connect(state)}
+  def handle_continue(:connect, state), do: {:noreply, state |> schedule_refresh() |> connect()}
 
   @impl GenServer
   def handle_info({ref, result}, %{busy: %{ref: ref}} = state) do
     Process.demonitor(ref, [:flush])
-    review_done(state, result)
+    stage_done(state, result)
   end
 
   def handle_info({ref, result}, %{connect: %Task{ref: ref}} = state) do
@@ -279,16 +455,27 @@ defmodule Raxol.Broker.Executor do
     {:noreply, connected(%{state | connect: nil}, result)}
   end
 
-  def handle_info({:DOWN, ref, :process, _pid, reason}, %{busy: %{ref: ref}} = state),
-    do: review_done(state, {:error, {:review_crashed, collapse(reason)}})
+  def handle_info({ref, result}, %{refresh: %Task{ref: ref}} = state) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, refreshed(%{state | refresh: nil}, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{busy: %{ref: ref} = pending} = state),
+    do: stage_done(state, stage_crashed(pending.stage, collapse(reason)))
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{connect: %Task{ref: ref}} = state),
     do: {:noreply, connected(%{state | connect: nil}, {:error, {:connect_crashed, reason}})}
 
-  # Queued callers get an exit from their call; the linked review task dies
-  # with this process; the groups left open are closed by the next executor.
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{refresh: %Task{ref: ref}} = state),
+    do: {:noreply, refreshed(%{state | refresh: nil}, {:error, {:refresh_crashed, reason}})}
+
+  # Queued callers get an exit from their call; linked read tasks die with
+  # this process; the next executor closes groups left open.
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{journal_ref: ref} = state) do
-    Logger.warning("[Broker.Executor] journal went down: #{inspect(reason, structs: false)}")
+    Logger.warning(
+      "[Broker.Executor] journal went down: #{inspect(collapse(reason), structs: false)}"
+    )
+
     {:stop, {:journal_down, reason}, state}
   end
 
@@ -312,8 +499,36 @@ defmodule Raxol.Broker.Executor do
 
   def handle_info(:reconnect, %{port: nil} = state), do: {:noreply, connect(state)}
 
-  # A `:drain` left over from an earlier turn can arrive while a review is
-  # in flight; `review_done/2` sends a fresh one when it finishes.
+  def handle_info(:refresh_due, state),
+    do: {:noreply, start_refresh(%{state | refresh_timer: nil})}
+
+  def handle_info(:retry_session_transition, %{pending_session: {credential, origin}} = state),
+    do: {:noreply, use_credential(state, credential, origin)}
+
+  def handle_info({:ask_timeout, group_id}, state),
+    do: {:noreply, ask_timed_out(state, group_id)}
+
+  # Periodic reconciliation uses the same serialized read stage as a
+  # caller's request. A busy executor leaves it until the next interval.
+  def handle_info(:reconcile, state) do
+    Process.send_after(self(), :reconcile, state.reconcile_ms)
+
+    if state.busy == nil and :queue.is_empty(state.queue) do
+      case dispatch({:reconcile, state.review_timeout}, nil, state) do
+        {:reply, reply, state} ->
+          reply_to(nil, reply)
+          {:noreply, state}
+
+        {:await, state} ->
+          {:noreply, state}
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  # A :drain left over from an earlier turn may arrive during a read stage;
+  # stage_done/2 sends a fresh one when it finishes.
   def handle_info(:drain, %{busy: nil} = state), do: {:noreply, drain(state)}
   def handle_info(:drain, state), do: {:noreply, state}
 
@@ -353,7 +568,8 @@ defmodule Raxol.Broker.Executor do
   defp connect(state) do
     case PortMCP.start_client(state.client_spec) do
       {:ok, port} ->
-        task = Task.async(fn -> await_catalog(port) end)
+        account = state.account
+        task = Task.async(fn -> await_catalog(port, account) end)
         %{state | port: port, port_status: :connecting, connect: task}
 
       {:error, reason} ->
@@ -363,14 +579,15 @@ defmodule Raxol.Broker.Executor do
 
   # The session's tool classes: the live list reconciled against the frozen
   # capture (`Raxol.Broker.Tools.Catalog`). A port whose list cannot be read
-  # never becomes ready, so no tool is ever called unclassified.
-  #
-  # An exit from the client is caught here and collapsed, so the task never
-  # crashes with (and logs) a reason that can carry the client spec.
-  defp await_catalog(port) do
+  # never becomes ready, so no tool is ever called unclassified; nor one
+  # whose `get_accounts` does not mark this executor's account as the
+  # agentic one (`Raxol.Broker.AccountPin`).
+  defp await_catalog(port, account) do
     with :ok <- PortMCP.await_ready(port),
-         {:ok, tools} <- PortMCP.list_tools(port) do
-      {:ok, Catalog.reconcile(tools)}
+         {:ok, tools} <- PortMCP.list_tools(port),
+         catalog = Catalog.reconcile(tools),
+         :ok <- AccountPin.check(Read.call(port, catalog, "get_accounts", %{}, 30_000), account) do
+      {:ok, catalog}
     end
   catch
     :exit, reason -> {:error, collapse(reason)}
@@ -382,19 +599,38 @@ defmodule Raxol.Broker.Executor do
       GenServer.reply(from, :ok)
     end)
 
+    unless state.reconciled, do: send(self(), :reconcile)
+
     %{
       state
       | port_status: :ready,
         catalog: catalog,
         backoff: state.reconnect_ms,
-        port_waiters: %{}
+        port_waiters: %{},
+        reconciled: true
     }
   end
 
+  # A 401 at connect means the token is stale: refresh it, and reconnect
+  # once the refresh lands.
   defp connected(%{port: port} = state, {:error, reason}) do
     if port, do: Port.stop(port)
-    port_failed(%{state | port: nil}, {:connect_failed, reason})
+    state = %{state | port: nil}
+
+    if state.credential != nil and unauthorized?(reason) do
+      Logger.warning("[Broker.Executor] the session's token was refused at connect; refreshing")
+      start_refresh(%{state | port_status: {:down, :unauthorized}})
+    else
+      port_failed(state, {:connect_failed, reason})
+    end
   end
+
+  defp unauthorized?({:http, 401}), do: true
+
+  defp unauthorized?(reason) when is_tuple(reason),
+    do: reason |> Tuple.to_list() |> Enum.any?(&unauthorized?/1)
+
+  defp unauthorized?(_reason), do: false
 
   # The reason is collapsed before it is logged or kept: an exit from the
   # inner MCP client can carry a stacktrace whose arguments are the client
@@ -403,7 +639,7 @@ defmodule Raxol.Broker.Executor do
     reason = collapse(reason)
 
     Logger.warning(
-      "[Broker.Executor] port not ready (#{inspect(reason, structs: false)}); " <>
+      "[Broker.Executor] port not ready (#{inspect(collapse(reason), structs: false)}); " <>
         "reconnecting in #{state.backoff} ms"
     )
 
@@ -422,13 +658,144 @@ defmodule Raxol.Broker.Executor do
   @impl GenServer
   def format_status(status) do
     status
-    |> Raxol.Agent.Secret.redact_status([:key, :client_spec, :account])
+    |> Secret.redact_status([
+      :key,
+      :client_spec,
+      :account,
+      :session,
+      :credential,
+      :binding,
+      :pending_session
+    ])
     |> Map.new(fn
       {:reason, reason} -> {:reason, collapse(reason)}
       {:message, message} -> {:message, shape(message)}
       other -> other
     end)
   end
+
+  # -- Credential ---------------------------------------------------------------
+
+  defp schedule_refresh(
+         %{credential: %{credential: %Credential{expires_at: %DateTime{}}}} = state
+       ) do
+    %{credential: credential, skew: skew} = state.credential
+    if state.refresh_timer, do: Process.cancel_timer(state.refresh_timer)
+
+    delay =
+      credential.expires_at
+      |> DateTime.add(-skew, :second)
+      |> DateTime.diff(DateTime.utc_now(), :millisecond)
+      |> max(0)
+      |> min(@max_timeout)
+
+    %{state | refresh_timer: Process.send_after(self(), :refresh_due, delay)}
+  end
+
+  defp schedule_refresh(state), do: state
+
+  # The refresh grant and the store run in a task: the store's key provider
+  # and the auth options are caller code.
+  defp start_refresh(%{pending_session: {_credential, _origin}} = state), do: state
+  defp start_refresh(%{refresh: %Task{}} = state), do: state
+  defp start_refresh(%{credential: nil} = state), do: state
+
+  defp start_refresh(%{credential: held} = state) do
+    task =
+      Task.async(fn -> Session.refresh_with_origin(held.credential, held.store, held.auth) end)
+
+    %{state | refresh: task}
+  end
+
+  defp refreshed(state, {:ok, credential, origin}), do: use_credential(state, credential, origin)
+
+  defp refreshed(state, {:unpersisted, credential, reason, origin}) do
+    Logger.error(
+      "[Broker.Executor] refreshed, but the rotated credential could not be stored " <>
+        "(#{inspect(collapse(reason), structs: false)}); it is used until this executor stops"
+    )
+
+    use_credential(state, credential, origin)
+  end
+
+  # Robinhood refusing the refresh token means the grant is gone: disarm,
+  # so signing in again needs a fresh arm. The refresh keeps retrying, and
+  # `Session.refresh/3` takes over the credential a new sign-in stores.
+  defp refreshed(state, {:error, reason}) do
+    if rejected?(reason) do
+      Logger.error(
+        "[Broker.Executor] Robinhood refused the refresh token " <>
+          "(#{inspect(collapse(reason), structs: false)}); disarmed until a new sign-in and arm"
+      )
+
+      case Journal.mode(state.journal) do
+        {:ok, :disarmed, %{"reason" => "reauth_required"}} -> :ok
+        _other -> Mode.disarm("reauth_required", journal: state.journal, by: "executor")
+      end
+    else
+      Logger.warning(
+        "[Broker.Executor] token refresh failed (#{inspect(collapse(reason), structs: false)}); " <>
+          "retrying in #{@refresh_retry_ms} ms"
+      )
+    end
+
+    %{state | refresh_timer: Process.send_after(self(), :refresh_due, @refresh_retry_ms)}
+  end
+
+  defp rejected?({:token_rejected, status, _code}) when status in [400, 401], do: true
+  defp rejected?(:no_refresh_token), do: true
+  defp rejected?(_transient), do: false
+
+  defp use_credential(state, credential, origin) do
+    refreshed = %{state | credential: %{state.credential | credential: credential}}
+    binding = configured_binding(refreshed)
+
+    with {:ok, client_spec} <- prepare_port(refreshed),
+         :ok <- update_binding(state, credential, binding, origin) do
+      %{refreshed | client_spec: client_spec, binding: binding, pending_session: nil}
+      |> schedule_refresh()
+      |> restart_port()
+    else
+      {:error, reason} ->
+        Logger.error(
+          "[Broker.Executor] refreshed session refused: #{inspect(collapse(reason), structs: false)}"
+        )
+
+        retry_session_transition(state, credential, origin, reason)
+    end
+  end
+
+  # Retain the already-rotated credential and its proof. A failed retry
+  # falls back to the supervisor, which starts from durable state.
+  defp retry_session_transition(%{pending_session: nil} = state, credential, origin, _reason) do
+    Process.send_after(self(), :retry_session_transition, 1_000)
+    %{state | pending_session: {credential, origin}}
+  end
+
+  defp retry_session_transition(_state, _credential, _origin, reason),
+    do: exit({:credential_transition_failed, collapse(reason)})
+
+  defp update_binding(state, credential, binding, origin) do
+    old_subject = state.credential.credential.user_uuid
+    new_subject = credential.user_uuid
+    same_subject? = is_nil(old_subject) or is_nil(new_subject) or old_subject == new_subject
+    custom_refresh? = Keyword.has_key?(state.credential.auth, :http_fn)
+    fake? = Fake.session?(state.session[:url], state.session)
+    continuous? = origin == :refresh and same_subject? and (not custom_refresh? or fake?)
+
+    safe(fn -> Journal.replace_session(state.binding, binding, continuous?, state.journal) end)
+  end
+
+  # A review in flight finishes on the old session first.
+  defp restart_port(%{busy: %{}} = state), do: %{state | restart_port: true}
+
+  defp restart_port(state) do
+    if state.connect, do: Task.shutdown(state.connect, :brutal_kill)
+    if state.port, do: Port.stop(state.port)
+    connect(%{state | port: nil, connect: nil, restart_port: false, port_status: :connecting})
+  end
+
+  # -- Dispatch -----------------------------------------------------------------
 
   defp dispatch({:run, intent, context}, from, state) do
     case Policy.normalize(intent, context) do
@@ -437,14 +804,20 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  defp dispatch({:approve, token, by}, _from, state),
-    do: approve_parked(state, token, by)
+  defp dispatch({:approve, token, by}, from, state),
+    do: awaiting(approve_parked(state, token, by), from)
 
   defp dispatch({:decline, token, by}, _from, state),
     do: finish_parked(state, token, {:approval, :declined, by})
 
   defp dispatch({:close, token, reason}, _from, state),
     do: finish_parked(state, token, {:close, reason})
+
+  defp dispatch({:halt_orders, bound}, from, state),
+    do: awaiting(halt_orders_now(state, bound), from)
+
+  defp dispatch({:reconcile, bound}, from, state),
+    do: awaiting(reconcile_now(state, bound), from)
 
   defp dispatch(_request, _from, state), do: {:reply, {:error, :unknown_request}, state}
 
@@ -453,10 +826,121 @@ defmodule Raxol.Broker.Executor do
 
   defp awaiting(done, _from), do: done
 
-  defp review_done(%{busy: pending} = state, result) do
-    {:reply, reply, state} = reviewed(%{state | busy: nil}, pending, result)
-    GenServer.reply(pending.from, reply)
-    {:noreply, drain_later(state)}
+  defp stage_done(%{busy: pending} = state, result) do
+    case complete_stage(%{state | busy: nil}, pending, result) do
+      {:reply, reply, state} ->
+        reply_to(pending.from, reply)
+        state = if state.restart_port, do: restart_port(state), else: state
+        {:noreply, drain_later(state)}
+
+      {:await, next, state} ->
+        {:await, state} = awaiting({:await, next, state}, pending.from)
+        {:noreply, state}
+    end
+  end
+
+  defp complete_stage(state, %{stage: :review} = pending, result),
+    do: reviewed(state, pending, result)
+
+  defp complete_stage(
+         state,
+         %{stage: :context, intent: intent, authorization: authorization},
+         {:ok, context, context_at}
+       ) do
+    with :ok <- port_up(state),
+         {:ok, group_id} <- open(state, intent, context, authorization) do
+      pre_review(state, intent, context, group_id, authorization, context_at)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp complete_stage(state, %{stage: :approval_context} = pending, {:ok, context, context_at}),
+    do: approved(state, pending.group_id, pending.group, pending.by, context, context_at)
+
+  defp complete_stage(state, %{stage: :reconcile}, {:ok, resolved}),
+    do: {:reply, journal_resolutions(state, resolved), state}
+
+  defp complete_stage(state, %{stage: :halt, bound: bound} = pending, {:ok, orders, approvals}),
+    do: halt_orders_listed(state, pending, bound, orders, approvals)
+
+  defp complete_stage(state, %{stage: :halt, first: previous}, {:error, reason}),
+    do: incomplete_halt(state, previous, reason)
+
+  defp complete_stage(state, %{stage: :place_clock} = pending, {:ok, finished}) do
+    with :ok <- placement_epoch(pending.context_at, finished),
+         :ok <- port_up(state) do
+      if current_attempt?(state, pending),
+        do:
+          send_order(
+            state,
+            pending.intent,
+            pending.group_id,
+            pending.receipt,
+            pending.customer_approval_required
+          ),
+        else: not_armed(state, pending.group_id)
+    else
+      {:error, reason} -> refuse_place(state, pending.group_id, reason)
+    end
+  end
+
+  defp complete_stage(state, %{stage: :place_clock} = pending, {:error, reason}),
+    do: refuse_place(state, pending.group_id, reason)
+
+  defp complete_stage(state, _pending, {:error, reason}),
+    do: {:reply, {:error, reason}, state}
+
+  defp stage_crashed(:review, reason), do: {:error, {:review_crashed, reason}}
+  defp stage_crashed(stage, reason), do: {:error, {stage, {:crashed, reason}}}
+
+  defp reply_to(nil, {:error, %{failures: failures}}) do
+    reasons = Enum.uniq(Enum.map(failures, &collapse(&1.reason)))
+
+    Logger.warning(
+      "[Broker.Executor] #{length(failures)} unresolved reconciliation failures: #{inspect(reasons, structs: false)}"
+    )
+  end
+
+  defp reply_to(nil, {:error, reason}),
+    do:
+      Logger.warning(
+        "[Broker.Executor] reconcile failed: #{inspect(collapse(reason), structs: false)}"
+      )
+
+  defp reply_to(nil, _reply), do: :ok
+  defp reply_to(from, reply), do: GenServer.reply(from, reply)
+
+  defp read_stage(state, stage, pending, fun) do
+    task = Task.async(fun)
+    {:await, Map.merge(pending, %{stage: stage, ref: task.ref, pid: task.pid}), state}
+  end
+
+  defp context_stage(state, stage, pending, context, intent) do
+    env = Map.take(state, [:clock, :journal, :policy, :port, :catalog, :account, :review_timeout])
+
+    read_stage(state, stage, pending, fn -> fill(env, context, intent) end)
+  end
+
+  defp interrupt_read(%{busy: nil} = state), do: state
+
+  defp interrupt_read(%{busy: pending} = state) do
+    Process.demonitor(pending.ref, [:flush])
+    Process.exit(pending.pid, :kill)
+
+    state =
+      case Map.fetch(pending, :group_id) do
+        {:ok, group_id} ->
+          _ = close_group(state, group_id, :not_armed)
+          %{state | parked: Map.delete(state.parked, group_id)}
+
+        :error ->
+          state
+      end
+
+    reason = if pending.stage == :reconcile, do: :halted, else: :not_armed
+    reply_to(pending.from, {:error, reason})
+    %{state | busy: nil}
   end
 
   defp drain(%{busy: nil} = state) do
@@ -510,15 +994,51 @@ defmodule Raxol.Broker.Executor do
     with :ok <- port_up(state),
          :ok <- Parked.check_intent(state.parked, intent),
          {:ok, nil} <- placed_before(state, intent),
-         {:ok, _tool} <- Review.tool(intent),
-         {:ok, context} <- fill(state, %{context | review_warnings: []}),
-         {:ok, group_id} <- open(state, intent, context) do
-      pre_review(state, intent, context, group_id)
+         {:ok, _tool} <- Review.tool(intent) do
+      start_intent(state, intent, context, authorization(state, intent))
     else
       {:ok, group_id} when is_binary(group_id) -> {:reply, {:ok, :duplicate}, state}
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  defp start_intent(state, intent, _context, :cleanup), do: cleanup_intent(state, intent)
+
+  defp start_intent(state, intent, context, generation) when is_reference(generation) do
+    context_stage(
+      state,
+      :context,
+      %{intent: intent, authorization: generation},
+      %{context | review_warnings: []},
+      intent
+    )
+  end
+
+  defp start_intent(state, intent, _context, nil) do
+    case open(state, intent, %Context{policy: state.policy}, nil) do
+      {:ok, group_id} -> not_armed(state, group_id)
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp cleanup_intent(state, intent) do
+    case open_unreviewed(state, intent) do
+      {:ok, {receipt, ^intent, group_id}} -> send_order(state, intent, group_id, receipt, false)
+      {:error, ^intent, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp authorization(_state, %Intent{kind: kind, provenance: :human})
+       when kind in [:cancel, :decline],
+       do: :cleanup
+
+  defp authorization(%{pending_session: {_credential, _origin}}, _intent), do: nil
+
+  defp authorization(state, _intent),
+    do: Journal.placement_generation(state.journal, state.binding)
+
+  defp current_attempt?(state, %{intent: intent, authorization: generation}),
+    do: authorization(state, intent) == generation
 
   defp port_up(%{port_status: :ready}), do: :ok
   defp port_up(_state), do: {:error, :port_not_ready}
@@ -526,23 +1046,60 @@ defmodule Raxol.Broker.Executor do
   defp placed_before(state, intent),
     do: safe(fn -> Journal.placing_for_intent(intent.id, state.journal) end)
 
-  defp open(state, intent, context),
-    do: safe(fn -> Journal.open_group(intent, context, state.journal, mode: :dry_run) end)
+  defp open(state, intent, context, authorization) do
+    mode = if is_reference(authorization), do: :armed, else: :dry_run
 
-  defp pre_review(state, intent, context, group_id) do
-    verdict = Policy.evaluate(intent, context)
+    safe(fn ->
+      Journal.open_group(intent, context, state.journal, mode: mode, authorization: authorization)
+    end)
+  end
 
-    case {append(state, group_id, {:verdict, :pre_review, verdict}), verdict} do
-      {{:error, reason}, _verdict} -> {:reply, {:error, reason}, state}
-      {:ok, {:deny, reason}} -> {:reply, {:deny, group_id, reason}, state}
-      {:ok, _allow_or_ask} -> review(state, intent, context, group_id)
+  defp pre_review(state, intent, context, group_id, generation, context_at) do
+    if authorization(state, intent) == generation do
+      evaluate_pre_review(state, intent, context, group_id, generation, context_at)
+    else
+      not_armed(state, group_id)
     end
   end
 
-  defp review(state, intent, context, group_id) do
+  defp evaluate_pre_review(state, intent, context, group_id, generation, context_at) do
+    verdict = Policy.evaluate(intent, context)
+
+    case {append(state, group_id, {:verdict, :pre_review, verdict}), verdict} do
+      {{:error, reason}, _verdict} ->
+        {:reply, {:error, reason}, state}
+
+      {:ok, {:deny, {:drawdown_breaker, detail} = reason}} ->
+        Halt.pause(:drawdown_halt,
+          journal: state.journal,
+          strategies: state.strategies,
+          detail: %{"group_id" => group_id, "detail" => Codec.term(detail)}
+        )
+
+        {:reply, {:deny, group_id, reason}, state}
+
+      {:ok, {:deny, reason}} ->
+        {:reply, {:deny, group_id, reason}, state}
+
+      {:ok, _allow_or_ask} ->
+        review(state, intent, context, group_id, generation, context_at)
+    end
+  end
+
+  defp review(state, intent, context, group_id, generation, context_at) do
     %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
     task = Task.async(fn -> Review.run(port, catalog, intent, account, timeout) end)
-    pending = %{ref: task.ref, pid: task.pid, intent: intent, context: context}
+
+    pending = %{
+      stage: :review,
+      authorization: generation,
+      ref: task.ref,
+      pid: task.pid,
+      intent: intent,
+      context: context,
+      context_at: context_at
+    }
+
     {:await, Map.put(pending, :group_id, group_id), state}
   end
 
@@ -558,8 +1115,13 @@ defmodule Raxol.Broker.Executor do
       |> Map.put(:customer_approval_required, Review.customer_approval_required?(response))
 
     case append(state, pending.group_id, {:review, response}) do
-      :ok -> post_review(state, pending)
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      :ok ->
+        if current_attempt?(state, pending),
+          do: post_review(state, pending),
+          else: not_armed(state, pending.group_id)
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -578,32 +1140,67 @@ defmodule Raxol.Broker.Executor do
         park(state, pending, receipt, prompts)
 
       {:ok, {:allow, _intent}} ->
-        place(state, intent, group_id, receipt, pending.customer_approval_required)
+        place(state, Map.put(pending, :receipt, receipt))
     end
   end
 
+  # The timeout timer is this process's: an ASK nobody answers is denied
+  # whether or not anything shows it.
   defp park(state, %{group_id: group_id} = pending, receipt, prompts) do
-    parked = Parked.put(state.parked, group_id, pending, receipt, prompts)
+    timeout = Keyword.fetch!(state.policy, :ask_timeout)
+    Process.send_after(self(), {:ask_timeout, group_id}, timeout)
+
+    expires_at = DateTime.add(DateTime.utc_now(), timeout, :millisecond)
+    parked = Parked.put(state.parked, group_id, pending, receipt, prompts, expires_at)
     {:reply, {:ask, group_id, prompts}, %{state | parked: parked}}
+  end
+
+  # A timer for a group answered meanwhile finds nothing parked.
+  defp ask_timed_out(state, group_id) do
+    case Map.pop(state.parked, group_id) do
+      {nil, _parked} ->
+        state
+
+      {_group, parked} ->
+        verdict = {:deny, {:ask_timeout, %{ms: Keyword.fetch!(state.policy, :ask_timeout)}}}
+
+        with {:error, _reason} <- append(state, group_id, {:verdict, :post_review, verdict}),
+             do: close_group(state, group_id, :ask_timeout)
+
+        %{state | parked: parked}
+    end
   end
 
   # Everything before the approval is journaled leaves the group parked.
   defp approve_parked(state, token, by) do
     with :ok <- port_up(state),
-         {:ok, group} <- Parked.fetch(state.parked, token),
-         {:ok, context} <- fill(state, group.context) do
-      approved(state, token, group, by, context)
+         {:ok, group} <- Parked.fetch(state.parked, token) do
+      if current_attempt?(state, group) do
+        context_stage(
+          state,
+          :approval_context,
+          %{group_id: token, group: group, by: by},
+          group.context,
+          group.intent
+        )
+      else
+        not_armed(%{state | parked: Parked.delete(state.parked, token)}, token)
+      end
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp approved(state, group_id, group, by, context) do
+  defp approved(state, group_id, group, by, context, context_at) do
     unparked = %{state | parked: Parked.delete(state.parked, group_id)}
 
-    case append(state, group_id, {:approval, :approved, by}) do
-      :ok ->
-        recheck(unparked, group_id, group, context)
+    with true <- current_attempt?(state, group),
+         :ok <- safe(fn -> Journal.record_context(group_id, context, state.journal) end),
+         :ok <- append(state, group_id, {:approval, :approved, by}) do
+      recheck(unparked, group_id, group, context, context_at)
+    else
+      false ->
+        not_armed(unparked, group_id)
 
       {:error, {:invalid_entry, _} = reason} ->
         {:reply, {:error, reason}, state}
@@ -614,7 +1211,7 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  defp recheck(state, group_id, group, context) do
+  defp recheck(state, group_id, group, context, context_at) do
     verdict = Policy.evaluate(group.intent, context)
 
     case {append(state, group_id, {:verdict, :post_review, verdict}), verdict} do
@@ -622,11 +1219,20 @@ defmodule Raxol.Broker.Executor do
         _ = close_group(state, group_id, :approval_failed)
         {:reply, {:error, reason}, state}
 
+      {:ok, {:deny, {:drawdown_breaker, detail} = reason}} ->
+        Halt.pause(:drawdown_halt,
+          journal: state.journal,
+          strategies: state.strategies,
+          detail: %{"group_id" => group_id, "detail" => Codec.term(detail)}
+        )
+
+        {:reply, {:deny, group_id, reason}, state}
+
       {:ok, {:deny, reason}} ->
         {:reply, {:deny, group_id, reason}, state}
 
       {:ok, _ask_answered_or_allow} ->
-        place(state, group.intent, group_id, group.receipt, group.customer_approval_required)
+        place(state, Map.merge(group, %{group_id: group_id, context_at: context_at}))
     end
   end
 
@@ -641,13 +1247,77 @@ defmodule Raxol.Broker.Executor do
 
   # The port can go down between review and here (its EXIT handled before
   # the review result): close the group without `placing`, send nothing.
-  defp place(%{port_status: status, port: port} = state, _intent, group_id, _receipt, _approval)
-       when status != :ready or is_nil(port) do
-    _ = close_group(state, group_id, :port_not_ready)
-    {:reply, {:error, :port_not_ready}, state}
+  # So can the mode: a disarm while the group was parked or in review.
+  defp place(state, %{intent: intent, group_id: group_id} = pending) do
+    cond do
+      port_up(state) != :ok ->
+        refuse_place(state, group_id, :port_not_ready)
+
+      not current_attempt?(state, pending) ->
+        not_armed(state, group_id)
+
+      intent.kind in [:cancel, :decline] ->
+        send_order(state, intent, group_id, pending.receipt, pending.customer_approval_required)
+
+      true ->
+        clock = state.clock
+
+        attrs =
+          Map.take(pending, [
+            :intent,
+            :group_id,
+            :receipt,
+            :authorization,
+            :customer_approval_required,
+            :context_at
+          ])
+
+        read_stage(state, :place_clock, attrs, fn -> Clock.now(clock) end)
+    end
   end
 
-  defp place(state, intent, group_id, receipt, customer_approval_required) do
+  defp placement_epoch(%DateTime{} = at, %DateTime{} = finished) do
+    if DateTime.compare(finished, at) != :lt and
+         MarketCalendar.day_start(finished) == MarketCalendar.day_start(at) and
+         MarketCalendar.session(finished) == MarketCalendar.session(at),
+       do: :ok,
+       else: {:error, {:context, :clock_changed}}
+  end
+
+  defp placement_epoch(_at, _finished), do: {:error, {:context, :clock_changed}}
+
+  defp refuse_place(state, group_id, reason) do
+    status =
+      case reason do
+        {:context, :clock_changed} -> :clock_changed
+        :port_not_ready -> :port_not_ready
+        :customer_approval_unconfirmed -> :customer_approval_unconfirmed
+        _ -> :placing_refused
+      end
+
+    case close_group(state, group_id, status) do
+      :ok -> {:reply, {:error, reason}, state}
+      {:error, close_error} -> {:reply, {:error, {:close_failed, reason, close_error}}, state}
+    end
+  end
+
+  defp not_armed(state, group_id) do
+    _ = close_group(state, group_id, :not_armed)
+    {:reply, {:error, :not_armed}, state}
+  end
+
+  defp send_order(
+         %{require_customer_approval: true} = state,
+         %Intent{kind: kind},
+         group_id,
+         _receipt,
+         customer_approval_required
+       )
+       when kind not in [:cancel, :decline] and customer_approval_required != true do
+    refuse_place(state, group_id, :customer_approval_unconfirmed)
+  end
+
+  defp send_order(state, intent, group_id, receipt, customer_approval_required) do
     env = %{
       port: state.port,
       catalog: state.catalog,
@@ -683,54 +1353,553 @@ defmodule Raxol.Broker.Executor do
     {:reply, reply, state}
   end
 
-  # The window is a rolling 24 hours back from this executor's clock; no
-  # caller input moves it.
-  defp fill(state, %Context{} = context) do
-    with {:ok, now} <- now(state.clock),
-         day_start = DateTime.add(now, -24, :hour),
+  # -- Reconciliation -------------------------------------------------------------
+
+  @approvals_per_call 100
+
+  defp reconcile_now(state, bound) do
+    with :ok <- port_up(state),
+         {:ok, entries} <- safe(fn -> Journal.unresolved(state.journal) end) do
+      env = Map.take(state, [:port, :catalog, :account, :clock, :reconcile_min_age_ms])
+
+      read_stage(state, :reconcile, %{}, fn ->
+        {eligible, unbound} = Enum.split_with(entries, &(&1["account_number"] == env.account))
+        {unknown, pending} = Enum.split_with(eligible, &(&1["status"] == "unknown"))
+        failures = Enum.map(unbound, &resolution_failure(&1, :unverified_account))
+
+        {:ok,
+         failures ++ resolve_unknown(env, unknown, bound) ++ resolve_pending(env, pending, bound)}
+      end)
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp journal_resolutions(state, candidates) do
+    {resolved, failures} =
+      Enum.reduce(candidates, {[], []}, &commit_resolution(state.journal, &1, &2))
+
+    case failures do
+      [] -> {:ok, Enum.reverse(resolved)}
+      _ -> {:error, %{resolved: Enum.reverse(resolved), failures: Enum.reverse(failures)}}
+    end
+  end
+
+  defp commit_resolution(
+         journal,
+         {:unresolved, %{reason: :ambiguous_approval_identity} = failure},
+         {resolved, failures}
+       ) do
+    case safe(fn -> Journal.record_approval_ambiguity(failure.group_id, journal) end) do
+      :ok -> {resolved, [failure | failures]}
+      {:error, reason} -> {resolved, [Map.put(failure, :journal_error, reason) | failures]}
+    end
+  end
+
+  defp commit_resolution(_journal, {:unresolved, failure}, {resolved, failures}),
+    do: {resolved, [failure | failures]}
+
+  defp commit_resolution(journal, {entry, resolution, detail}, {resolved, failures}) do
+    case safe(fn -> Journal.resolve(entry["group_id"], resolution, detail, journal) end) do
+      :ok ->
+        result = %{
+          group_id: entry["group_id"],
+          intent_id: entry["intent_id"],
+          resolution: resolution
+        }
+
+        {[result | resolved], failures}
+
+      {:error, reason} ->
+        {:unresolved, failure} = resolution_failure(entry, {:journal, reason})
+        {resolved, [failure | failures]}
+    end
+  end
+
+  defp resolution_failure(entry, reason),
+    do:
+      {:unresolved, %{group_id: entry["group_id"], intent_id: entry["intent_id"], reason: reason}}
+
+  defp resolve_unknown(_state, [], _bound), do: []
+
+  defp resolve_unknown(state, entries, bound) do
+    args = %{
+      "account_number" => state.account,
+      "agent_initiated" => true,
+      "created_at_gte" => entries |> Enum.map(& &1["at"]) |> Enum.min() |> String.slice(0, 10)
+    }
+
+    case Read.listing(
+           state.port,
+           state.catalog,
+           "get_equity_orders",
+           args,
+           ["orders", "results"],
+           bound
+         ) do
+      {:ok, orders} ->
+        correlate_orders(state, entries, orders)
+
+      {:error, reason} ->
+        Enum.map(entries, &resolution_failure(&1, {:orders, reason}))
+    end
+  end
+
+  defp correlate_orders(state, entries, orders) do
+    rows = Enum.map(orders, &order_identity(&1, state.account))
+    ref_count = rows |> Enum.flat_map(& &1.refs) |> Enum.frequencies()
+    id_count = rows |> Enum.flat_map(& &1.ids) |> Enum.frequencies()
+    valid_rows = Enum.filter(rows, &unique_order?(&1, ref_count, id_count))
+    by_ref = Map.new(valid_rows, &{&1.ref, &1.detail})
+    complete? = length(rows) == map_size(by_ref)
+    now = Clock.now(state.clock)
+
+    Enum.flat_map(entries, &resolve_order(state, &1, by_ref, complete?, now))
+  end
+
+  defp resolve_order(state, entry, by_ref, complete?, now) do
+    case Map.fetch(by_ref, Place.ref_id(entry["intent_id"])) do
+      {:ok, detail} -> [{entry, "placed", detail}]
+      :error when not complete? -> [resolution_failure(entry, :incomplete_order_identity)]
+      :error -> if absent?(state, entry, now), do: [{entry, "absent", %{}}], else: []
+    end
+  end
+
+  defp unique_order?(%{ref: ref, id: id, account_matches?: true}, refs, ids),
+    do: usable_ref?(ref) and is_binary(id) and refs[ref] == 1 and ids[id] == 1
+
+  defp unique_order?(_row, _refs, _ids), do: false
+
+  defp usable_ref?(ref) when is_binary(ref),
+    do:
+      Regex.match?(
+        ~r/\A[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\z/,
+        ref
+      )
+
+  defp usable_ref?(_ref), do: false
+
+  defp order_identity(order, account) when is_map(order) do
+    args = if is_map(order["args"]), do: order["args"], else: %{}
+    refs = Enum.uniq([order["ref_id"], args["ref_id"]])
+    ids = Enum.uniq([order["order_id"], order["id"]])
+    id = identity(ids)
+
+    %{
+      ref: identity(refs),
+      id: id,
+      refs: refs,
+      ids: ids,
+      detail: %{"order_id" => id, "state" => order["state"]},
+      account_matches?: account_matches?(order, account)
+    }
+  end
+
+  defp order_identity(_row, _account), do: %{refs: [], ids: []}
+
+  defp account_matches?(row, account) do
+    args_account =
+      case row["args"] do
+        %{"account_number" => number} -> number
+        _ -> nil
+      end
+
+    Enum.all?([row["account_number"], args_account], &(&1 in [nil, account]))
+  end
+
+  defp identity(values) do
+    case values |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [value] when is_binary(value) and byte_size(value) > 0 -> value
+      _ -> nil
+    end
+  end
+
+  defp absent?(_state, %{"approval_required" => true}, _now), do: false
+  defp absent?(_state, _entry, {:error, _reason}), do: false
+
+  defp absent?(state, %{"at" => at}, {:ok, now}) do
+    case DateTime.from_iso8601(at) do
+      {:ok, placed_at, _offset} ->
+        DateTime.diff(now, placed_at, :millisecond) >= state.reconcile_min_age_ms
+
+      {:error, _reason} ->
+        false
+    end
+  end
+
+  defp resolve_pending(state, entries, bound) do
+    {identified, unidentified} = Enum.split_with(entries, &is_binary(&1["approval_id"]))
+    missing = Enum.map(unidentified, &resolution_failure(&1, :missing_approval_id))
+    counts = Enum.frequencies_by(identified, & &1["approval_id"])
+    {unique, repeated} = Enum.split_with(identified, &(counts[&1["approval_id"]] == 1))
+
+    missing ++
+      Enum.map(repeated, &resolution_failure(&1, :ambiguous_approval_identity)) ++
+      (unique
+       |> Enum.chunk_every(@approvals_per_call)
+       |> Enum.flat_map(&resolve_pending_chunk(state, &1, bound)))
+  end
+
+  defp resolve_pending_chunk(state, entries, bound) do
+    ids = Enum.map(entries, & &1["approval_id"])
+    args = %{"account_number" => state.account, "approval_ids" => ids}
+
+    case Read.listing(
+           state.port,
+           state.catalog,
+           "get_trade_approvals",
+           args,
+           ["approvals", "results"],
+           bound
+         ) do
+      {:ok, rows} ->
+        approvals = Enum.reduce(rows, %{}, &index_approval/2)
+        Enum.flat_map(entries, &resolve_approval(&1, approvals, state.account))
+
+      {:error, reason} ->
+        Enum.map(entries, &resolution_failure(&1, {:approvals, reason}))
+    end
+  end
+
+  defp index_approval(row, indexed) when is_map(row) do
+    ids = Enum.uniq([row["approval_id"], row["id"]])
+    Enum.reduce(ids, indexed, &Map.update(&2, &1, [row], fn rows -> [row | rows] end))
+  end
+
+  defp index_approval(_row, indexed), do: indexed
+
+  defp resolve_approval(entry, approvals, account) do
+    id = entry["approval_id"]
+
+    case approvals[id] do
+      [approval] -> resolve_approval_row(entry, approval, account, id)
+      nil -> [resolution_failure(entry, :unverified_approval)]
+      _ -> [resolution_failure(entry, :ambiguous_approval_identity)]
+    end
+  end
+
+  defp resolve_approval_row(entry, approval, account, id) do
+    cond do
+      row_identity(approval, "approval_id") != id ->
+        [resolution_failure(entry, :ambiguous_approval_identity)]
+
+      not account_matches?(approval, account) ->
+        [resolution_failure(entry, :unverified_approval_account)]
+
+      true ->
+        approval_resolution(entry, approval)
+    end
+  end
+
+  defp row_identity(row, key) when is_map(row), do: identity([row[key], row["id"]])
+
+  defp approval_resolution(entry, approval) do
+    detail = %{
+      "approval_id" => entry["approval_id"],
+      "state" => identity([approval["state"], approval["status"]]),
+      "order_id" => identity([approval["order_id"]])
+    }
+
+    case detail do
+      %{"state" => state, "order_id" => id}
+      when state in ["approved", "auto_approved", "auto-approved"] and is_binary(id) ->
+        [{entry, "approved", detail}]
+
+      %{"state" => state} when state in ["declined", "expired"] ->
+        [{entry, state, detail}]
+
+      %{"state" => "pending"} ->
+        []
+
+      _ ->
+        [resolution_failure(entry, :unreadable_approval_state)]
+    end
+  end
+
+  # -- Halt -----------------------------------------------------------------------
+
+  # Robinhood lists open and closed orders together, newest first, a fixed
+  # number per page: one listing per open state, every page, keeps closed
+  # orders from pushing open ones off the first page. The states are read in
+  # lifecycle order, so an order that moves on between two listings is read
+  # by the later one.
+  @open_states ["new", "unconfirmed", "queued", "confirmed", "partially_filled"]
+  @closed_states ["filled", "cancelled", "canceled", "rejected", "failed", "expired", "voided"]
+
+  # Open orders and pending approvals are listed through the read stage;
+  # every cancel and decline gets its own group (no review tool, ALLOW by
+  # policy), then `Place.run_many/3` sends them all at once under `bound`.
+  defp halt_orders_now(state, bound) do
+    case port_up(state) do
+      :ok ->
+        env = Map.take(state, [:port, :catalog, :account])
+        read_stage(state, :halt, %{bound: bound}, fn -> halt_listings(env, bound) end)
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp halt_listings(env, bound) do
+    account = %{"account_number" => env.account}
+
+    # Poll approvals first. A proposal approved during that read can already
+    # appear in the subsequent order scan.
+    approvals =
+      listings(env, bound, ["approvals", "results"], "approval_id", [
+        {"get_trade_approvals", account}
+      ])
+
+    calls =
+      Enum.map(@open_states, fn status ->
+        {"get_equity_orders", Map.merge(account, %{"agent_initiated" => true, "state" => status})}
+      end)
+
+    orders = listings(env, bound, ["orders", "results"], "order_id", calls)
+    {:ok, orders, approvals}
+  end
+
+  defp halt_orders_listed(state, %{first: first}, bound, orders, approvals) do
+    case port_up(state) do
+      :ok ->
+        attempted = Map.new(first.results, &{{&1.kind, &1.id}, true})
+        cancels = halt_intents(orders, :cancel, attempted)
+        results = first.results ++ send_halt_orders(state, bound, cancels)
+        lingering = Enum.filter(listed_ids(orders), &Map.has_key?(attempted, {:cancel, &1}))
+        errors = if lingering == [], do: [], else: [{:orders_still_open_after_cleanup, lingering}]
+        orders = merge_listings(first.orders, orders, errors)
+        approvals = merge_listings(first.approvals, approvals, pending_approval_errors(approvals))
+        {:reply, {:ok, %{orders: orders, approvals: approvals, results: results}}, state}
+
+      {:error, reason} ->
+        incomplete_halt(state, first, reason)
+    end
+  end
+
+  defp halt_orders_listed(state, _pending, bound, orders, approvals) do
+    case port_up(state) do
+      :ok ->
+        intents =
+          halt_intents(orders, :cancel, %{}) ++
+            halt_intents(approvals, :decline, %{})
+
+        summary = %{
+          orders: orders,
+          approvals: approvals,
+          results: send_halt_orders(state, bound, intents)
+        }
+
+        finish_or_rescan_halt(state, bound, approvals, summary)
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp finish_or_rescan_halt(state, bound, approvals, summary) do
+    if listed_ids(approvals) == [] do
+      {:reply, {:ok, summary}, state}
+    else
+      env = Map.take(state, [:port, :catalog, :account])
+
+      read_stage(state, :halt, %{bound: bound, first: summary}, fn ->
+        halt_listings(env, bound)
+      end)
+    end
+  end
+
+  defp incomplete_halt(state, first, reason) do
+    orders = merge_listings(first.orders, {:ok, []}, [reason])
+    approvals = merge_listings(first.approvals, {:ok, []}, [reason])
+    {:reply, {:ok, %{first | orders: orders, approvals: approvals}}, state}
+  end
+
+  defp pending_approval_errors(approvals) do
+    if listed_ids(approvals) == [], do: [], else: [:pending_approvals_after_sweep]
+  end
+
+  defp merge_listings(first, second, errors) do
+    listing_result(
+      Enum.uniq(listed_ids(first) ++ listed_ids(second)),
+      listing_errors(first) ++ listing_errors(second) ++ errors
+    )
+  end
+
+  defp listed_ids({:ok, ids}), do: ids
+  defp listed_ids({:error, {:incomplete, ids, _errors}}), do: ids
+
+  defp listing_errors({:ok, _ids}), do: []
+  defp listing_errors({:error, {:incomplete, _ids, errors}}), do: errors
+
+  defp send_halt_orders(state, bound, intents) do
+    {previous, pending} =
+      Enum.split_with(intents, fn intent ->
+        Journal.cleanup_confirmed?(state.journal, state.account, intent.kind, intent.order_id)
+      end)
+
+    {ready, refused} =
+      pending
+      |> Enum.map(&open_unreviewed(state, &1))
+      |> Enum.split_with(&match?({:ok, _item}, &1))
+
+    sent = Place.run_many(Enum.map(ready, &elem(&1, 1)), send_env(state), bound)
+    intent_of = Map.new(ready, fn {:ok, {_receipt, intent, group_id}} -> {group_id, intent} end)
+
+    results =
+      Enum.map(sent, fn {group_id, outcome} ->
+        halt_result(Map.fetch!(intent_of, group_id), group_id, outcome)
+      end) ++
+        Enum.map(refused, fn {:error, intent, reason} -> halt_result(intent, nil, reason) end)
+
+    results ++ Enum.map(previous, &halt_result(&1, nil, :previously_confirmed))
+  end
+
+  defp listings(state, bound, keys, id_key, calls) do
+    {ids, errors} =
+      Enum.reduce(calls, {[], []}, fn {tool, args}, {ids, errors} ->
+        {items, page_errors} =
+          case Read.listing_partial(state.port, state.catalog, tool, args, keys, bound) do
+            {:ok, items} -> {items, []}
+            {:error, items, reason} -> {items, [collapse(reason)]}
+          end
+
+        {recognized, row_errors} = open_ids(items, id_key, args["state"], state.account)
+        failures = Enum.map(page_errors ++ row_errors, &{tool, args["state"], &1})
+        {ids ++ recognized, errors ++ failures}
+      end)
+
+    listing_result(Enum.uniq(ids), errors)
+  end
+
+  defp listing_result(ids, []), do: {:ok, ids}
+  defp listing_result(ids, errors), do: {:error, {:incomplete, ids, errors}}
+
+  defp open_ids(items, id_key, queried_state, account) do
+    Enum.reduce(items, {[], []}, &open_row(&1, id_key, queried_state, account, &2))
+  end
+
+  defp open_row(item, id_key, queried_state, account, {ids, errors}) when is_map(item) do
+    state = identity([item["state"], item["status"]])
+    id = row_identity(item, id_key)
+
+    cond do
+      not account_matches?(item, account) -> {ids, [:unverified_cleanup_account | errors]}
+      closed_row?(state, id_key) -> {ids, errors}
+      not valid_cleanup_id?(id, id_key) -> {ids, [:unreadable_open_row | errors]}
+      open_row?(state, id_key) -> {[id | ids], errors}
+      not is_nil(queried_state) -> {[id | ids], [:unreadable_open_order_state | errors]}
+      true -> {ids, [:unreadable_open_row | errors]}
+    end
+  end
+
+  defp open_row(_item, _key, _state, _account, {ids, errors}),
+    do: {ids, [:unreadable_open_row | errors]}
+
+  defp closed_row?(state, "approval_id"),
+    do: state in ["declined", "approved", "auto_approved", "auto-approved", "expired"]
+
+  defp closed_row?(state, "order_id"), do: state in @closed_states
+
+  defp open_row?("pending", "approval_id"), do: true
+  defp open_row?(state, "order_id"), do: state in @open_states
+  defp open_row?(_state, _key), do: false
+
+  defp valid_cleanup_id?(id, id_key) do
+    build = if id_key == "order_id", do: &Intent.cancel/2, else: &Intent.decline/2
+    match?({:ok, _}, build.(id, provenance: :human, id: "halt"))
+  end
+
+  defp halt_intents(listed, kind, attempted) do
+    nonce = Base.url_encode64(:crypto.strong_rand_bytes(6), padding: false)
+
+    for id <- listed_ids(listed),
+        not Map.has_key?(attempted, {kind, id}) do
+      build = if kind == :cancel, do: &Intent.cancel/2, else: &Intent.decline/2
+      intent_id = "halt-#{kind}-#{Place.ref_id(id)}-#{nonce}"
+      {:ok, intent} = build.(id, provenance: :human, id: intent_id)
+      intent
+    end
+  end
+
+  defp open_unreviewed(state, intent) do
+    # Human cancels and declines bypass trading rules and need no fetched
+    # context, counters or caller clock, even when that clock is held.
+    context = %Context{policy: state.policy}
+
+    with {:ok, nil} <- placed_before(state, intent),
+         {:ok, group_id} <- open(state, intent, context, :cleanup),
+         verdict = Policy.evaluate(intent, context),
+         :ok <- append(state, group_id, {:verdict, :pre_review, verdict}),
+         {:ok, response, []} <- Review.run(nil, %{}, intent, state.account, state.review_timeout),
+         :ok <- append(state, group_id, {:review, response}),
+         :ok <- append(state, group_id, {:verdict, :post_review, verdict}) do
+      {:ok, {ReviewReceipt.issue(Secret.reveal(state.key), intent, group_id), intent, group_id}}
+    else
+      {:ok, group_id} when is_binary(group_id) -> {:error, intent, {:already_attempted, group_id}}
+      {:error, reason} -> {:error, intent, reason}
+    end
+  end
+
+  defp halt_result(intent, group_id, outcome) do
+    %{kind: intent.kind, id: intent.order_id, group_id: group_id, outcome: outcome}
+  end
+
+  defp send_env(state) do
+    %{
+      port: state.port,
+      catalog: state.catalog,
+      journal: state.journal,
+      account: state.account,
+      timeout: state.place_timeout,
+      customer_approval_required: false,
+      key: state.key
+    }
+  end
+
+  # -- Context and journal ------------------------------------------------------
+
+  # The day starts at the New York midnight before this executor's clock;
+  # no caller input moves it. With an intent, the fields the executor
+  # fetches are read first (a cancel needs none).
+  defp fill(state, %Context{} = context, intent) do
+    with {:ok, now} <- Clock.now(state.clock),
+         day_start = MarketCalendar.day_start(now),
          {:ok, notional} <- safe(fn -> Journal.today_notional(day_start, state.journal) end),
-         {:ok, count} <- safe(fn -> Journal.orders_last_minute(now, state.journal) end) do
+         {:ok, count} <- safe(fn -> Journal.orders_last_minute(now, state.journal) end),
+         {:ok, context, context_at} <- fetched(state, context, intent, now) do
       {:ok,
-       %{context | policy: state.policy, today_notional: notional, orders_last_minute: count}}
+       %{context | policy: state.policy, today_notional: notional, orders_last_minute: count},
+       context_at}
     else
       {:error, reason} -> {:error, {:context, reason}}
     end
   end
 
-  # The clock is caller code, so it runs in a task: never in this process,
-  # where it would hold the executor's identity and journal claim. Its result
-  # is rebuilt by pattern matching before any Calendar function sees it.
-  defp now(clock) do
-    task = Task.async(clock)
+  defp fetched(_state, context, %Intent{kind: kind}, now) when kind in [:cancel, :decline],
+    do: {:ok, context, now}
 
-    case Task.yield(task, @clock_timeout) || Task.shutdown(task, :brutal_kill) do
-      {:ok, %DateTime{} = now} -> utc(Plain.normalize(now))
-      {:ok, other} -> {:error, {:invalid_clock, other}}
-      {:exit, reason} -> {:error, {:clock_crashed, reason}}
-      nil -> {:error, :clock_timeout}
+  defp fetched(state, context, intent, now) do
+    env = %{
+      port: state.port,
+      catalog: state.catalog,
+      account: state.account,
+      journal: state.journal,
+      timeout: state.review_timeout,
+      now: now
+    }
+
+    context = ContextBuilder.build(intent, context, env)
+
+    with {:ok, finished} <- Clock.now(state.clock),
+         true <-
+           DateTime.compare(finished, now) != :lt and
+             MarketCalendar.day_start(finished) == MarketCalendar.day_start(now) do
+      {:ok, %{context | market_session: MarketCalendar.session(finished)}, finished}
+    else
+      false -> {:error, :clock_changed}
+      {:error, _reason} = error -> error
     end
   end
-
-  # Plain rebuilds an ISO DateTime with integer fields; the offsets and the
-  # field ranges are checked here so no Calendar.ISO function can raise.
-  defp utc(
-         {:ok,
-          %DateTime{
-            time_zone: "Etc/UTC",
-            utc_offset: 0,
-            std_offset: 0,
-            microsecond: {micro, precision}
-          } = now}
-       )
-       when precision in 0..6 do
-    if Calendar.ISO.valid_date?(now.year, now.month, now.day) and
-         Calendar.ISO.valid_time?(now.hour, now.minute, now.second, {micro, precision}),
-       do: {:ok, now},
-       else: {:error, {:invalid_clock, now}}
-  end
-
-  defp utc({:ok, other}), do: {:error, {:invalid_clock, other}}
-  defp utc({:error, reason}), do: {:error, {:invalid_clock, reason}}
 
   defp close_group(state, group_id, reason) do
     with {:error, error} <- append(state, group_id, {:close, reason}) do

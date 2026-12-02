@@ -10,6 +10,7 @@ defmodule Raxol.Payments.Protocols.XochiTypeConfusionTest do
   use ExUnit.Case, async: false
 
   alias Raxol.Payments.EIP712
+  alias Raxol.Payments.Protocols.Permit2
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Test.XochiIntentFixture
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
@@ -345,7 +346,7 @@ defmodule Raxol.Payments.Protocols.XochiTypeConfusionTest do
       "domain" => %{
         "name" => "Permit2",
         "chainId" => 8453,
-        "verifyingContract" => Raxol.Payments.Protocols.Permit2.verifying_contract()
+        "verifyingContract" => Permit2.verifying_contract()
       },
       "primaryType" => "PermitWitnessTransferFrom",
       "types" => %{

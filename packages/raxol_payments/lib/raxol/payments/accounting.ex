@@ -47,6 +47,9 @@ defmodule Raxol.Payments.Accounting do
   Without `XOCHI_SOLVER_ADDRESS` it runs ledger-only, with no `RebalanceMonitor`.
   """
 
+  alias Raxol.Agent.Secret
+  alias Raxol.Payments.Prices.FX
+
   # Chain id => env var holding that chain's RPC URL.
   @rpc_env %{
     1 => "RPC_ETH",
@@ -136,7 +139,7 @@ defmodule Raxol.Payments.Accounting do
 
     Logger.warning(
       "RAXOL_ACCOUNTING_ENABLED is #{inspect(value)}, which is not \"true\", so " <>
-        "settlement accounting is OFF. It is matched exactly: \"1\", \"yes\" and " <>
+        ~s|settlement accounting is OFF. It is matched exactly: "1", "yes" and | <>
         "\"TRUE\" all mean off. Set it to the literal \"true\" to enable."
     )
 
@@ -152,7 +155,7 @@ defmodule Raxol.Payments.Accounting do
     |> Enum.reduce(%{}, fn {chain_id, env_var}, acc ->
       case System.get_env(env_var) do
         url when is_binary(url) and url != "" ->
-          Map.put(acc, chain_id, Raxol.Agent.Secret.new(url))
+          Map.put(acc, chain_id, Secret.new(url))
 
         _ ->
           acc
@@ -232,7 +235,7 @@ defmodule Raxol.Payments.Accounting do
     rpc_urls = Map.take(rpc_urls(), [1, 8453])
 
     cond do
-      not Raxol.Payments.Prices.FX.available?() ->
+      not FX.available?() ->
         raise ArgumentError, "RAXOL_FX_ENABLED=true needs raxol_web3, which is not in this build"
 
       "RAXOL_SLEUTH_API_KEY" |> System.get_env("") |> String.trim() == "" ->
@@ -244,8 +247,7 @@ defmodule Raxol.Payments.Accounting do
 
       true ->
         [
-          sleuth_api_key:
-            Raxol.Agent.Secret.new(String.trim(System.get_env("RAXOL_SLEUTH_API_KEY"))),
+          sleuth_api_key: Secret.new(String.trim(System.get_env("RAXOL_SLEUTH_API_KEY"))),
           rpc_urls: rpc_urls
         ]
     end

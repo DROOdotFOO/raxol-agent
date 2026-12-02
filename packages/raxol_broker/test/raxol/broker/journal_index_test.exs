@@ -55,17 +55,11 @@ defmodule Raxol.Broker.JournalIndexTest do
              GenServer.call(name, {:event, "strategy", "[]"})
 
     assert :ok =
-             Journal.append_event(
-               :strategy,
-               %{
-                 "action" => "add",
-                 "strategy_id" => "broken",
-                 "spec" => "not a strategy spec",
-                 "group_id" => "fake",
-                 "type" => "placing"
-               },
-               name
-             )
+             GenServer.call(name, {
+               :event,
+               "strategy",
+               ~s({"action":"add","strategy_id":"broken","spec":"not a strategy spec","group_id":"fake","type":"placing"})
+             })
 
     assert Journal.strategies(name) == {:ok, []}
 

@@ -61,6 +61,9 @@ defmodule Raxol.Payments.Xochi.LiveXochiTest do
 
   use ExUnit.Case, async: false
 
+  alias Raxol.Payments.Checkpoint.ETS
+  alias Raxol.Payments.Xochi.PullContracts
+
   @moduletag :live_xochi
   # Live settlement can take longer than the ExUnit default.
   @moduletag timeout: 300_000
@@ -139,7 +142,7 @@ defmodule Raxol.Payments.Xochi.LiveXochiTest do
         # With XochiPull enabled the origin pull routes to the verified per-chain
         # pull contracts, not the bare solver EOA -- trust those alongside the
         # pinned solver (Raxol.Payments.Xochi.PullContracts).
-        allowlist = Enum.uniq([solver | Raxol.Payments.Xochi.PullContracts.pull_recipients()])
+        allowlist = Enum.uniq([solver | PullContracts.pull_recipients()])
         Application.put_env(:raxol_payments, :pull_solver_allowlist, allowlist)
         Application.put_env(:raxol_payments, :pull_require_solver_pin, true)
 
@@ -190,7 +193,7 @@ defmodule Raxol.Payments.Xochi.LiveXochiTest do
       # The crash-recovery path: an idempotency checkpoint lets a re-run of the
       # same payment resume the dispatched intent instead of quoting and signing
       # again. One real settlement; the second call must not move funds.
-      store = Raxol.Payments.Checkpoint.ETS.new()
+      store = ETS.new()
       context = Map.merge(context, %{checkpoint: store, idempotency_key: "live-resume"})
 
       params =

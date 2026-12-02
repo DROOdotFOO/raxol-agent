@@ -38,17 +38,20 @@ defmodule Raxol.Payments.Prices.FX do
 
     alias Raxol.Agent.Secret
     alias Raxol.Payments.Assets
+    alias Raxol.Web3.FX, as: Web3FX
+    alias Raxol.Web3.FX.Chainlink
+    alias Raxol.Web3.FX.Sleuth
 
     defp build(opts, fallback) do
       key = opts |> Keyword.fetch!(:sleuth_api_key) |> reveal()
       # raxol_web3 keeps the URLs out of its own Inspect; it takes them raw.
       rpc_urls = Map.new(Keyword.get(opts, :rpc_urls, %{}), fn {id, url} -> {id, reveal(url)} end)
-      chainlink = Raxol.Web3.FX.Chainlink.new(rpc_urls: rpc_urls)
+      chainlink = Chainlink.new(rpc_urls: rpc_urls)
 
       # `Sleuth.new/1` names the argument it refused and never the key.
-      case Raxol.Web3.FX.Sleuth.new(api_key: key) do
+      case Sleuth.new(api_key: key) do
         {:ok, sleuth} ->
-          snapshot(Raxol.Web3.FX.new(sleuth, chainlink), fallback)
+          snapshot(Web3FX.new(sleuth, chainlink), fallback)
 
         {:error, reason} ->
           Logger.warning("FX Sleuth handle refused (#{inspect(reason)}); non-USD legs unpriced")
@@ -65,7 +68,7 @@ defmodule Raxol.Payments.Prices.FX do
     # caller its whole sweep. Only the exception's module is logged; its
     # message can carry the upstream term.
     defp snapshot(fx, fallback) do
-      Raxol.Web3.FX.price_fn(fx, Assets.fx_pegs(), fallback)
+      Web3FX.price_fn(fx, Assets.fx_pegs(), fallback)
     rescue
       error ->
         Logger.warning(

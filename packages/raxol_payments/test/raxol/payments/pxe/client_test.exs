@@ -1,6 +1,7 @@
 defmodule Raxol.Payments.Pxe.ClientTest do
   use ExUnit.Case, async: true
 
+  alias Raxol.Agent.Secret
   alias Raxol.Payments.Pxe.Client
   alias Raxol.Payments.Pxe.Schemas.CreateNoteParams
 
@@ -200,7 +201,7 @@ defmodule Raxol.Payments.Pxe.ClientTest do
             send(parent, {:auth, Plug.Conn.get_req_header(conn, "authorization")})
             rpc_ok(conn, "0.87.4")
           end)
-          | api_key: Raxol.Agent.Secret.new("wrapped-key")
+          | api_key: Secret.new("wrapped-key")
         }
 
       assert {:ok, _} = Client.get_version(config)

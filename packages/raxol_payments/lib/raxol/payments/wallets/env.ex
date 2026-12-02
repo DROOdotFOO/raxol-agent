@@ -24,6 +24,9 @@ defmodule Raxol.Payments.Wallets.Env do
   @behaviour Raxol.Payments.Wallet
 
   alias Raxol.Agent.Secret
+  alias Raxol.Payments.Deployment
+  alias Raxol.Payments.EIP712
+  alias Raxol.Payments.Wallets.Env
 
   @default_env_var "RAXOL_WALLET_KEY"
   @default_chain_id 8453
@@ -37,7 +40,7 @@ defmodule Raxol.Payments.Wallets.Env do
 
       @impl true
       def address do
-        Raxol.Payments.Wallets.Env.address(unquote(env_var))
+        Env.address(unquote(env_var))
       end
 
       @impl true
@@ -45,17 +48,17 @@ defmodule Raxol.Payments.Wallets.Env do
 
       @impl true
       def sign_message(message) do
-        Raxol.Payments.Wallets.Env.sign_message(message, unquote(env_var))
+        Env.sign_message(message, unquote(env_var))
       end
 
       @impl true
       def sign_typed_data(domain, types, message) do
-        Raxol.Payments.Wallets.Env.sign_typed_data(domain, types, message, unquote(env_var))
+        Env.sign_typed_data(domain, types, message, unquote(env_var))
       end
 
       @impl true
       def sign_hash(digest) do
-        Raxol.Payments.Wallets.Env.sign_hash(digest, unquote(env_var))
+        Env.sign_hash(digest, unquote(env_var))
       end
     end
   end
@@ -102,7 +105,7 @@ defmodule Raxol.Payments.Wallets.Env do
           {:ok, binary()} | {:error, term()}
   def sign_typed_data(domain, types, message, env_var) do
     with {:ok, secret} <- load_key(env_var),
-         {:ok, hash} <- Raxol.Payments.EIP712.hash(domain, types, message) do
+         {:ok, hash} <- EIP712.hash(domain, types, message) do
       Secret.with_revealed(secret, &sign_digest(&1, hash))
     end
   end
@@ -120,7 +123,7 @@ defmodule Raxol.Payments.Wallets.Env do
   # a crash report.
   defp sign_digest(key, digest) do
     case ExSecp256k1.sign(digest, key) do
-      {:ok, signature} -> {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+      {:ok, signature} -> {:ok, EIP712.pack_signature(signature)}
       {:error, reason} -> {:error, {:sign_failed, reason}}
     end
   end
@@ -160,7 +163,7 @@ defmodule Raxol.Payments.Wallets.Env do
   # operator explicitly opts in with `RAXOL_ALLOW_ENV_WALLET=true` (or
   # `config :raxol_payments, :allow_env_wallet, true`). Use `Wallets.Op` instead.
   defp allowed_in_deployment do
-    if Raxol.Payments.Deployment.production?() and not env_wallet_allowed?() do
+    if Deployment.production?() and not env_wallet_allowed?() do
       {:error, :env_wallet_forbidden_in_production}
     else
       :ok

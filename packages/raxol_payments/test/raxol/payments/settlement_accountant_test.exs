@@ -3,8 +3,8 @@ defmodule Raxol.Payments.SettlementAccountantTest do
   # settled event; serial runs keep one test's emit from reaching another's ledger.
   use ExUnit.Case, async: false
 
-  alias Raxol.Payments.{SettlementAccountant, SettlementLedger}
   alias Raxol.Payments.ChainReader.Stub
+  alias Raxol.Payments.{SettlementAccountant, SettlementLedger}
 
   setup do
     uniq = System.unique_integer([:positive])
