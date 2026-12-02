@@ -1,7 +1,7 @@
 defmodule Raxol.Payments.Ramp.LivePeerTest do
   @moduledoc false
   use ExUnit.Case, async: false
-  alias Raxol.Payments.Ramps
+  alias Raxol.Payments.TestSupport.PeerReadiness
   @moduletag :live_peer
 
   test "public read-only discovery with explicitly supplied runtime context" do
@@ -28,14 +28,11 @@ defmodule Raxol.Payments.Ramp.LivePeerTest do
       "recipient" => user
     }
 
-    assert {:ok, offers} =
-             Ramps.discover(intent, %{
-               user: user,
-               orchestrator: orchestrator,
-               interaction_ready: true,
-               ready_rails: String.split(System.fetch_env!("PEER_READY_RAILS"), ",", trim: true)
-             })
-
-    assert Enum.all?(offers, &(&1.availability["state"] == "available"))
+    PeerReadiness.verify(intent, %{
+      user: user,
+      orchestrator: orchestrator,
+      interaction_ready: true,
+      ready_rails: String.split(System.fetch_env!("PEER_READY_RAILS"), ",", trim: true)
+    })
   end
 end

@@ -5,6 +5,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
   alias Raxol.Payments.Ramp
   alias Raxol.Payments.Ramp.Peer
   alias Raxol.Payments.Ramps
+  alias Raxol.Payments.TestSupport.PeerReadiness
   @fixture Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
   @body @fixture |> File.read!() |> Jason.decode!()
   @now ~U[2026-11-16 12:00:00Z]
@@ -85,6 +86,33 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     assert preview.fees |> hd() |> get_in(["money", "atomic"]) == "1000000"
     assert preview.leg_order == ["peer"]
     assert {:ok, _} = Ramp.encode(preview)
+  end
+
+  test "readiness requires an available offer and a successful matching preview" do
+    assert %Ramp.Preview{} = PeerReadiness.verify(intent(), context())
+
+    assert_raise ExUnit.AssertionError, fn ->
+      PeerReadiness.verify(intent(), %{context() | ready_rails: []})
+    end
+
+    calls = start_supervised!({Agent, fn -> 0 end})
+    ctx = context()
+    plug = ctx.req_options[:plug]
+
+    changed = %{
+      ctx
+      | req_options: [
+          plug: fn conn ->
+            case Agent.get_and_update(calls, fn n -> {n, n + 1} end) do
+              0 -> plug.(conn)
+              _ -> Plug.Conn.send_resp(conn, 400, "")
+            end
+          end
+        ]
+    }
+
+    assert_raise ExUnit.AssertionError, fn -> PeerReadiness.verify(intent(), changed) end
+    assert Agent.get(calls, & &1) == 2
   end
 
   test "exact crypto discovery uses the exact-token endpoint without rescaling USDC" do
