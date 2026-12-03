@@ -14,7 +14,6 @@ defmodule Raxol.Broker.Journal.Index do
   # Only recorded notionals are read, never recomputed, so the live index
   # and the one rebuilt on start agree.
 
-  alias Raxol.Broker.Intent
   alias Raxol.Broker.Journal.Groups
 
   @minute_us 60_000_000
@@ -50,6 +49,14 @@ defmodule Raxol.Broker.Journal.Index do
     from = to_us - @minute_us
     spec = [{{{:order, :"$1", :_}, :_}, [{:>, :"$1", from}, {:"=<", :"$1", to_us}], [true]}]
     :ets.select_count(table, spec)
+  end
+
+  @spec proposal_binding(table(), String.t()) :: String.t() | nil
+  def proposal_binding(table, id) do
+    case :ets.lookup(table, {:proposal_binding, id}) do
+      [{_, fingerprint}] -> fingerprint
+      [] -> nil
+    end
   end
 
   @spec proposal_resolution(table(), String.t()) :: String.t() | nil
@@ -171,6 +178,15 @@ defmodule Raxol.Broker.Journal.Index do
 
   def event(table, %{
         "kind" => "broker",
+        "type" => "proposal_binding",
+        "intent_id" => id,
+        "fingerprint" => fingerprint
+      })
+      when is_binary(id) and is_binary(fingerprint),
+      do: :ets.insert_new(table, {{:proposal_binding, id}, fingerprint})
+
+  def event(table, %{
+        "kind" => "broker",
         "type" => "resolve",
         "group_id" => id,
         "resolution" => resolution
@@ -189,7 +205,7 @@ defmodule Raxol.Broker.Journal.Index do
   defp resolve(table, id, %{"intent_id" => intent_id} = entry, resolution) do
     cond do
       resolution in ~w(approved placed declined expired) and
-          Intent.agent_proposal_id?(intent_id) ->
+          entry["proposal_only"] == true ->
         :ets.insert(table, {{:proposal_resolution, id}, resolution})
 
         if resolution in ~w(declined expired), do: uncount(table, id, entry), else: :ok

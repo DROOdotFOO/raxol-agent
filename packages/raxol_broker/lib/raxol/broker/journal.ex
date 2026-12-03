@@ -88,12 +88,12 @@ defmodule Raxol.Broker.Journal do
   alias Raxol.Agent.OperatorFile
   alias Raxol.Broker.{Intent, JournalReports, Policy, Redact}
   alias Raxol.Broker.Journal.{Codec, Groups, Index}
-  alias Raxol.Broker.Executor.Review
+  alias Raxol.Broker.Executor.{ProposalEvidence, Review}
   alias Raxol.Broker.Policy.Context
 
   @recent 20
   @event_types ~w(emit dispatch strategy mode halt resolve)
-  @observation_types ~w(reconcile_issue)
+  @observation_types ~w(proposal_binding reconcile_issue)
   # Halt reasons that pause the strategy runners, and the pause they set;
   # and the reasons that end one, written only by `record_resume/2`.
   @pauses %{"drawdown_halt" => :drawdown_halt, "dead_man_pause" => :dead_man}
@@ -466,6 +466,23 @@ defmodule Raxol.Broker.Journal do
   def placing_for_intent(intent_id, server \\ __MODULE__) when is_binary(intent_id) do
     with :ok <- healthy(server),
          do: select(fn -> {:ok, Index.intent_placing(server, intent_id)} end)
+  end
+
+  @doc false
+  @spec bind_proposal(String.t(), String.t(), server()) :: :ok | {:error, term()}
+  def bind_proposal(id, fingerprint, server),
+    do: GenServer.call(server, {:bind_proposal, id, fingerprint}, :infinity)
+
+  @doc false
+  @spec ordinary_intent(String.t(), server()) :: :ok | {:error, term()}
+  def ordinary_intent(id, server) do
+    with :ok <- healthy(server),
+         {:ok, nil} <- select(fn -> {:ok, Index.proposal_binding(server, id)} end) do
+      :ok
+    else
+      {:ok, _bound} -> {:error, :proposal_entry_required}
+      {:error, _reason} = error -> error
+    end
   end
 
   @doc "The recorded terminal resolution of a host-bound agent proposal, if known."
@@ -925,6 +942,14 @@ defmodule Raxol.Broker.Journal do
   def handle_call({:event, _type, _fields}, _from, state),
     do: {:reply, {:error, :invalid_event}, state}
 
+  def handle_call({:bind_proposal, id, fingerprint}, {caller, _tag}, state)
+      when is_binary(id) and is_binary(fingerprint) do
+    case claimant(state, caller, id) do
+      :ok -> bind_proposal_record(state, id, fingerprint)
+      {:error, reason} -> refuse(state, reason)
+    end
+  end
+
   # A resolution can release the cap and free an intent id, so it is a
   # claimant's write, like a group record.
   def handle_call({:resolve, %{"group_id" => id} = fields}, {caller, _tag}, state) do
@@ -937,6 +962,25 @@ defmodule Raxol.Broker.Journal do
       {:reply, :ok, state}
     else
       {:error, reason} -> refuse(state, reason)
+    end
+  end
+
+  defp bind_proposal_record(state, id, fingerprint) do
+    case {Index.proposal_binding(state.table, id), Index.intent_placing(state.table, id)} do
+      {^fingerprint, _} ->
+        {:reply, :ok, state}
+
+      {nil, nil} ->
+        append_event_record(state, "proposal_binding", %{
+          "intent_id" => id,
+          "fingerprint" => fingerprint
+        })
+
+      {nil, _} ->
+        {:reply, {:error, :proposal_identity_conflict}, state}
+
+      _ ->
+        {:reply, {:error, :proposal_terms_conflict}, state}
     end
   end
 
@@ -1202,15 +1246,11 @@ defmodule Raxol.Broker.Journal do
     {:ok, record(state, "approval", id, fields), finish_if(group, decision == :declined)}
   end
 
-  defp entry_record({:placing}, id, group, state) do
-    with :ok <- placing_allowed(id, group, state),
-         {:ok, notional} <- placing_notional(group.intent, group.context),
-         record = record(state, "placing", id, %{"notional" => notional}),
-         {:ok, binding} <- authorize_placing(group, state.table) do
-      record = Map.merge(record, binding)
-      {:ok, record, %{group | placing: record}}
-    end
-  end
+  defp entry_record({:placing}, id, group, state),
+    do: placing_record(id, group, state, false, nil)
+
+  defp entry_record({:proposal_placing, deadline}, id, group, state),
+    do: placing_record(id, group, state, true, deadline)
 
   defp entry_record({:order, status, response}, id, group, state)
        when status in @order_statuses and is_map(response) do
@@ -1230,6 +1270,36 @@ defmodule Raxol.Broker.Journal do
   end
 
   defp entry_record(entry, _id, _group, _state), do: {:error, {:invalid_entry, entry}}
+
+  defp placing_record(id, group, state, proposal?, deadline) do
+    with :ok <- placing_allowed(id, group, state),
+         :ok <- proposal_placing_allowed(group, state.table, proposal?, deadline),
+         {:ok, notional} <- placing_notional(group.intent, group.context),
+         record = record(state, "placing", id, %{"notional" => notional}),
+         {:ok, binding} <- authorize_placing(group, state.table) do
+      record = Map.merge(record, binding)
+      record = if proposal?, do: Map.put(record, "proposal_only", true), else: record
+      {:ok, record, %{group | placing: record}}
+    end
+  end
+
+  defp proposal_placing_allowed(group, table, proposal?, deadline) do
+    bound? = is_binary(Index.proposal_binding(table, group.intent.id))
+
+    cond do
+      proposal? != bound? ->
+        {:error, :proposal_entry_required}
+
+      proposal? and not group.approval_required? ->
+        {:error, :customer_approval_unconfirmed}
+
+      is_integer(deadline) and System.monotonic_time(:millisecond) >= deadline ->
+        {:error, :ask_timeout}
+
+      true ->
+        :ok
+    end
+  end
 
   defp finish_if(group, finished?), do: %{group | finished?: finished?}
 
@@ -1362,13 +1432,21 @@ defmodule Raxol.Broker.Journal do
       "intent_id" => intent_id,
       "status" => status,
       "at" => placing["at"],
-      "approval_id" => approval_id(response),
+      "approval_id" => indexed_approval_id(placing, response),
       "account_number" => placing["account_number"],
       "approval_required" => approval?
     }
 
+    entry =
+      if placing["proposal_only"] == true, do: Map.put(entry, "proposal_only", true), else: entry
+
     :ets.insert(table, {{:unresolved, id}, entry})
   end
+
+  defp indexed_approval_id(%{"proposal_only" => true, "account_number" => account}, response),
+    do: ProposalEvidence.approval_id(response, account)
+
+  defp indexed_approval_id(_placing, response), do: approval_id(response)
 
   defp approval_id(%{"content" => content}) when is_list(content) do
     case content |> Enum.flat_map(&approval_ids/1) |> Enum.uniq() do

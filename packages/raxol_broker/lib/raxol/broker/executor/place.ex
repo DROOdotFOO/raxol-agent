@@ -63,12 +63,14 @@ defmodule Raxol.Broker.Executor.Place do
 
   alias Raxol.Agent.Secret
   alias Raxol.Broker.{Intent, Journal}
-  alias Raxol.Broker.Executor.{Port, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.{Port, ProposalEvidence, Review, ReviewReceipt}
   alias Raxol.Broker.Tools.Catalog
 
   @failed_codes [-32_700, -32_600, -32_601, -32_602]
 
   @type env :: %{
+          optional(:proposal_only) => boolean(),
+          optional(:deadline) => integer(),
           port: Port.t(),
           catalog: Catalog.session(),
           journal: Journal.server(),
@@ -99,8 +101,8 @@ defmodule Raxol.Broker.Executor.Place do
   def run(receipt, %Intent{} = intent, group_id, env) do
     with :ok <- verify(receipt, env.key, intent, group_id),
          {:ok, tool, args} <- permitted_call(intent, env),
-         :ok <- journal(group_id, {:placing}, env.journal) do
-      {status, response} = send_order(tool, args, intent, env)
+         :ok <- journal(group_id, placing_entry(env), env.journal) do
+      {status, response} = guarded_send(tool, args, intent, env)
 
       case journal(group_id, {:order, status, response}, env.journal) do
         :ok -> {:ok, status, response}
@@ -185,11 +187,26 @@ defmodule Raxol.Broker.Executor.Place do
 
   defp verify(_receipt, _key, _intent, _group_id), do: {:error, :invalid_receipt}
 
+  defp placing_entry(%{proposal_only: true} = env), do: {:proposal_placing, env[:deadline]}
+  defp placing_entry(_env), do: {:placing}
+
+  defp guarded_send(tool, args, intent, env) do
+    if is_integer(env[:deadline]) and System.monotonic_time(:millisecond) >= env.deadline,
+      do: {:failed, %{"reason" => "ask_timeout", "not_sent" => true}},
+      else: send_order(tool, args, intent, env)
+  end
+
+  defp order_outcome({:placed, response}, _intent, %{proposal_only: true, account: account}),
+    do: ProposalEvidence.placement(response, account)
+
+  defp order_outcome(classified, intent, env),
+    do: awaiting_owner(classified, intent, env.customer_approval_required)
+
   defp send_order(tool, args, intent, env) do
     env.port
     |> Port.call(tool, args, env.timeout)
     |> classify(tool)
-    |> awaiting_owner(intent, env.customer_approval_required)
+    |> order_outcome(intent, env)
   end
 
   # A place the review marked `customer_approval_required` reaches Robinhood

@@ -71,13 +71,9 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
   end
 
   test "contradictory approval flags block the actual placement path", ctx do
-    Fake.on_call(ctx.server, "review_equity_order", fn _args ->
-      body = %{
-        "customer_approval_required" => true,
-        "data" => %{"customer_approval_required" => false, "order_checks" => %{}}
-      }
-
-      {:result, %{"content" => [%{"type" => "text", "text" => Jason.encode!(body)}]}}
+    Fake.on_call(ctx.server, "review_equity_order", fn args ->
+      data = Map.merge(args, %{"customer_approval_required" => true, "order_checks" => %{}})
+      reply([%{"customer_approval_required" => false, "data" => data}])
     end)
 
     executor = start_executor!(ctx, policy: allowing_policy())
@@ -91,13 +87,22 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
 
     assert status(executor, "ask") == "broker_review_required"
     assert status(executor, "ask") == "broker_review_required"
-    assert [%{group_id: group}] = Executor.parked(executor)
+    assert status(executor, "ask", %{@order | "quantity" => "3"}) == "proposal_terms_conflict"
+    assert [%{group_id: group, intent: %{qty: qty}}] = Executor.parked(executor)
+    assert Decimal.eq?(qty, d("2"))
     assert Fake.calls(fake, "place_") == []
     assert Fake.orders(fake) == []
 
     assert {:ok, %{status: :pending_approval}} =
              Executor.approve(executor, group, "fixture operator")
 
+    assert [
+             {"review_equity_order", terms},
+             {"review_equity_order", terms},
+             {"place_equity_order", placed}
+           ] = sent(fake)
+
+    assert Map.delete(placed, "ref_id") == terms
     assert status(executor, "ask") == "duplicate"
     assert [_proposal] = Fake.approvals(fake)
     assert Fake.orders(fake) == []
@@ -108,7 +113,7 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
     executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
 
     assert status(executor, "approve") == "robinhood_approval_pending"
-    assert status(executor, "approve", %{@order | "quantity" => "3"}) == "duplicate"
+    assert status(executor, "approve", %{@order | "quantity" => "3"}) == "proposal_terms_conflict"
     assert status(executor, "decline") == "robinhood_approval_pending"
 
     assert [{"place_equity_order", first}, {"place_equity_order", second}] =
@@ -149,6 +154,427 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
     assert status(executor, "unknown") == "duplicate"
     assert Fake.orders(fake) == []
     assert [{"tools/call", "place_equity_order", 503}] = place_requests(fake)
+  end
+
+  test "an ASK cannot reuse review after the customer setting changes", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake})
+    assert status(executor, "toggle") == "broker_review_required"
+    assert [%{group_id: group}] = Executor.parked(executor)
+    :ok = Fake.trade_approvals(fake, false)
+
+    assert Executor.approve(executor, group, "operator") ==
+             {:error, :customer_approval_unconfirmed}
+
+    assert [_, _] = Fake.calls(fake, "review_")
+    assert place_requests(fake) == []
+    assert Fake.orders(fake) == []
+    assert Executor.parked(executor) == []
+  end
+
+  test "expired ASK fails after an in-flight fresh review", ctx do
+    fake = Fake.start(trade_approvals: true)
+
+    executor =
+      start_executor!(%{ctx | server: fake}, policy: Keyword.put(policy(), :ask_timeout, 600))
+
+    assert status(executor, "timeout") == "broker_review_required"
+    assert [%{group_id: group}] = Executor.parked(executor)
+    deadline = :sys.get_state(executor).parked[group].deadline
+    test = self()
+
+    Fake.on_call(fake, "review_equity_order", fn _ ->
+      send(test, {:review_started, self()})
+      receive do: (:proceed -> :answer)
+    end)
+
+    approval = Task.async(fn -> Executor.approve(executor, group, "operator") end)
+    assert_receive {:review_started, reviewer}, 1_000
+    :erlang.suspend_process(executor)
+
+    try do
+      send(reviewer, :proceed)
+
+      wait_for(fn ->
+        {:messages, messages} = Process.info(executor, :messages)
+        Enum.any?(messages, &match?({ref, {:ok, _, _}} when is_reference(ref), &1))
+      end)
+
+      remaining = deadline - System.monotonic_time(:millisecond)
+      assert remaining > 0
+      Process.sleep(remaining + 10)
+    after
+      :erlang.resume_process(executor)
+    end
+
+    assert Task.await(approval) == {:error, :ask_timeout}
+    assert Executor.parked(executor) == []
+    assert List.last(group(ctx.path, group))["result"]["action"] == "deny"
+    assert place_requests(fake) == []
+  end
+
+  test "mismatched and missing review echoes cannot authorize placement", ctx do
+    executor = start_executor!(ctx, policy: allowing_policy())
+
+    for {id, change} <- [
+          {"quantity", &Map.put(&1, "quantity", "1")},
+          {"missing", &Map.delete(&1, "limit_price")},
+          {"account", &Map.put(&1, "account_number", "wrong")}
+        ] do
+      Fake.on_call(ctx.server, "review_equity_order", fn args ->
+        args
+        |> change.()
+        |> Map.merge(%{"alerts" => [], "customer_approval_required" => true})
+        |> then(&reply([&1]))
+      end)
+
+      assert status(executor, id) == "customer_approval_unconfirmed"
+    end
+
+    assert place_requests(ctx.server) == []
+  end
+
+  test "ordinary placement cannot downgrade a bound proposal, including after restart", ctx do
+    executor = start_executor!(ctx, policy: allowing_policy())
+    id = Intent.agent_proposal_id(@account, "bound")
+    assert status(executor, "bound") == "customer_approval_unconfirmed"
+    assert Executor.run(executor, limit(id), context()) == {:error, :proposal_entry_required}
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(ctx, policy: allowing_policy())
+    assert Executor.run(executor, limit(id), context()) == {:error, :proposal_entry_required}
+    assert place_requests(ctx.server) == []
+    assert {:ok, %{status: :placed}} = Executor.run(executor, limit("ordinary"), context())
+  end
+
+  test "ordinary prefix-shaped IDs release their cap and fence after historical recovery", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake})
+    intent = limit(Intent.agent_proposal_id(@account, "ordinary"))
+    assert {:ok, %{status: :pending_approval}} = Executor.run(executor, intent, context())
+    assert [%{"approval_id" => id}] = Fake.approvals(fake)
+    :ok = Fake.resolve_approval(fake, id, "declined")
+    assert {:ok, [%{resolution: "declined"}]} = Executor.reconcile(executor)
+    assert {:ok, nil} = Journal.placing_for_intent(intent.id, ctx.journal)
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    assert {:ok, nil} = Journal.placing_for_intent(intent.id, ctx.journal)
+    assert {:ok, notional} = Journal.today_notional(~U[2026-10-02 04:00:00Z], ctx.journal)
+    assert Decimal.eq?(notional, d("0"))
+    executor = start_executor!(%{ctx | server: fake})
+    :ok = Fake.trade_approvals(fake, false)
+    assert {:ok, %{status: :placed}} = Executor.run(executor, intent, context())
+  end
+
+  test "failed placement keeps terms bound and allows same terms with the same ref after restart",
+       ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    Fake.on_call(fake, "place_equity_order", fn _ -> {:rpc_error, -32_602} end)
+    assert status(executor, "retry") == "refused"
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    Fake.on_call(fake, "place_equity_order", fn _ -> :answer end)
+
+    assert status(executor, "retry", %{@order | "quantity" => "3"}) == "proposal_terms_conflict"
+
+    assert status(executor, "retry", %{@order | "quantity" => "2.0"}) ==
+             "robinhood_approval_pending"
+
+    assert [first, second] = place_args(fake)
+    assert first["ref_id"] == second["ref_id"]
+    assert first == second
+  end
+
+  test "concurrent calls fence the same terms and refuse changed terms", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    test = self()
+
+    Fake.on_call(fake, "place_equity_order", fn _ ->
+      send(test, {:placing, self()})
+      receive do: (:proceed -> :answer)
+    end)
+
+    first = Task.async(fn -> status(executor, "concurrent") end)
+    assert_receive {:placing, placement}, 1_000
+    same = Task.async(fn -> status(executor, "concurrent") end)
+    changed = Task.async(fn -> status(executor, "concurrent", %{@order | "quantity" => "3"}) end)
+    send(placement, :proceed)
+    assert Task.await(first) == "robinhood_approval_pending"
+    assert Task.await(same) == "duplicate"
+    assert Task.await(changed) == "proposal_terms_conflict"
+    assert [_] = place_args(fake)
+  end
+
+  test "conflicting placement evidence and approval without an order stay fenced", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+
+    for {id, blocks, approval_id} <- [
+          {"conflict",
+           [
+             %{
+               "approval_id" => "outer",
+               "data" => %{"approval_id" => "inner", "state" => "pending"}
+             }
+           ], nil},
+          {"blocks", [%{"approval_id" => "one", "state" => "pending"}, %{"approval_id" => "two"}],
+           nil},
+          {"empty-approved", [%{"approval_id" => "approved", "state" => "approved"}], "approved"}
+        ] do
+      Fake.on_call(fake, "place_equity_order", fn _ -> reply(blocks) end)
+      assert status(executor, id) == "outcome_unknown"
+      intent_id = Intent.agent_proposal_id(@account, id)
+      assert {:ok, entries} = Journal.unresolved(ctx.journal)
+
+      assert %{"approval_id" => ^approval_id, "status" => "unknown"} =
+               Enum.find(entries, &(&1["intent_id"] == intent_id))
+
+      assert status(executor, id) == "duplicate"
+    end
+
+    Fake.on_call(fake, "get_trade_approvals", fn _ ->
+      reply([%{"approvals" => [%{"approval_id" => "approved", "state" => "approved"}]}])
+    end)
+
+    assert {:error, %{resolved: [], failures: failures}} = Executor.reconcile(executor)
+
+    assert Enum.sort(Enum.map(failures, & &1.reason)) ==
+             [:missing_approval_id, :missing_approval_id, :unreadable_approval_state]
+
+    assert length(place_args(fake)) == 3
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    assert {:ok, entries} = Journal.unresolved(ctx.journal)
+    assert length(entries) == 3
+    assert Enum.all?(entries, &(&1["status"] == "unknown"))
+  end
+
+  test "placement evidence cannot assemble a pending result from separate records", ctx do
+    fake = Fake.start(trade_approvals: true)
+
+    Fake.on_call(fake, "place_equity_order", fn _ ->
+      reply([%{"approval_id" => "id-only"}, %{"state" => "pending"}])
+    end)
+
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "fragmented") == "outcome_unknown"
+    assert status(executor, "fragmented") == "duplicate"
+    assert {:ok, [%{"status" => "unknown"}]} = Journal.unresolved(ctx.journal)
+  end
+
+  test "an unexpected confirmed direct order is placed in the journal and flagged", ctx do
+    fake = Fake.start(trade_approvals: true)
+
+    Fake.on_call(fake, "place_equity_order", fn _ ->
+      reply([%{"order_id" => "already-present", "state" => "queued"}])
+    end)
+
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "direct") == "existing_order"
+    assert {:ok, []} = Journal.unresolved(ctx.journal)
+
+    assert Enum.any?(
+             records(ctx.path),
+             &match?(
+               %{
+                 "type" => "order",
+                 "status" => "placed",
+                 "response" => %{"proposal_issue" => "unexpected_direct_order"}
+               },
+               &1
+             )
+           )
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    assert {:ok, []} = Journal.unresolved(ctx.journal)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "direct") == "duplicate"
+    assert [_] = place_args(fake)
+  end
+
+  test "Robinhood expiry releases the reservation and retains the proposal fence", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "expire") == "robinhood_approval_pending"
+    assert [%{"approval_id" => id}] = Fake.approvals(fake)
+    :ok = Fake.resolve_approval(fake, id, "expired")
+    assert {:ok, [%{resolution: "expired"}]} = Executor.reconcile(executor)
+    assert {:ok, notional} = Journal.today_notional(~U[2026-10-02 04:00:00Z], ctx.journal)
+    assert Decimal.eq?(notional, d("0"))
+    assert status(executor, "expire") == "robinhood_approval_expired"
+    assert [_] = place_args(fake)
+  end
+
+  test "all advertised equity forms use the same normalized review and write terms", ctx do
+    fake = Fake.start(trade_approvals: true, quotes: %{"AAPL" => d("125")})
+
+    executor =
+      start_executor!(%{ctx | server: fake},
+        policy:
+          Keyword.merge(policy("10000", "50000"),
+            llm_ask_above: d("10000"),
+            order_types: [:market, :limit, :stop_market, :stop_limit]
+          )
+      )
+
+    forms = [
+      %{"type" => "market", "side" => "buy", "quantity" => "1.25"},
+      %{"type" => "market", "side" => "buy", "dollar_amount" => "25"},
+      %{"type" => "market", "side" => "sell", "quantity" => "1"},
+      %{"type" => "limit", "side" => "buy", "quantity" => "1", "limit_price" => "125"},
+      %{"type" => "stop_market", "side" => "buy", "quantity" => "1", "stop_price" => "125"},
+      %{
+        "type" => "stop_limit",
+        "side" => "buy",
+        "quantity" => "1",
+        "stop_price" => "124",
+        "limit_price" => "125"
+      }
+    ]
+
+    for {form, index} <- Enum.with_index(forms) do
+      order = Map.put(form, "symbol", "AAPL")
+
+      expected =
+        Map.merge(order, %{
+          "account_number" => @account,
+          "time_in_force" => "gfd",
+          "market_hours" => "regular_hours"
+        })
+
+      assert status(executor, "form-#{index}", order) == "robinhood_approval_pending",
+             inspect(order)
+
+      reqs =
+        for {tool, args} <- sent(fake),
+            tool in ["review_equity_order", "place_equity_order"],
+            do: {tool, args}
+
+      assert [{"review_equity_order", ^expected}, {"place_equity_order", placed}] =
+               Enum.take(reqs, -2)
+
+      assert Map.delete(placed, "ref_id") == expected
+    end
+
+    assert Fake.orders(fake) == []
+  end
+
+  test "invalid economic combinations never reach upstream review", ctx do
+    executor = start_executor!(ctx)
+
+    invalid = [
+      Map.put(@order, "dollar_amount", "25"),
+      %{@order | "quantity" => "0.5"},
+      %{@order | "quantity" => "1.0000001"},
+      %{@order | "limit_price" => "1e2"},
+      %{@order | "limit_price" => String.duplicate("1", 25)},
+      %{@order | "type" => "market"},
+      %{@order | "type" => "stop_limit", "quantity" => "0.5"} |> Map.put("stop_price", "124"),
+      Map.merge(Map.drop(@order, ["limit_price"]), %{
+        "type" => "stop_market",
+        "quantity" => "0.5",
+        "stop_price" => "124"
+      }),
+      Map.merge(Map.drop(@order, ["quantity", "limit_price"]), %{
+        "type" => "market",
+        "side" => "sell",
+        "dollar_amount" => "10"
+      })
+    ]
+
+    for {order, index} <- Enum.with_index(invalid) do
+      assert %{result: {:error, :invalid_equity_terms}} =
+               turn(executor, "invalid-#{index}", order)
+    end
+
+    assert sent(ctx.server) == []
+  end
+
+  test "a crash before placing keeps the original terms and permits a matching retry", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    test = self()
+
+    Fake.on_call(fake, "review_equity_order", fn _ ->
+      send(test, {:review_started, self()})
+      receive do: (:proceed -> :answer)
+    end)
+
+    turn = Task.async(fn -> status(executor, "pre-place") end)
+    assert_receive {:review_started, reviewer}, 1_000
+    stop_and_wait(executor)
+    send(reviewer, :proceed)
+    assert Task.await(turn) == "outcome_unknown"
+    assert place_requests(fake) == []
+
+    restart_journal!(ctx)
+    Fake.on_call(fake, "review_equity_order", fn _ -> :answer end)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+
+    assert status(executor, "pre-place", %{@order | "quantity" => "3"}) ==
+             "proposal_terms_conflict"
+
+    assert status(executor, "pre-place") == "robinhood_approval_pending"
+    assert [_] = place_args(fake)
+  end
+
+  test "provider acceptance before acknowledgement stays fenced on recovery", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    test = self()
+
+    Fake.on_call(fake, "place_equity_order", fn _ ->
+      send(test, {:placing, self()})
+      receive do: (:proceed -> :answer)
+    end)
+
+    turn = Task.async(fn -> status(executor, "post-place") end)
+    assert_receive {:placing, placement}, 1_000
+    journal = GenServer.whereis(ctx.journal)
+    :ok = :sys.suspend(journal)
+    send(placement, :proceed)
+    wait_for(fn -> length(Fake.approvals(fake)) == 1 end)
+    stop_and_wait(executor)
+    stop_and_wait(journal)
+    assert Task.await(turn) == "outcome_unknown"
+
+    start_journal!(ctx.journal_opts)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+
+    assert {:ok, [%{"status" => "unknown", "approval_id" => nil, "proposal_only" => true}]} =
+             Journal.unresolved(ctx.journal)
+
+    assert status(executor, "post-place") == "duplicate"
+
+    assert status(executor, "post-place", %{@order | "quantity" => "3"}) ==
+             "proposal_terms_conflict"
+
+    assert [_] = place_args(fake)
+    assert Fake.orders(fake) == []
+  end
+
+  defp place_args(fake), do: for({"place_equity_order", args} <- Fake.calls(fake), do: args)
+
+  defp reply(bodies) do
+    blocks = Enum.map(bodies, &%{"type" => "text", "text" => Jason.encode!(&1)})
+    {:result, %{"content" => blocks}}
+  end
+
+  defp wait_for(check, attempts \\ 100)
+  defp wait_for(_check, 0), do: flunk("condition was never reached")
+
+  defp wait_for(check, attempts) do
+    unless check.() do
+      Process.sleep(2)
+      wait_for(check, attempts - 1)
+    end
   end
 
   defp allowing_policy, do: Keyword.put(policy(), :llm_ask_above, d("900"))

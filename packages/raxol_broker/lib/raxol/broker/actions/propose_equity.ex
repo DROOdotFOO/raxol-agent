@@ -16,10 +16,12 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
   use Raxol.Agent.Action,
     name: "broker_propose_equity",
     description:
-      "Propose a user-specified US equity order for approval in Robinhood. " <>
-        "All orders use regular hours and GFD. For market orders supply quantity in shares, " <>
-        "or dollar_amount for a market buy. Limit and stop orders require whole shares. " <>
-        "Supply limit_price for limit and stop_limit, and stop_price for stop_market and stop_limit.",
+      "Propose a user-specified equity order for approval in Robinhood. Orders use regular " <>
+        "hours and GFD. Supply exactly one sizing field: quantity in shares, or dollar_amount " <>
+        "for a market buy. Limit and stop orders require whole shares. Supply limit_price for " <>
+        "limit and stop_limit, and stop_price for stop_market and stop_limit. Omit unrelated " <>
+        "fields. All numeric fields are positive decimal strings up to 24 bytes, with up to " <>
+        "six fractional digits and no exponent notation.",
     sensitive: true,
     schema: [
       input: [
@@ -38,7 +40,7 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
       output: [status: [type: :string, required: true]]
     ]
 
-  alias Raxol.Broker.{Executor, Intent, Response}
+  alias Raxol.Broker.{Executor, Intent}
 
   @decimal_fields [:quantity, :dollar_amount, :limit_price, :stop_price]
   @input_fields [:symbol, :side, :type | @decimal_fields]
@@ -138,18 +140,8 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
   defp status({:ok, %{status: :failed}}), do: summary("refused")
   defp status({:ok, %{status: :placed}}), do: summary("existing_order")
 
-  defp status({:ok, %{status: :pending_approval, response: %{"content" => content}}}) do
-    case Response.body({:ok, %{is_error: false, content: content}}) do
-      {:ok, %{"order_id" => id}} when is_binary(id) and id != "" ->
-        summary("existing_order")
-
-      {:ok, %{"approval_id" => id, "state" => state}} when is_binary(id) and id != "" ->
-        resolved(state)
-
-      _ ->
-        summary("outcome_unknown")
-    end
-  end
+  defp status({:ok, %{status: :pending_approval}}), do: summary("robinhood_approval_pending")
+  defp status({:error, :proposal_terms_conflict}), do: summary("proposal_terms_conflict")
 
   defp status({:error, _reason}), do: summary("refused")
 

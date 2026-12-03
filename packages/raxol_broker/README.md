@@ -594,22 +594,55 @@ Stream.react("Propose a regular-hours limit buy for 2 AAPL shares at $125.",
     }
   }
 )
+|> Stream.tool_results()
 |> Enum.to_list()
 ```
 
-The Action supports market orders in shares or market buys in dollars, plus
-limit, stop-market, and stop-limit orders in whole shares. The Broker fetches
-its own evidence and requires an armed session, a policy decision and a
-Robinhood review that confirms customer approval without order checks. This
-applies even when ordinary calls on the executor permit direct placement.
+Pass the same logical ID only for the original economic terms. The Broker
+binds the normalized terms durably on first use, including if the first
+attempt is refused or fails before submission. A different order requires
+separate host authorization and a fresh ID. To authorize specific terms,
+the host can enforce them in its tool authorizer.
 
-`broker_review_required` means a human must answer the Broker ASK through
-the dashboard. `robinhood_approval_pending` means the customer must approve
-or decline in Robinhood. Approval, decline, arming and cancellation stay on
-their operator surfaces. For `duplicate` or `outcome_unknown`, the host can
-inspect the journal and reconcile the existing attempt before acting.
-Reconciliation records confirmed existing orders and declines, and releases
-the policy reservation for a decline while keeping that proposal's ID fenced.
+| Order type | Sizing | Prices |
+| --- | --- | --- |
+| `market` | `quantity` for a buy or sell, or `dollar_amount` for a buy | Omit both |
+| `limit` | Whole-share `quantity` | `limit_price` |
+| `stop_market` | Whole-share `quantity` | `stop_price` |
+| `stop_limit` | Whole-share `quantity` | `stop_price` and `limit_price` |
+
+Every form specifies `symbol`, `side` and `type`. Omit fields outside the
+selected form. Supply positive decimal strings of up to 24 bytes and up
+to six fractional digits, using digits and an optional decimal point.
+
+The Broker requires an armed session, a policy decision and a Robinhood
+review confirming customer approval, matching terms and empty order checks.
+A human Broker ASK requires a fresh upstream review after the operator starts
+approval. The parked request, monotonic deadline and armed authorization are
+checked through the final handoff. The captured Robinhood interface exposes
+separate review and placement operations. An upstream setting may still
+change between them. The placement reply is checked for an unexpected direct
+order, which the operator can find in the journal as `unexpected_direct_order`.
+
+Use `Stream.tool_results/1` before consuming the stream to receive only
+tool-result events. The Action returns the following model-facing statuses.
+
+| Status | Meaning |
+| --- | --- |
+| `broker_review_required` | The original Broker ASK is parked. Inspect `Executor.parked/2` or answer through the operator dashboard. |
+| `robinhood_approval_pending` | A pending proposal was confirmed. The customer answers it in Robinhood. |
+| `not_armed` | Broker placement authorization was unavailable. |
+| `refused` | Broker or provider refused the attempt. |
+| `customer_approval_unconfirmed` | Review did not establish a matching, clean proposal-only path. |
+| `proposal_terms_conflict` | The ID already belongs to different terms. |
+| `outcome_unknown` | Submission or its result could not be established. Inspect the journal and call `Executor.reconcile/2`. |
+| `duplicate` | The existing journal fence prevented another submission. |
+| `existing_order` | Evidence confirmed an order. |
+| `robinhood_declined` or `robinhood_approval_expired` | Reconciliation confirmed that the proposal ended without an order. |
+
+A matching replay of an unresolved attempt returns `duplicate`. A matching
+replay after reconciliation can return the recorded outcome without a write.
+Missing approval identity can leave an unknown attempt fenced and unresolved.
 
 ## Reconciliation
 
@@ -621,7 +654,11 @@ When the executor first connects, and every five minutes after
 | Open outcome | Read | Resolution |
 | --- | --- | --- |
 | `:unknown` or `crash_outcome_unknown` | every page of `get_equity_orders` (agent-initiated, since its day), matched on the `ref_id` sent | `placed` keeps counting; `absent` stops counting and frees the intent, only when every page and row identity are unambiguous, the `placing` is at least two minutes old (`:reconcile_min_age_ms`), and the review did not ask for the owner's approval |
-| `:pending_approval` | `get_trade_approvals` with the `approval_ids` from the place response, 100 per call | `approved` keeps counting; `declined` or `expired` releases the cap and frees the intent; still pending stays open |
+| `:pending_approval` | `get_trade_approvals` with the `approval_ids` from the place response, 100 per call | `approved` keeps counting; `declined` or `expired` releases the cap and frees ordinary intents; marked Agent proposals retain their fence; still pending stays open |
+
+Marked proposals with unknown results use the same approval lookup when a
+consistent approval ID was recorded. An unknown proposal without that ID
+remains reserved for operator investigation.
 
 An order made from an approved proposal carries the approval id, not the
 `ref_id` sent, so an unknown order whose review asked for approval is never

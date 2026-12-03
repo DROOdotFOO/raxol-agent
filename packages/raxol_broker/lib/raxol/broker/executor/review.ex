@@ -91,29 +91,6 @@ defmodule Raxol.Broker.Executor.Review do
   def customer_approval_required?(response) when is_map(response),
     do: Map.get(response, @approval) == true
 
-  @doc "Did the review explicitly and consistently require approval without order checks?"
-  @spec proposal_confirmed?(map(), [String.t()]) :: boolean()
-  def proposal_confirmed?(%{"content" => content}, []) when is_list(content) do
-    layers =
-      for block <- content,
-          %{} = decoded <- [body(block)],
-          %{} = layer <- [decoded, decoded["data"]],
-          do: layer
-
-    flags = for %{@approval => flag} <- layers, do: flag
-
-    Enum.uniq(flags) == [true] and Enum.all?(layers, &no_order_checks?/1)
-  end
-
-  def proposal_confirmed?(_response, _warnings), do: false
-
-  defp no_order_checks?(layer) do
-    Enum.all?(Map.take(layer, ~w(order_checks alerts warnings errors)), fn
-      {"order_checks", checks} -> checks in [[], %{}]
-      {_key, checks} -> checks == []
-    end)
-  end
-
   @doc """
   Run the review for `intent` on `port`, whose tool classes are `catalog`.
   Returns `{:ok, response, warnings}` where `response` is the string-keyed

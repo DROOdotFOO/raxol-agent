@@ -181,6 +181,11 @@ defmodule Raxol.Broker.MCP.Fake do
     pid
   end
 
+  @doc "Toggle the account setting used by subsequent review and place calls."
+  @spec trade_approvals(pid(), boolean()) :: :ok
+  def trade_approvals(fake, required) when is_boolean(required),
+    do: Agent.update(fake, &%{&1 | trade_approvals: required})
+
   @doc "Replace the warnings every `review_*` returns."
   @spec warnings(pid(), [String.t()]) :: :ok
   def warnings(fake, list) when is_list(list), do: Agent.update(fake, &%{&1 | warnings: list})
@@ -583,7 +588,13 @@ defmodule Raxol.Broker.MCP.Fake do
     body = %{"quote" => price_quote(state, args["symbol"]), "alerts" => state.warnings}
 
     if state.trade_approvals,
-      do: ok(Map.put(body, "customer_approval_required", true), state),
+      do:
+        ok(
+          body
+          |> Map.merge(Map.drop(args, ["account_number"]))
+          |> Map.put("customer_approval_required", true),
+          state
+        ),
       else: ok(body, state)
   end
 
