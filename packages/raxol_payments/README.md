@@ -73,11 +73,13 @@ The initial adapter supports direct USD/Base USDC onramps. It queries Peer's
 public Curator v3 best-by-platform API for each discovery and preview. Offers
 apply to the exact requested amount; preview requotes and rejects changed prices,
 fees, rails or requirements. HTTP Date must be within 30 seconds, Age must be
-zero/absent, and quote expiry must be within five minutes. Offers and previews
-express the expiry in UTC, truncating any precision beyond microseconds.
-The full upstream deadline still must meet the five-minute limit. Missing/malformed/stale
-responses fail closed, and no raw response or provider error reaches action
-results. Fractional fiat cents are rejected without rounding.
+zero/absent, and the provider quote expiry must be in the future. Offers and
+previews expire at the earlier of the provider expiry and five minutes after the
+fresh local observation. Deadlines are expressed in UTC and truncated beyond
+microsecond precision. A fresh requote has its own observation window. An
+existing preview keeps its original deadline on approval or replay. Missing,
+malformed or stale responses fail closed, and no raw response or provider error
+reaches action results. Fractional fiat cents are rejected without rounding.
 
 Trusted runtime context requires `:user` and `:orchestrator` public addresses
 (the orchestrator must be obtained from the reviewed Peer deployment), plus

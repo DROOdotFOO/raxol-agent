@@ -8,8 +8,9 @@ defmodule Raxol.Payments.Ramp.Peer do
   `:now` may supply a deterministic clock. No raw payload is returned or logged.
 
   HTTP Date must be within 30 seconds, Age must be absent/zero, and expiry
-  must be future and at most five minutes away. Explicit ISO 8601 offsets are
-  normalized to UTC. The exposed deadline truncates precision beyond microseconds.
+  must be future. Offers and previews expire at the earlier of the provider
+  deadline and five minutes after the local observation. The exposed deadline
+  is UTC and truncates precision beyond microseconds.
 
   Direct USD/Base USDC ramps without region constraints are supported.
   Onramp execution delegates to `Onramp`, offramp execution to `Peer.Maker`.
@@ -238,23 +239,14 @@ defmodule Raxol.Payments.Ramp.Peer do
 
   defp quote_deadline(value, now) when is_binary(value) do
     with {:ok, expiry, _offset} <- DateTime.from_iso8601(value),
-         :gt <- DateTime.compare(expiry, now),
-         true <- within_quote_window?(expiry, value, DateTime.add(now, 300, :second)) do
-      {:ok, DateTime.to_iso8601(expiry)}
+         :gt <- DateTime.compare(expiry, now) do
+      limit = DateTime.add(now, 300, :second)
+      deadline = if DateTime.compare(expiry, limit) == :gt, do: limit, else: expiry
+      {:ok, DateTime.to_iso8601(deadline, :extended, 0)}
     end
   end
 
   defp quote_deadline(_, _), do: :error
-
-  defp within_quote_window?(expiry, raw, limit) do
-    case DateTime.compare(expiry, limit) do
-      :lt -> true
-      # Parsing discards fractional digits beyond microseconds, so any nonzero
-      # discarded digit puts an otherwise equal deadline past the limit.
-      :eq -> not Regex.match?(~r/[.,][0-9]{6}[0-9]*[1-9]/, raw)
-      :gt -> false
-    end
-  end
 
   defp collect_offers(entries) do
     with false <- :error in entries,

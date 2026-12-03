@@ -414,7 +414,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     end
   end
 
-  test "v3 expiry requires a future timestamp within the exact five-minute limit" do
+  test "v3 expiry requires a future dated quote and fresh HTTP response" do
     path = ["responseObject", "quoteExpiresAt"]
 
     for request <- [intent(), exact_token_intent()] do
@@ -427,9 +427,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
             nil,
             "invalid",
             "2026-11-16T12:01:00",
-            "2026-11-16T13:00:00+01:00",
-            "2026-11-16T12:05:00.000001Z",
-            "2026-11-16T12:06:00Z"
+            "2026-11-16T13:00:00+01:00"
           ] do
         assert_v3_refused(put_in(@v3_body, path, expiry), offer, request)
       end
@@ -442,7 +440,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     end
   end
 
-  test "v3 accepts extra fractional precision only within the raw deadline limit" do
+  test "v3 truncates fractional precision conservatively on both sides of the local cap" do
     path = ["responseObject", "quoteExpiresAt"]
 
     for request <- [intent(), exact_token_intent()], separator <- [".", ","] do
@@ -450,7 +448,9 @@ defmodule Raxol.Payments.Ramp.PeerTest do
 
       for {second, tail, canonical} <- [
             {"13:05:00", "000000000", "2026-11-16T12:05:00.000000Z"},
-            {"13:04:59", "999999999", "2026-11-16T12:04:59.999999Z"}
+            {"13:04:59", "999999999", "2026-11-16T12:04:59.999999Z"},
+            {"13:05:00", "000000001", "2026-11-16T12:05:00.000000Z"},
+            {"13:05:00", "000001000", "2026-11-16T12:05:00Z"}
           ] do
         stamp = "2026-11-16T" <> second <> separator <> tail <> "+01:00"
         ctx = v3_context(put_in(@v3_body, path, stamp), opts)
@@ -461,9 +461,56 @@ defmodule Raxol.Payments.Ramp.PeerTest do
                  Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
 
         assert preview.expires_at == canonical
-        late = put_in(@v3_body, path, "2026-11-16T13:05:00" <> separator <> "000000001+01:00")
-        assert_v3_refused(late, offer, request)
       end
+    end
+  end
+
+  test "v3 caps long quotes at each fresh observation without extending a stored preview" do
+    body = put_in(@v3_body, ["responseObject", "quoteExpiresAt"], "2026-11-16T13:07:00+01:00")
+    ledger = start_supervised!(Ledger)
+
+    for request <- [intent(), exact_token_intent()] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+      ctx = v3_context(body, opts)
+      assert {:ok, [offer]} = Ramps.discover(request, ctx)
+      assert offer.availability["valid_until"] == "2026-11-16T12:05:00Z"
+
+      assert {:ok, original} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+      assert original.expires_at == "2026-11-16T12:05:00Z"
+
+      later = v3_context(body, opts ++ [date: "Mon, 16 Nov 2026 12:01:00 GMT"])
+      later = %{later | now: fn -> ~U[2026-11-16 12:01:00Z] end, checkpoint: ctx.checkpoint}
+      assert {:ok, [new_offer]} = Ramps.discover(request, later)
+      assert new_offer.offer_id == offer.offer_id
+      assert new_offer.capability_revision == offer.capability_revision
+      assert new_offer.availability["valid_until"] == "2026-11-16T12:06:00Z"
+
+      assert {:ok, fresh} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, later)
+
+      assert fresh.expires_at == "2026-11-16T12:06:00Z"
+      assert fresh.operation_id != original.operation_id
+
+      approval = %{
+        quote_id: original.quote_id,
+        command: %{expected_revision: "0", idempotency_key: "test_local_expiry"}
+      }
+
+      at_expiry =
+        Map.merge(later, %{
+          preview: original,
+          now: fn -> ~U[2026-11-16 12:05:00Z] end,
+          ledger: ledger,
+          agent_id: :peer_expiry_test,
+          policy: SpendingPolicy.unrestricted(),
+          on_confirm: fn _, _ -> flunk("expired preview cannot prompt") end,
+          widget: fn _, _, _ -> flunk("expired preview cannot dispatch") end
+        })
+
+      assert {:error, :quote_expired} = Ramps.run(original.operation_id, approval, at_expiry)
+      assert {:error, :quote_expired} = Ramps.run(original.operation_id, approval, at_expiry)
     end
   end
 
