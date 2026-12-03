@@ -9,6 +9,12 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     def reconcile(state, _operation), do: {:ok, state}
   end
 
+  defmodule WidgetAdapter do
+    defdelegate approve(operation, quote, command, context), to: Onramp
+    defdelegate status(operation, context), to: Onramp
+    defdelegate recover(operation, action, command, context), to: Onramp, as: :resume
+  end
+
   defmodule InterruptedCheckpoint do
     alias Checkpoint.ETS
 
@@ -44,6 +50,7 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
       policy: SpendingPolicy.unrestricted(),
       preview: %{preview | leg_order: ["peer"], expires_at: "2099-01-01T00:00:00Z"},
       now: fn -> ~U[2026-11-16 12:00:00Z] end,
+      ramp_provider: WidgetAdapter,
       onramp_reader: {MemoryReader, :signaled},
       on_confirm: fn _, _ -> :approve end,
       widget: fn _, _, _ -> :ready end

@@ -58,7 +58,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
                    )
 
           assert sent[if(opts[:exact_token], do: "exactTokenAmount", else: "exactFiatAmount")] ==
-                   if(opts[:exact_token], do: "99000000", else: "100000000")
+                   opts[:amount] || if(opts[:exact_token], do: "99000000", else: "100000000")
 
           assert sent["escrowAddresses"] == ["0x777777779d229cdf3110e9de47943791c26300ef"]
           assert sent["quotePreference"] == "EXCLUSIVE_BUYER_TEE"
@@ -148,6 +148,157 @@ defmodule Raxol.Payments.Ramp.PeerTest do
       {_, body} = pop_in(@v3_body, path)
       assert_v3_refused(body, offer)
     end
+  end
+
+  test "exact fiat binds the floored gross at a non-par rate" do
+    body =
+      update_in(@v3_body, quote_path(), fn quote ->
+        quote
+        |> Map.merge(%{
+          "conversionRate" => "1000000000000000001",
+          "zkp2pFeeAmount" => "999999",
+          "totalFeeAmount" => "999999"
+        })
+        |> put_in(["intent", "amount"], "99999999")
+      end)
+
+    ctx = v3_context(body, [])
+    assert {:ok, [offer]} = Ramps.discover(intent(), ctx)
+    preview = reviewed(intent(), ctx)
+    assert preview.pay["atomic"] == "10000"
+    assert preview.receive["atomic"] == "99000000"
+    assert [%{"money" => %{"atomic" => "999999"}}] = preview.fees
+
+    # Both fee tuples reconcile, but only the floored gross matches this rate.
+    contradictory = put_in(@v3_body, quote_path() ++ ["conversionRate"], "1000000000000000001")
+    assert_v3_refused(contradictory, offer)
+    assert {:ok, _} = execute(preview, execution_context(ctx))
+    assert_received :widget_started
+  end
+
+  test "exact-token terms remain readable and require a separately approved exact-fiat preview" do
+    body =
+      update_in(@v3_body, quote_path(), fn quote ->
+        quote
+        |> Map.merge(%{
+          "fiatAmount" => "25010000",
+          "tokenAmount" => "20006000",
+          "conversionRate" => "1250000000000000000",
+          "serviceFeeBps" => 1,
+          "zkp2pFeeAmount" => "2000",
+          "totalFeeAmount" => "2000",
+          "economics_validated" => true
+        })
+        |> put_in(["intent", "amount"], "20008000")
+      end)
+
+    token = put_in(exact_token_intent(), ["exact", "money", "atomic"], "20006000")
+    fixture = v3_context(body, exact_token: true, amount: "20006000")
+    ctx = execution_context(fixture)
+    blocked = %{ctx | on_confirm: fn _, _ -> flunk("unbound preview cannot prompt") end}
+
+    inconsistent = put_in(body, quote_path() ++ ["fiatAmount"], "25020000")
+
+    for {fixture_body, cents} <- [{body, "2501"}, {inconsistent, "2502"}] do
+      read_context =
+        %{
+          ctx
+          | req_options:
+              v3_context(fixture_body, exact_token: true, amount: "20006000").req_options
+        }
+
+      preview = reviewed(token, read_context)
+      assert preview.pay["atomic"] == cents
+      assert preview.receive["atomic"] == "20006000"
+      assert {:error, :approval_required} = execute(preview, blocked)
+      refute_received :widget_started
+    end
+
+    fiat = put_in(intent(), ["exact", "money", "atomic"], "2501")
+    fiat_context = %{ctx | req_options: v3_context(body, amount: "25010000").req_options}
+    preview = reviewed(fiat, fiat_context)
+    assert preview.pay["atomic"] == "2501"
+    assert {:ok, _} = execute(preview, fiat_context)
+    assert_received :widget_started
+  end
+
+  test "historical preview and pre-dispatch rows cannot authorize a first handoff" do
+    ctx = execution_context(v3_context(@v3_body, []))
+    saved = reviewed(intent(), ctx)
+    old_quote = "peer_onramp_quote:" <> saved.operation_id
+    assert {:ok, terms} = Checkpoint.fetch(ctx.checkpoint, old_quote)
+
+    contradictory =
+      terms
+      |> Map.delete(:economics_validated)
+      |> Map.update!(:conversion_rate, &(&1 + 1))
+
+    assert :ok = Checkpoint.put(ctx.checkpoint, old_quote, contradictory)
+
+    blocked = %{
+      ctx
+      | on_confirm: fn _, _ -> flunk("historical consent cannot be renewed in place") end
+    }
+
+    assert {:error, :approval_required} = execute(saved, blocked)
+    refute_received :widget_started
+
+    fresh = reviewed(intent(), ctx)
+    assert {:ok, started} = execute(fresh, ctx)
+    assert_received :widget_started
+
+    key = "peer_onramp:" <> fresh.operation_id
+    assert {:ok, record} = Checkpoint.fetch(ctx.checkpoint, key)
+    older = Map.delete(record, :validated_consent)
+    assert :ok = Checkpoint.put(ctx.checkpoint, key, older)
+    assert {:ok, ^started} = execute(fresh, blocked)
+    assert {:ok, %{peer: %{"state" => "processing"}}} = Ramps.status(fresh.operation_id, ctx)
+    refute_received :widget_started
+
+    prepared = %{older | phase: :pre_dispatch, dispatched: false}
+    assert :ok = Checkpoint.put(ctx.checkpoint, key, prepared)
+    assert {:error, :approval_required} = execute(fresh, blocked)
+    refute_received :widget_started
+  end
+
+  defp quote_path, do: ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+
+  defp reviewed(request, context) do
+    assert {:ok, [offer]} = Ramps.discover(request, context)
+
+    assert {:ok, preview} =
+             Ramps.preview(request, offer.offer_id, offer.capability_revision, context)
+
+    preview
+  end
+
+  defp execute(preview, context) do
+    approval = %{
+      quote_id: preview.quote_id,
+      command: %{expected_revision: "0", idempotency_key: preview.quote_id}
+    }
+
+    Ramps.run(preview.operation_id, approval, Map.put(context, :preview, preview))
+  end
+
+  defmodule ProcessingReader do
+    def reconcile(_, _), do: {:ok, :processing}
+  end
+
+  defp execution_context(context) do
+    parent = self()
+
+    Map.merge(context, %{
+      ledger: start_supervised!(Ledger),
+      agent_id: :peer_economics_test,
+      policy: SpendingPolicy.unrestricted(),
+      on_confirm: fn _, "peer" -> :approve end,
+      onramp_reader: {ProcessingReader, nil},
+      widget: fn :intent_signaling, _, _ ->
+        send(parent, :widget_started)
+        :pending
+      end
+    })
   end
 
   test "absent v3 mode does not admit missing or restricted quote policy" do

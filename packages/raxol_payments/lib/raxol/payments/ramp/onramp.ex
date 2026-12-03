@@ -239,6 +239,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
          true <- command[:expected_revision] == "0" and valid_command?(command),
          {:ok, principal} <- principal(context),
          :ok <- current_review(preview, principal, context),
+         :ok <- OnrampReads.validate_preview(context, operation, preview),
          {:ok, identity} <- Ledger.peer_identity(context.ledger, context.agent_id),
          :ok <- Recovery.reserve(context, operation, "onramp"),
          claim when claim in [:new, :replayed] <-
@@ -267,6 +268,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
       preview_digest: OnrampReads.digest(preview),
       quote_expires_at: preview.expires_at,
       phase: :pre_dispatch,
+      validated_consent: OnrampReads.validation_required?(context),
       action_ref: "action_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false),
       stage: 0,
       dispatched: false,
@@ -281,9 +283,12 @@ defmodule Raxol.Payments.Ramp.Onramp do
   defp retry_initial(record, context) do
     operation = record.snapshot.operation_id
 
-    with {:ok, _} <- principal(context),
+    with true <-
+           record[:validated_consent] == true or not OnrampReads.validation_required?(context),
+         {:ok, _} <- principal(context),
          {:ok, preview} <- valid_preview(operation, record.quote_id, context),
-         true <- OnrampReads.digest(preview) == record.preview_digest do
+         true <- OnrampReads.digest(preview) == record.preview_digest,
+         :ok <- OnrampReads.validate_preview(context, operation, preview) do
       reserve_dispatch(record, preview, context)
     else
       _ -> pre_dispatch_status(record, context)

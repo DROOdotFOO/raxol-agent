@@ -7,7 +7,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
   @rate 1_000_000_000_000_000_000
   @signal_amount 100_000_000
   @receive_amount 99_000_000
-  @fixture Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
+  @fixture Path.expand("../../../fixtures/ramp/peer_quote_v3.json", __DIR__)
   @zero "0x0000000000000000000000000000000000000000"
 
   defmodule MemoryChain do
@@ -149,7 +149,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
         intent: intent,
         interaction_ready: true,
         orchestrator: body["responseObject"]["orchestratorAddress"],
-        ready_rails: ["wise"],
+        ready_rails: ["revolut"],
         req_options: [
           plug: fn conn ->
             conn
@@ -185,7 +185,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
           ABI.hex(<<Keyword.get(overrides, :deposit, 7)::256>>)
         ],
         [
-          Keyword.get(overrides, :method, ABI.hash("wise")),
+          Keyword.get(overrides, :method, ABI.hash("revolut")),
           @owner,
           @owner,
           Keyword.get(overrides, :amount, @signal_amount),
@@ -328,7 +328,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReadsTest do
       "depositId" => 7,
       "amount" => @signal_amount,
       "timestamp" => DateTime.to_unix(@now),
-      "paymentMethod" => ABI.hash("wise"),
+      "paymentMethod" => ABI.hash("revolut"),
       "fiatCurrency" => ABI.hash("USD"),
       "conversionRate" => rate,
       "payeeId" => ABI.hex(<<0::256>>),
