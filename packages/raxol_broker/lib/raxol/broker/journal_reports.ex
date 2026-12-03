@@ -19,7 +19,7 @@ defmodule Raxol.Broker.JournalReports do
     Process.put(@filter, :opening_writer)
 
     with {:ok, handle} <- FileStore.open(session, opts) do
-      if handle.owner?, do: mark_writer(handle.writer)
+      mark_writer(handle.writer)
       {:ok, handle}
     end
   after
@@ -27,7 +27,8 @@ defmodule Raxol.Broker.JournalReports do
   end
 
   defp mark_writer(pid) do
-    # Runs in the owning Writer before the Journal sends it any records.
+    # Mark the Writer before the Journal sends it any records, including
+    # when FileStore.open/2 joined a Writer started by a different caller.
     :sys.replace_state(
       pid,
       fn state ->
@@ -37,7 +38,8 @@ defmodule Raxol.Broker.JournalReports do
       :infinity
     )
   catch
-    # The Journal already owns the link and handles the original EXIT.
+    # Journal handles the Writer exit through its link, including when
+    # linking to a joined Writer that exited before admission completed.
     :exit, _reason -> :ok
   end
 
