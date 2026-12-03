@@ -198,12 +198,100 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     assert_v3_refused(put_in(@v3_body, path, "100000001"), offer)
   end
 
-  defp assert_v3_refused(body, offer) do
-    ctx = v3_context(body, [])
-    assert {:error, :invalid_provider_response} = Ramps.discover(intent(), ctx)
+  test "an eligible echo only enables historical allowances on two plaintext USD fields" do
+    echo = put_in(@v3_body, ["responseObject", "mode"], "eligible")
+    quote_path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+
+    fiat_paths = [
+      ["responseObject", "fiat", "currencyCode"],
+      quote_path ++ ["intent", "fiatCurrencyCode"]
+    ]
+
+    requests = [intent(), exact_token_intent()]
+
+    for request <- requests, body <- [echo | Enum.map(fiat_paths, &put_in(echo, &1, "USD"))] do
+      ctx = v3_context(body, exact_token: request["exact"]["side"] == "crypto")
+      assert {:ok, [offer]} = Ramps.discover(request, ctx)
+
+      assert {:ok, _preview} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+      for suffix <- [["intent", "escrowAddress"], ["allowedGroupIds"], ["conversionRate"]] do
+        {_, incomplete} = pop_in(body, quote_path ++ suffix)
+        assert_v3_refused(incomplete, offer, request)
+      end
+    end
+
+    assert %Ramp.Preview{} = PeerReadiness.verify(intent(), context())
+  end
+
+  test "v3 manager fee stays in the rate and derives the same display total on both quote routes" do
+    quote_path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+
+    with_manager =
+      @v3_body
+      |> put_in(quote_path ++ ["managerFeeAmount"], "500000")
+      |> put_in(quote_path ++ ["intent", "managerFee"], "5000000000000000")
+      |> put_in(quote_path ++ ["totalFeeAmount"], "1500000")
+
+    {_, derived} = pop_in(with_manager, quote_path ++ ["totalFeeAmount"])
+
+    for request <- [intent(), exact_token_intent()] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+      assert {:ok, [offer]} = Ramps.discover(request, v3_context(with_manager, opts))
+      assert {:ok, [^offer]} = Ramps.discover(request, v3_context(derived, opts))
+
+      assert {:ok, preview} =
+               Ramps.preview(
+                 request,
+                 offer.offer_id,
+                 offer.capability_revision,
+                 v3_context(derived, opts)
+               )
+
+      assert preview.receive["atomic"] == "99000000"
+      assert [%{"money" => %{"atomic" => "1500000"}}] = preview.fees
+
+      for {suffix, value} <- [
+            {["tokenAmount"], "100000000"},
+            {["tokenAmount"], "98500000"},
+            {["intent", "amount"], "101000000"},
+            {["zkp2pFeeAmount"], "0"},
+            {["serviceFeeBps"], 0},
+            {["totalFeeAmount"], "1000000"},
+            {["managerFeeAmount"], "0"},
+            {["intent", "managerFee"], "0"},
+            {["takerReferralFeeAmount"], "1"},
+            {["takerReferralFeeBps"], 1}
+          ] do
+        assert_v3_refused(put_in(with_manager, quote_path ++ suffix, value), offer, request)
+      end
+
+      for suffix <- [["zkp2pFeeAmount"], ["intent", "amount"]] do
+        {_, incomplete} = pop_in(with_manager, quote_path ++ suffix)
+        assert_v3_refused(incomplete, offer, request)
+      end
+
+      {_, ambiguous} = pop_in(derived, quote_path ++ ["managerFeeAmount"])
+      assert_v3_refused(ambiguous, offer, request)
+    end
+  end
+
+  defp exact_token_intent do
+    fiat = intent()
+
+    put_in(fiat["exact"], %{
+      "side" => "crypto",
+      "money" => %{"asset" => fiat["crypto"], "atomic" => "99000000"}
+    })
+  end
+
+  defp assert_v3_refused(body, offer, request \\ intent()) do
+    ctx = v3_context(body, exact_token: request["exact"]["side"] == "crypto")
+    assert {:error, :invalid_provider_response} = Ramps.discover(request, ctx)
 
     assert {:error, :invalid_provider_response} =
-             Ramps.preview(intent(), offer.offer_id, offer.capability_revision, ctx)
+             Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
   end
 
   defp v3_context(body, opts) do

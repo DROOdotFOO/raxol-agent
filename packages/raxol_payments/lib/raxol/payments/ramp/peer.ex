@@ -302,11 +302,14 @@ defmodule Raxol.Payments.Ramp.Peer do
   defp normalize_platform(_, _, _, _, _), do: :error
 
   defp normalize_ready_quote(q, rail, data, intent, now) do
+    legacy? = legacy_quote?(q, data)
+
     with %{"paymentMethodHash" => method_hash} <- ABI.config()["rails"][rail],
-         true <- valid_quote?(q, rail, method_hash, intent, data),
-         {:ok, values} <- quote_values(q, intent),
+         true <- valid_quote?(q, rail, method_hash, intent, data, legacy?),
+         {:ok, fee} <- quote_fee(q, legacy?),
+         {:ok, values} <- quote_values(q, intent, fee),
          terms = OnrampReads.quote_terms(q, method_hash, intent.fiat["currency"]),
-         true <- usable_quote_terms?(terms, q, data),
+         true <- usable_quote_terms?(terms, q, legacy?),
          {:ok, offer} <- offer_message(rail, values, terms, data, intent, now) do
       {offer, values, terms}
     else
@@ -314,12 +317,18 @@ defmodule Raxol.Payments.Ramp.Peer do
     end
   end
 
+  defp legacy_quote?(quote, data) do
+    data["mode"] == "eligible" and data["fiat"]["currencyCode"] == "USD" and
+      quote["intent"]["fiatCurrencyCode"] == "USD"
+  end
+
   defp usable_quote_terms?(terms, _, _) when is_map(terms), do: true
 
-  defp usable_quote_terms?(nil, quote, data) do
-    data["mode"] == "eligible" and
-      not (Map.has_key?(quote, "signalIntentAmount") and Map.has_key?(quote["intent"], "amount"))
+  defp usable_quote_terms?(nil, quote, true) do
+    not (Map.has_key?(quote, "signalIntentAmount") and Map.has_key?(quote["intent"], "amount"))
   end
+
+  defp usable_quote_terms?(nil, _, false), do: false
 
   # SDK 0.17.0 compares trimmed, lowercase names and the registered method hash.
   defp canonical_method(value) when is_binary(value),
@@ -327,7 +336,7 @@ defmodule Raxol.Payments.Ramp.Peer do
 
   defp canonical_method(_), do: nil
 
-  defp valid_quote?(q, rail, method_hash, i, d) do
+  defp valid_quote?(q, rail, method_hash, i, d, legacy?) do
     exact_key = if i.exact["side"] == "fiat", do: "fiatAmount", else: "tokenAmount"
 
     q[exact_key] == request_amount(i) and
@@ -336,12 +345,12 @@ defmodule Raxol.Payments.Ramp.Peer do
       fiat_code?(q["intent"]["fiatCurrencyCode"], i.fiat["currency"]) and
       q["intent"]["chainId"] == "8453" and
       String.downcase(q["intent"]["toAddress"]) == String.downcase(i.recipient) and
-      bound_deployment?(q["intent"], d) and
-      eligible_quote?(q, d)
+      bound_deployment?(q["intent"], d, legacy?) and
+      eligible_quote?(q, legacy?)
   end
 
-  defp bound_deployment?(intent, data) do
-    intent_orchestrator?(intent, data["orchestratorAddress"]) and intent_escrow?(intent, data)
+  defp bound_deployment?(intent, data, legacy?) do
+    intent_orchestrator?(intent, data["orchestratorAddress"]) and intent_escrow?(intent, legacy?)
   end
 
   # normalize/3 has already matched the required envelope to the trusted pin.
@@ -358,25 +367,77 @@ defmodule Raxol.Payments.Ramp.Peer do
     end
   end
 
-  defp intent_escrow?(intent, data) do
+  defp intent_escrow?(intent, legacy?) do
     case Map.fetch(intent, "escrowAddress") do
       {:ok, address} -> LiveReads.same?(address, ABI.address("escrowV2"))
-      :error -> data["mode"] == "eligible"
+      :error -> legacy?
     end
   end
 
-  defp eligible_quote?(q, data) do
-    default_groups = if data["mode"] == "eligible", do: []
+  defp eligible_quote?(q, legacy?) do
+    default_groups = if legacy?, do: []
 
     q["whitelistEnabled"] == false and q["disputeProtectionRequiresStake"] == false and
       Map.get(q, "allowedGroupIds", default_groups) == [] and
       is_nil(q["intent"]["whitelistHookAddress"]) and is_nil(q["intent"]["preIntentHookAddress"])
   end
 
-  defp quote_values(q, intent) do
-    keys = ~w(fiatAmount tokenAmount totalFeeAmount)
+  defp quote_fee(q, true), do: {:ok, q["totalFeeAmount"]}
 
-    if Enum.all?(keys, &Ramp.atomic?(q[&1])) and
+  defp quote_fee(q, false) do
+    gross = LiveReads.uint!(q["intent"]["amount"])
+    net = LiveReads.uint!(q["tokenAmount"])
+    protocol_fee = LiveReads.uint!(q["zkp2pFeeAmount"])
+
+    with true <- no_referral_fee?(q),
+         bps when is_integer(bps) and bps in 0..10_000 <- q["serviceFeeBps"],
+         true <- protocol_fee == div(gross * bps, 10_000),
+         true <- net == gross - protocol_fee,
+         {:ok, display_fee} <- display_fee(q, protocol_fee) do
+      {:ok, Integer.to_string(display_fee)}
+    end
+  end
+
+  # Curator charges caller referral fees only on trusted Peer Pay requests.
+  defp no_referral_fee?(q) do
+    Map.get(q, "takerReferralFeeAmount", "0") == "0" and
+      Map.get(q, "takerReferralFeeBps", 0) === 0
+  end
+
+  # Manager fees are already reflected in the conversion rate. Only the protocol
+  # fee reduces gross on these public requests; the display total includes both.
+  defp display_fee(q, protocol_fee) do
+    total = optional_amount(q, "totalFeeAmount")
+    manager = optional_amount(q, "managerFeeAmount")
+    rate = optional_amount(q["intent"], "managerFee")
+
+    with {:ok, manager_fee} <- manager_component(manager, rate, total, protocol_fee),
+         expected = protocol_fee + manager_fee,
+         true <- is_nil(total) or total == expected do
+      {:ok, expected}
+    end
+  end
+
+  defp manager_component(nil, 0, _, _), do: {:ok, 0}
+  defp manager_component(nil, nil, total, protocol_fee) when total == protocol_fee, do: {:ok, 0}
+
+  defp manager_component(manager, rate, _, _)
+       when is_integer(manager) and (rate != 0 or manager == 0),
+       do: {:ok, manager}
+
+  defp manager_component(_, _, _, _), do: :error
+
+  defp optional_amount(record, field) do
+    case Map.fetch(record, field) do
+      {:ok, amount} -> LiveReads.uint!(amount)
+      :error -> nil
+    end
+  end
+
+  defp quote_values(q, intent, fee) do
+    amounts = [q["fiatAmount"], q["tokenAmount"], fee]
+
+    if Enum.all?(amounts, &Ramp.atomic?/1) and
          rem(String.to_integer(q["fiatAmount"]), 10_000) == 0 do
       {:ok,
        %{
@@ -388,7 +449,7 @@ defmodule Raxol.Payments.Ramp.Peer do
          "fees" => [
            %{
              "code" => "provider_fee",
-             "money" => %{"asset" => intent.crypto, "atomic" => q["totalFeeAmount"]}
+             "money" => %{"asset" => intent.crypto, "atomic" => fee}
            }
          ]
        }}
