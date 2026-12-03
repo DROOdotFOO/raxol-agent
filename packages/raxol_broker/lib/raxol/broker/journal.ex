@@ -86,7 +86,7 @@ defmodule Raxol.Broker.Journal do
 
   alias Raxol.Agent.Journal.FileStore
   alias Raxol.Agent.OperatorFile
-  alias Raxol.Broker.{Intent, Policy, Redact}
+  alias Raxol.Broker.{Intent, JournalReports, Policy, Redact}
   alias Raxol.Broker.Journal.{Codec, Groups, Index}
   alias Raxol.Broker.Executor.Review
   alias Raxol.Broker.Policy.Context
@@ -136,6 +136,7 @@ defmodule Raxol.Broker.Journal do
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
+    :ok = JournalReports.install!()
     name = Keyword.get(opts, :name, __MODULE__)
     GenServer.start_link(__MODULE__, Keyword.put(opts, :name, name), name: name)
   end
@@ -261,11 +262,12 @@ defmodule Raxol.Broker.Journal do
       title: "raxol broker journal"
     ]
 
-    with {:ok, handle} <- FileStore.open(session, opts) do
+    with {:ok, handle} <- JournalReports.open_store(session, opts) do
       # A joined Writer was started by (and is linked to) another process:
       # link it here too, so its death stops this journal instead of leaving
       # it appending into a dead handle.
       unless handle.owner?, do: Process.link(handle.writer)
+
       {:ok, handle}
     end
   end

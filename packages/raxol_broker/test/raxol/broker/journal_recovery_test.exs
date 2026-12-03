@@ -280,6 +280,61 @@ defmodule Raxol.Broker.JournalRecoveryTest do
   end
 
   describe "lifecycle" do
+    test "a broker Writer's failed append is redacted without changing other Writer reports", %{
+      name: name,
+      opts: opts,
+      path: path
+    } do
+      journal = start!(opts)
+      %{handle: handle} = :sys.get_state(journal)
+      journal_ref = Process.monitor(journal)
+      broker_marker = "synthetic-broker-append-267"
+      pending_marker = "synthetic-writer-mailbox-267"
+      unrelated_marker = "synthetic-unrelated-append-267"
+      {:ok, unrelated} = FileStore.open("unrelated", base_dir: Path.dirname(path), chain: true)
+      Process.unlink(unrelated.writer)
+
+      :ok =
+        :sys.install(
+          handle.writer,
+          {fn
+             _, {:in, {:"$gen_call", _, {:append_many, _}}}, _ ->
+               send(self(), {:pending, pending_marker})
+               :done
+
+             state, _, _ ->
+               state
+           end, nil}
+        )
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          # A malformed second event raises inside the real Writer callback.
+          # The good first event is still part of the failed append request.
+          assert {:error, {:writer_down, _}} =
+                   FileStore.append_many(handle, [%{"intent" => broker_marker}, :invalid])
+
+          assert_receive {:DOWN, ^journal_ref, :process, ^journal,
+                          {:journal_writer_down, :function_clause}},
+                         5_000
+
+          assert {:error, {:writer_down, _}} =
+                   FileStore.append_many(unrelated, [%{"intent" => unrelated_marker}, :invalid])
+        end)
+
+      broker_report? = String.contains?(log, inspect(handle.writer))
+      failure_report? = String.contains?(log, "function_clause")
+      unrelated_visible? = String.contains?(log, unrelated_marker)
+      broker_leaks? = String.contains?(log, [broker_marker, pending_marker])
+
+      assert {broker_report?, failure_report?, unrelated_visible?, broker_leaks?} ==
+               {true, true, true, false}
+
+      start!(opts)
+      assert Journal.verify(name) == :ok
+      assert records(path) == []
+    end
+
     test "status and writer failure reports omit the journal's data", %{
       opts: opts,
       path: path,
