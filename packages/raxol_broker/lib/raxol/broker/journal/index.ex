@@ -14,6 +14,7 @@ defmodule Raxol.Broker.Journal.Index do
   # Only recorded notionals are read, never recomputed, so the live index
   # and the one rebuilt on start agree.
 
+  alias Raxol.Broker.Executor.ProposalEvidence
   alias Raxol.Broker.Journal.Groups
 
   @minute_us 60_000_000
@@ -204,22 +205,43 @@ defmodule Raxol.Broker.Journal.Index do
       when is_binary(id) and is_binary(fingerprint),
       do: :ets.insert_new(table, {{:proposal_binding, id}, fingerprint})
 
-  def event(table, %{
-        "kind" => "broker",
-        "type" => "resolve",
-        "group_id" => id,
-        "resolution" => resolution
-      }) do
-    case :ets.take(table, {:unresolved, id}) do
-      [{_, entry}] ->
-        resolve(table, id, entry, resolution)
-
-      _ ->
-        :ok
+  def event(table, %{"kind" => "broker", "type" => "resolve", "group_id" => id} = record) do
+    if resolution_allowed?(table, record) do
+      case :ets.take(table, {:unresolved, id}) do
+        [{_, entry}] -> resolve(table, id, entry, record["resolution"])
+        [] -> :ok
+      end
+    else
+      :ok
     end
   end
 
   def event(_table, _record), do: true
+
+  @spec resolution_allowed?(table(), map()) :: boolean()
+  def resolution_allowed?(table, %{"group_id" => id} = record) do
+    case :ets.lookup(table, {:unresolved, id}) do
+      [{_, %{"proposal_only" => true, "approval_id" => approval, "proposal_args" => args}}] ->
+        ProposalEvidence.resolution?(record, approval, args)
+
+      _ ->
+        true
+    end
+  end
+
+  @spec proposal_decision(table(), {tuple(), map()}) :: map()
+  def proposal_decision(table, {_key, %{"group_id" => id} = decision}) do
+    case {proposal_resolution(table, id), :ets.lookup(table, {:unresolved, id})} do
+      {resolution, _} when is_binary(resolution) ->
+        Map.put(decision, "outcome", resolution)
+
+      {nil, [{_, %{"proposal_only" => true, "status" => status}}]} ->
+        Map.put(decision, "outcome", status)
+
+      _ ->
+        decision
+    end
+  end
 
   defp resolve(table, id, %{"intent_id" => intent_id} = entry, resolution) do
     cond do

@@ -1,6 +1,9 @@
 defmodule Raxol.Broker.Executor.ProposalEvidence do
   @moduledoc false
 
+  alias Raxol.Broker.Executor.Place
+  alias Raxol.Broker.Intent
+  alias Raxol.Broker.Journal.Codec
   alias Raxol.Broker.Response
 
   @approval "customer_approval_required"
@@ -9,6 +12,31 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   @binding_fields ~w(account_number time_in_force market_hours ref_id)
   @approved ~w(approved auto_approved auto-approved)
   @order_states ~w(new unconfirmed queued confirmed partially_filled filled cancelled canceled rejected failed expired voided)
+
+  def journal_args(%Intent{} = intent, %{"proposal_only" => true, "account_number" => account})
+      when is_binary(account),
+      do: Place.equity_args(intent, account)
+
+  def journal_args(%{"id" => _} = encoded, %{"proposal_only" => true} = placing) do
+    case Codec.decode_intent(encoded) do
+      {:ok, intent} -> journal_args(intent, placing)
+      {:error, _} -> nil
+    end
+  end
+
+  def journal_args(_intent, _placing), do: nil
+
+  # Older records saved the approval identity, state and order identity in
+  # detail. Those fields can prove a resolution only for that same approval.
+  def resolution?(
+        %{"resolution" => outcome, "detail" => %{"approval_id" => id} = detail},
+        id,
+        args
+      )
+      when is_binary(id) and byte_size(id) > 0 and outcome in ~w(approved declined expired),
+      do: match?({:ok, ^outcome, _}, reconcile(detail, id, args))
+
+  def resolution?(_record, _id, _args), do: false
 
   def normalize_terms(intent) do
     Map.new(Map.take(intent, [:qty, :notional, :limit, :stop]), fn

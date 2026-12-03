@@ -644,8 +644,9 @@ tool-result events. The Action returns the following model-facing statuses.
 | `robinhood_declined` or `robinhood_approval_expired` | Reconciliation confirmed that the proposal ended without an order. |
 
 A matching replay of an unresolved attempt returns `duplicate`. A matching
-replay of a confirmed order returns `existing_order`, including after
-restart. Reconciled declines and expiries also replay without another write.
+replay of a confirmed order returns `existing_order` from the local journal,
+including while disconnected after restart. Reconciled declines and expiries
+also replay without another write.
 Missing approval identity can leave an unknown attempt fenced and unresolved.
 
 ## Reconciliation

@@ -1047,7 +1047,15 @@ defmodule Raxol.Broker.Executor do
     fingerprint = intent |> Review.order_args(state.account) |> ProposalEvidence.fingerprint()
 
     case safe(fn -> Journal.bind_proposal(intent.id, fingerprint, state.journal) end) do
-      :ok -> run_intent(state, intent, context, true)
+      :ok -> run_bound_proposal(state, intent, context)
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp run_bound_proposal(state, intent, context) do
+    case placed_before(state, intent) do
+      {:ok, id} when is_binary(id) -> duplicate(state, id, true)
+      {:ok, nil} -> run_intent(state, intent, context, true)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end

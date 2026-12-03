@@ -2,9 +2,11 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
   use Raxol.Broker.Test.ExecutorCase, async: true
 
   alias Raxol.Agent.Backend.Mock
+  alias Raxol.Agent.Journal.FileStore
   alias Raxol.Agent.{Stream, ToolPolicy}
   alias Raxol.Broker.Actions.ProposeEquity
   alias Raxol.Broker.{Executor, Intent, Journal, Mode}
+  alias Raxol.Broker.Journal.{Evidence, Replay}
   alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Test.Broker
 
@@ -788,6 +790,190 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
     wait_for(fn -> :sys.get_state(executor).port_status == :ready end, 500)
     assert %{port: {_, %{pid: replacement}}} = :sys.get_state(executor)
     assert replacement != client
+  end
+
+  test "old resolution records cannot settle marked placements with invalid approval evidence",
+       ctx do
+    fake = Fake.start(trade_approvals: true)
+    opts = [policy: allowing_policy()]
+    executor = start_executor!(%{ctx | server: fake}, opts)
+
+    cases = [
+      {"bad-approved", "approved", :conflicting_ref},
+      {"bad-declined", "declined", :conflicting_ref},
+      {"bad-expired", "expired", :different_approval},
+      {"no-order", "approved", :missing_order},
+      {"wrong-state", "declined", :wrong_state},
+      {"valid-approved", "approved", :valid},
+      {"valid-declined", "declined", :valid},
+      {"valid-expired", "expired", :valid}
+    ]
+
+    for {key, _, _} <- cases do
+      assert status(executor, key) == "robinhood_approval_pending"
+    end
+
+    {:ok, entries} = Journal.unresolved(ctx.journal)
+    by_intent = Map.new(entries, &{&1["intent_id"], &1})
+    source = records(ctx.path)
+
+    {rewritten, groups} =
+      Enum.reduce(cases, {source, %{}}, fn {key, outcome, variant}, {source, groups} ->
+        entry = Map.fetch!(by_intent, Intent.agent_proposal_id(@account, key))
+        group = entry["group_id"]
+        approval = entry["approval_id"]
+        detail = resolution_detail(approval, outcome, variant)
+
+        source =
+          if variant == :conflicting_ref,
+            do: contradict_placement(source, group),
+            else: source
+
+        resolution = %{
+          "kind" => "broker",
+          "type" => "resolve",
+          "at" => DateTime.to_iso8601(Broker.t0()),
+          "group_id" => group,
+          "resolution" => outcome,
+          "detail" => detail
+        }
+
+        {source ++ [resolution], Map.put(groups, key, group)}
+      end)
+
+    GenServer.stop(executor)
+    GenServer.stop(GenServer.whereis(ctx.journal))
+    replay_ctx = store_replay_fixture(ctx, rewritten)
+    executor = start_executor!(%{replay_ctx | server: fake}, opts)
+
+    {:ok, unresolved} = Journal.unresolved(ctx.journal)
+    assert length(unresolved) == 5
+    {:ok, decisions} = Journal.recent(ctx.journal, 20)
+    {:ok, lines} = Replay.run(replay_ctx.path, DateTime.to_date(Broker.t0()))
+
+    for {key, outcome, variant} <- cases do
+      group = Map.fetch!(groups, key)
+      decision = Enum.find(decisions, &(&1["group_id"] == group))
+      rendered = replay_group_outcome(lines, group)
+
+      if variant == :valid do
+        assert {:ok, ^outcome} = Journal.proposal_resolution(group, ctx.journal)
+        assert decision["outcome"] == outcome
+        assert rendered == "  outcome  " <> String.upcase(outcome)
+      else
+        assert {:ok, nil} = Journal.proposal_resolution(group, ctx.journal)
+        assert status(executor, key) == "duplicate"
+
+        assert %{"status" => unresolved_status, "approval_id" => approval} =
+                 Enum.find(unresolved, &(&1["group_id"] == group))
+
+        assert decision["outcome"] == unresolved_status
+
+        if variant == :conflicting_ref do
+          assert unresolved_status == "unknown"
+          assert approval == nil
+          assert rendered == "  outcome  UNKNOWN (counted)"
+        end
+      end
+    end
+
+    assert {:ok, %{"groups" => evidence_groups}} =
+             Evidence.run(replay_ctx.path, DateTime.to_date(Broker.t0()))
+
+    outcomes = Enum.frequencies_by(evidence_groups, & &1["final_recorded_outcome"])
+
+    assert outcomes == %{
+             "unknown" => 2,
+             "pending_approval" => 3,
+             "approved" => 1,
+             "declined" => 1,
+             "expired" => 1
+           }
+
+    assert status(executor, "valid-approved") == "existing_order"
+    assert status(executor, "valid-declined") == "robinhood_declined"
+    assert status(executor, "valid-expired") == "robinhood_approval_expired"
+    assert {:ok, count} = Journal.today_notional(~U[2026-10-02 04:00:00Z], ctx.journal)
+    assert Decimal.eq?(count, d("1500"))
+    assert length(place_args(fake)) == length(cases)
+  end
+
+  test "confirmed replay from a disconnected restart uses only the bound journal", ctx do
+    fake = Fake.start(trade_approvals: true)
+
+    Fake.on_call(fake, "place_equity_order", fn args ->
+      reply([
+        %{"state" => "approved", "approval_id" => "known", "order_id" => "order", "args" => args}
+      ])
+    end)
+
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "offline-confirmed") == "existing_order"
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+
+    disconnected = Fake.start(faults: [{"initialize", :hold}])
+    config = executor_opts(%{ctx | server: disconnected}, policy: allowing_policy())
+
+    executor =
+      start_supervised!({Executor, config}, id: :disconnected_executor, restart: :temporary)
+
+    assert await_held_initialize(disconnected)
+
+    assert status(executor, "offline-confirmed", %{@order | "quantity" => "2.0"}) ==
+             "existing_order"
+
+    assert status(executor, "offline-confirmed", %{@order | "quantity" => "3"}) ==
+             "proposal_terms_conflict"
+
+    assert %{result: %{status: "refused"}} =
+             turn(executor, "offline-confirmed", @order, allow(), "wrong")
+
+    assert status(executor, "fresh-while-offline") == "refused"
+    assert Fake.calls(disconnected) == []
+    assert place_requests(disconnected) == []
+  end
+
+  defp await_held_initialize(fake) do
+    wait_for(fn -> {"initialize", nil, :pending} in Fake.requests(fake) end)
+    true
+  end
+
+  defp resolution_detail(approval, outcome, variant) do
+    %{
+      "approval_id" => if(variant == :different_approval, do: "other-approval", else: approval),
+      "state" => if(variant == :wrong_state, do: "pending", else: outcome),
+      "order_id" => if(outcome == "approved" and variant != :missing_order, do: "known-order")
+    }
+  end
+
+  defp contradict_placement(records, group) do
+    Enum.map(records, fn
+      %{"group_id" => ^group, "type" => "order", "response" => %{"content" => [block]}} = record ->
+        body = block["text"] |> Jason.decode!() |> put_in(["args", "ref_id"], "wrong-ref")
+        put_in(record, ["response", "content"], [%{block | "text" => Jason.encode!(body)}])
+
+      record ->
+        record
+    end)
+  end
+
+  defp store_replay_fixture(ctx, records) do
+    path = ctx.path <> "-historical"
+    {base, session} = Journal.location(path)
+    {:ok, handle} = FileStore.open(session, base_dir: base, chain: true)
+    records = Enum.map(records, &Map.drop(&1, ~w(id hash prev_hash schema_version)))
+    assert {:ok, _} = FileStore.append_many(handle, records)
+    :ok = FileStore.close(handle)
+    journal_opts = Keyword.put(ctx.journal_opts, :path, path)
+    start_journal!(journal_opts)
+    %{ctx | journal_opts: journal_opts, path: path}
+  end
+
+  defp replay_group_outcome(lines, group) do
+    lines
+    |> Enum.drop_while(&(not String.starts_with?(&1, "group " <> group <> " ")))
+    |> Enum.find(&String.starts_with?(&1, "  outcome  "))
   end
 
   defp place_args(fake), do: for({"place_equity_order", args} <- Fake.calls(fake), do: args)

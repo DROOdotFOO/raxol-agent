@@ -88,7 +88,7 @@ defmodule Raxol.Broker.Journal do
   alias Raxol.Agent.OperatorFile
   alias Raxol.Broker.{Intent, JournalReports, Policy, Redact}
   alias Raxol.Broker.Journal.{Codec, Groups, Index}
-  alias Raxol.Broker.Executor.{Place, ProposalEvidence, Review}
+  alias Raxol.Broker.Executor.{ProposalEvidence, Review}
   alias Raxol.Broker.Policy.Context
 
   @recent 20
@@ -730,7 +730,7 @@ defmodule Raxol.Broker.Journal do
           |> :ets.match_object({{:decision, :_}, :_})
           |> Enum.sort_by(&elem(&1, 0), :desc)
           |> Enum.take(count)
-          |> Enum.map(&elem(&1, 1))
+          |> Enum.map(&Index.proposal_decision(server, &1))
 
         {:ok, decisions}
       end)
@@ -957,10 +957,12 @@ defmodule Raxol.Broker.Journal do
       Map.merge(fields, %{"kind" => "broker", "type" => "resolve", "at" => iso(state.clock.())})
 
     with :ok <- claimant(state, caller, id),
+         true <- Index.resolution_allowed?(state.table, record),
          {:ok, _offsets} <- write(state, [record]) do
       Index.event(state.table, record)
       {:reply, :ok, state}
     else
+      false -> {:reply, {:error, :unverified_approval_evidence}, state}
       {:error, reason} -> refuse(state, reason)
     end
   end
@@ -1406,7 +1408,7 @@ defmodule Raxol.Broker.Journal do
   end
 
   defp mark_placed(table, id, intent, %{"proposal_only" => true} = placing, response) do
-    case ProposalEvidence.placement(response, proposal_args(intent, placing)) do
+    case ProposalEvidence.placement(response, ProposalEvidence.journal_args(intent, placing)) do
       {:placed, _response} -> Index.confirmed_proposal(table, id)
       _ -> unresolved(table, id, intent, placing, "unknown", response, true)
     end
@@ -1447,7 +1449,7 @@ defmodule Raxol.Broker.Journal do
     do: true
 
   defp unresolved(table, id, intent, placing, status, response, approval?) do
-    args = proposal_args(intent, placing)
+    args = ProposalEvidence.journal_args(intent, placing)
 
     entry = %{
       "group_id" => id,
@@ -1474,16 +1476,6 @@ defmodule Raxol.Broker.Journal do
 
   defp intent_id(%Intent{id: id}), do: id
   defp intent_id(%{"id" => id}), do: id
-
-  defp proposal_args(%Intent{} = intent, %{"proposal_only" => true, "account_number" => account})
-       when is_binary(account),
-       do: Place.equity_args(intent, account)
-
-  defp proposal_args(%{"id" => _} = encoded, %{"proposal_only" => true} = placing) do
-    with {:ok, intent} <- Codec.decode_intent(encoded), do: proposal_args(intent, placing)
-  end
-
-  defp proposal_args(_intent, _placing), do: nil
 
   defp approval_id(%{"content" => content}) when is_list(content) do
     case content |> Enum.flat_map(&approval_ids/1) |> Enum.uniq() do
@@ -1564,8 +1556,6 @@ defmodule Raxol.Broker.Journal do
       {%{} = placing, status} when is_binary(status) ->
         response = group.order && group.order["response"]
 
-        status = restored_status(status, group.intent, placing, response)
-
         unresolved(
           table,
           group.id,
@@ -1580,15 +1570,6 @@ defmodule Raxol.Broker.Journal do
         :ok
     end
   end
-
-  defp restored_status("pending_approval", intent, %{"proposal_only" => true} = placing, response) do
-    case ProposalEvidence.placement(response, proposal_args(intent, placing)) do
-      {:pending_approval, _} -> "pending_approval"
-      _ -> "unknown"
-    end
-  end
-
-  defp restored_status(status, _intent, _placing, _response), do: status
 
   defp unresolved_status(group) do
     case Groups.outcome(group) do

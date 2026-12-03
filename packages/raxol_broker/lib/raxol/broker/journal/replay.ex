@@ -212,7 +212,16 @@ defmodule Raxol.Broker.Journal.Replay do
 
   defp rule_line(rule, text), do: "    #{String.pad_trailing(rule, 24)} #{text}"
 
-  defp outcome(group) do
+  defp outcome(%{placing: %{"proposal_only" => true}} = group) do
+    case Enum.find(group.records, &(&1["type"] == "resolve")) do
+      %{"resolution" => resolution} -> String.upcase(resolution)
+      _ -> placement_outcome(group)
+    end
+  end
+
+  defp outcome(group), do: placement_outcome(group)
+
+  defp placement_outcome(group) do
     case Groups.outcome(group) do
       :placed -> "PLACED"
       :pending_approval -> "PENDING APPROVAL" <> counted(group)
