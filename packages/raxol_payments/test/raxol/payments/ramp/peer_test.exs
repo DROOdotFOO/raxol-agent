@@ -2,7 +2,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
   use ExUnit.Case, async: true
   alias Raxol.Payments.Actions.Payments
   alias Raxol.Payments.Actions.Payments.{DiscoverRamps, PreviewRamp}
-  alias Raxol.Payments.Ramp
+  alias Raxol.Payments.{Checkpoint, Ramp}
   alias Raxol.Payments.Ramp.Peer
   alias Raxol.Payments.Ramps
   alias Raxol.Payments.TestSupport.PeerReadiness
@@ -269,6 +269,69 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     for malformed <- [Map.delete(revolut, "platform"), Map.put(revolut, "bestQuote", nil)] do
       body = put_in(@body, ["responseObject", "platformQuotes"], [wise, malformed])
       assert {:error, :invalid_provider_response} = Ramps.discover(intent(), context(body))
+    end
+  end
+
+  test "SDK method spellings preserve one offer, preview and checkpointed method" do
+    [wise] = @body["responseObject"]["platformQuotes"]
+    hash = "0x554a007c2217df766b977723b276671aee5ebb4adaea0edb6433c88b3e61dac5"
+
+    wise =
+      wise
+      |> put_in(["bestQuote", "signalIntentAmount"], "100000000")
+      |> put_in(["bestQuote", "conversionRate"], "1000000000000000000")
+      |> put_in(["bestQuote", "intent", "depositId"], 17)
+
+    canonical = put_in(@body, ["responseObject", "platformQuotes"], [wise])
+    assert {:ok, [offer]} = Ramps.discover(intent(), context(canonical))
+
+    for method <- ["  WiSe\t", "  " <> String.upcase(hash) <> "  "] do
+      equivalent =
+        wise
+        |> Map.put("platform", " WiSe ")
+        |> put_in(["bestQuote", "intent", "processorName"], "\tWIsE ")
+        |> put_in(["bestQuote", "paymentMethod"], method)
+
+      body = put_in(@body, ["responseObject", "platformQuotes"], [equivalent])
+      ctx = Map.put(context(body), :checkpoint, Checkpoint.ETS.new())
+
+      assert {:ok, [^offer]} = Ramps.discover(intent(), ctx)
+      assert offer.rail["id"] == "wise"
+
+      assert {:ok, preview} =
+               Ramps.preview(intent(), offer.offer_id, offer.capability_revision, ctx)
+
+      assert {:ok, %{payment_method: ^hash}} =
+               Checkpoint.fetch(ctx.checkpoint, "peer_onramp_quote:" <> preview.operation_id)
+    end
+  end
+
+  test "method and ready quote binding failures remain bounded on discovery and preview" do
+    [wise] = @body["responseObject"]["platformQuotes"]
+    assert {:ok, [offer]} = Ramps.discover(intent(), context())
+
+    for rows <- [
+          [put_in(wise, ["bestQuote", "paymentMethod"], " Revolut ")],
+          [put_in(wise, ["bestQuote", "paymentMethod"], Peer.ABI.hash("revolut"))],
+          [put_in(wise, ["bestQuote", "intent", "processorName"], " Revolut ")],
+          [put_in(wise, ["bestQuote", "intent", "chainId"], "1")],
+          [put_in(wise, ["bestQuote", "intent", "toAddress"], context().orchestrator)],
+          [wise, Map.put(wise, "platform", " WISE ")],
+          [Map.put(wise, "platform", " ")],
+          [
+            wise
+            |> Map.put("platform", "unknown")
+            |> put_in(["bestQuote", "intent", "processorName"], "unknown")
+            |> put_in(["bestQuote", "paymentMethod"], "unknown")
+          ]
+        ] do
+      body = put_in(@body, ["responseObject", "platformQuotes"], rows)
+      ctx = %{context(body) | ready_rails: ["wise", "unknown"]}
+
+      assert {:error, :invalid_provider_response} = Ramps.discover(intent(), ctx)
+
+      assert {:error, :invalid_provider_response} =
+               Ramps.preview(intent(), offer.offer_id, offer.capability_revision, ctx)
     end
   end
 

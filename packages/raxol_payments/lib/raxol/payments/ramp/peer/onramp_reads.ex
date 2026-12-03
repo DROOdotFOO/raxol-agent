@@ -21,7 +21,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
 
   @signal_window_seconds 300
 
-  def quote_terms(quote, rail, currency) do
+  def quote_terms(quote, method_hash, currency) do
     amount = LiveReads.uint!(quote["signalIntentAmount"])
     rate = LiveReads.uint!(quote["conversionRate"])
     deposit = deposit_id!(get_in(quote, ["intent", "depositId"]))
@@ -31,7 +31,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
         signal_amount: amount,
         conversion_rate: rate,
         deposit_id: deposit,
-        payment_method: ABI.hash(rail),
+        payment_method: method_hash,
         fiat_currency: ABI.hash(currency)
       }
     end

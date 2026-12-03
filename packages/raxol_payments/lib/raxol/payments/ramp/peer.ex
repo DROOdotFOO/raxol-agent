@@ -229,9 +229,17 @@ defmodule Raxol.Payments.Ramp.Peer do
          platforms when is_list(platforms) and length(platforms) <= 128 <- data["platformQuotes"] do
       entries = Enum.map(platforms, &normalize_platform(&1, data, intent, now, context))
 
-      if Enum.any?(entries, &(&1 == :error)),
-        do: {:error, :invalid_provider_response},
-        else: {:ok, Enum.reject(entries, &is_nil/1)}
+      collect_offers(Enum.reject(entries, &is_nil/1))
+    else
+      _ -> {:error, :invalid_provider_response}
+    end
+  end
+
+  defp collect_offers(entries) do
+    with false <- :error in entries,
+         ids = Enum.map(entries, fn {offer, _, _} -> offer.offer_id end),
+         true <- Enum.uniq(ids) == ids do
+      {:ok, entries}
     else
       _ -> {:error, :invalid_provider_response}
     end
@@ -270,18 +278,28 @@ defmodule Raxol.Payments.Ramp.Peer do
          now,
          context
        )
-       when is_binary(rail) and rail != "" and is_map(q) do
-    if rail in Map.get(context, :ready_rails, []),
-      do: normalize_ready_quote(q, rail, data, intent, now),
-      else: nil
+       when is_binary(rail) and is_map(q) do
+    rail = canonical_method(rail)
+
+    cond do
+      rail == "" ->
+        :error
+
+      rail in Map.get(context, :ready_rails, []) ->
+        normalize_ready_quote(q, rail, data, intent, now)
+
+      true ->
+        nil
+    end
   end
 
   defp normalize_platform(_, _, _, _, _), do: :error
 
   defp normalize_ready_quote(q, rail, data, intent, now) do
-    with true <- valid_quote?(q, rail, intent, data),
+    with %{"paymentMethodHash" => method_hash} <- ABI.config()["rails"][rail],
+         true <- valid_quote?(q, rail, method_hash, intent, data),
          {:ok, values} <- quote_values(q, intent),
-         terms = OnrampReads.quote_terms(q, rail, intent.fiat["currency"]),
+         terms = OnrampReads.quote_terms(q, method_hash, intent.fiat["currency"]),
          {:ok, offer} <- offer_message(rail, values, terms, data, intent, now) do
       {offer, values, terms}
     else
@@ -289,12 +307,18 @@ defmodule Raxol.Payments.Ramp.Peer do
     end
   end
 
-  defp valid_quote?(q, rail, i, d) do
-    method_hash = "0x" <> Base.encode16(ExKeccak.hash_256(rail), case: :lower)
+  # SDK 0.17.0 compares trimmed, lowercase names and the registered method hash.
+  defp canonical_method(value) when is_binary(value),
+    do: value |> String.trim() |> String.downcase()
+
+  defp canonical_method(_), do: nil
+
+  defp valid_quote?(q, rail, method_hash, i, d) do
     exact_key = if i.exact["side"] == "fiat", do: "fiatAmount", else: "tokenAmount"
 
     q[exact_key] == request_amount(i) and
-      q["intent"]["processorName"] == rail and q["paymentMethod"] in [rail, method_hash] and
+      canonical_method(q["intent"]["processorName"]) == rail and
+      canonical_method(q["paymentMethod"]) in [rail, method_hash] and
       q["intent"]["fiatCurrencyCode"] == i.fiat["currency"] and
       q["intent"]["chainId"] == "8453" and
       String.downcase(q["intent"]["toAddress"]) == String.downcase(i.recipient) and
