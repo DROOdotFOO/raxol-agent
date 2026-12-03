@@ -277,6 +277,71 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     end
   end
 
+  test "exact-fiat requires positive net USDC even when all fees reconcile" do
+    path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+    assert {:ok, [offer]} = Ramps.discover(intent(), v3_context(@v3_body, []))
+
+    zero_net =
+      @v3_body
+      |> put_in(path ++ ["serviceFeeBps"], 10_000)
+      |> put_in(path ++ ["zkp2pFeeAmount"], "100000000")
+      |> put_in(path ++ ["totalFeeAmount"], "100000000")
+      |> put_in(path ++ ["tokenAmount"], "0")
+
+    assert_v3_refused(zero_net, offer)
+
+    legacy = put_in(@body, path ++ ["tokenAmount"], "0")
+    assert {:error, :invalid_provider_response} = Ramps.discover(intent(), context(legacy))
+  end
+
+  test "v3 accepts a consistent manager residual and enforces the protocol rate cap" do
+    path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+
+    at_cap =
+      @v3_body
+      |> put_in(path ++ ["intent", "managerFee"], "50000000000000000")
+      |> put_in(path ++ ["managerFeeAmount"], "5000000")
+      |> put_in(path ++ ["totalFeeAmount"], "6000000")
+
+    {_, residual} = pop_in(at_cap, path ++ ["managerFeeAmount"])
+    {_, rate_omitted} = pop_in(residual, path ++ ["intent", "managerFee"])
+
+    for request <- [intent(), exact_token_intent()] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+      assert {:ok, [offer]} = Ramps.discover(request, v3_context(at_cap, opts))
+
+      for equivalent <- [residual, rate_omitted] do
+        ctx = v3_context(equivalent, opts)
+        assert {:ok, [^offer]} = Ramps.discover(request, ctx)
+
+        assert {:ok, preview} =
+                 Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+        assert preview.receive["atomic"] == "99000000"
+        assert [%{"money" => %{"atomic" => "6000000"}}] = preview.fees
+      end
+
+      for body <- [at_cap, residual] do
+        assert_v3_refused(
+          put_in(body, path ++ ["intent", "managerFee"], "50000000000000001"),
+          offer,
+          request
+        )
+      end
+
+      assert_v3_refused(put_in(residual, path ++ ["intent", "managerFee"], "0"), offer, request)
+
+      assert_v3_refused(
+        put_in(rate_omitted, path ++ ["totalFeeAmount"], "999999"),
+        offer,
+        request
+      )
+
+      {_, ambiguous} = pop_in(rate_omitted, path ++ ["totalFeeAmount"])
+      assert_v3_refused(ambiguous, offer, request)
+    end
+  end
+
   defp exact_token_intent do
     fiat = intent()
 

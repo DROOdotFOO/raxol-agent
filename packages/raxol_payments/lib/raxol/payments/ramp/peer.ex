@@ -23,6 +23,8 @@ defmodule Raxol.Payments.Ramp.Peer do
   alias Raxol.Payments.{Checkpoint, Ramp}
   alias Raxol.Payments.Ramp.{Coherence, Onramp}
   alias Raxol.Payments.Ramp.Peer.{ABI, Discovery, LiveReads, Maker, OnrampReads}
+  # OrchestratorV4 and RateManagerV1 cap manager fees at 5% in 1e18 units.
+  @max_manager_fee 50_000_000_000_000_000
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @disclosures %{
     "public_state" => ["base_settlement"],
@@ -411,7 +413,8 @@ defmodule Raxol.Payments.Ramp.Peer do
     manager = optional_amount(q, "managerFeeAmount")
     rate = optional_amount(q["intent"], "managerFee")
 
-    with {:ok, manager_fee} <- manager_component(manager, rate, total, protocol_fee),
+    with true <- is_nil(rate) or rate <= @max_manager_fee,
+         {:ok, manager_fee} <- manager_component(manager, rate, total, protocol_fee),
          expected = protocol_fee + manager_fee,
          true <- is_nil(total) or total == expected do
       {:ok, expected}
@@ -419,7 +422,10 @@ defmodule Raxol.Payments.Ramp.Peer do
   end
 
   defp manager_component(nil, 0, _, _), do: {:ok, 0}
-  defp manager_component(nil, nil, total, protocol_fee) when total == protocol_fee, do: {:ok, 0}
+
+  defp manager_component(nil, _, total, protocol_fee)
+       when is_integer(total) and total >= protocol_fee,
+       do: {:ok, total - protocol_fee}
 
   defp manager_component(manager, rate, _, _)
        when is_integer(manager) and (rate != 0 or manager == 0),
@@ -437,7 +443,7 @@ defmodule Raxol.Payments.Ramp.Peer do
   defp quote_values(q, intent, fee) do
     amounts = [q["fiatAmount"], q["tokenAmount"], fee]
 
-    if Enum.all?(amounts, &Ramp.atomic?/1) and
+    if Enum.all?(amounts, &Ramp.atomic?/1) and q["tokenAmount"] != "0" and
          rem(String.to_integer(q["fiatAmount"]), 10_000) == 0 do
       {:ok,
        %{
