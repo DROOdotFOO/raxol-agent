@@ -64,19 +64,15 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
 
   def remember_preview(_, _, _, _), do: :ok
 
-  def validate_preview(context, operation, preview) do
-    if validation_required?(context) do
-      with {:ok, _} <- validated_quote(context, operation, preview), do: :ok
-    else
-      :ok
-    end
+  def validate_preview(context, operation, preview),
+    do: validate_binding(context, operation, digest(preview))
+
+  def validate_binding(context, operation, preview_digest) do
+    with {:ok, _} <- validated_quote(context, operation, preview_digest), do: :ok
   end
 
-  def validation_required?(context),
-    do: context[:peer_quote_required] == true or Map.has_key?(context, :maker_mapping)
-
   def reserve(%{maker_mapping: mapping} = context, operation, preview) do
-    with {:ok, quote} <- validated_quote(context, operation, preview),
+    with {:ok, quote} <- validated_quote(context, operation, digest(preview)),
          :ok <-
            Mapping.insert_onramp(mapping, key(operation), %{
              owner: quote.owner,
@@ -85,20 +81,27 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
            }) do
       bind_approval(context, operation, quote)
     else
+      {:error, :fresh_quote_required} = error -> error
       _ -> {:error, :capability_changed}
     end
   end
 
   def reserve(context, operation, preview), do: validate_preview(context, operation, preview)
 
-  defp validated_quote(%{checkpoint: checkpoint, user: owner}, operation, preview) do
-    with {:ok, %{economics_validated: true} = quote} <-
-           Checkpoint.fetch(checkpoint, quote_key(operation)),
-         true <- quote.preview_digest == digest(preview),
-         true <- LiveReads.same?(quote.owner, owner) do
-      {:ok, quote}
-    else
-      _ -> {:error, :capability_changed}
+  defp validated_quote(%{checkpoint: checkpoint, user: owner}, operation, preview_digest) do
+    case Checkpoint.fetch(checkpoint, quote_key(operation)) do
+      {:ok, %{preview_digest: ^preview_digest} = quote} ->
+        cond do
+          not LiveReads.same?(quote.owner, owner) -> {:error, :capability_changed}
+          quote[:economics_validated] == true -> {:ok, quote}
+          true -> {:error, :fresh_quote_required}
+        end
+
+      :error ->
+        {:error, :fresh_quote_required}
+
+      _ ->
+        {:error, :capability_changed}
     end
   end
 
@@ -131,7 +134,7 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
   def track(context, operation, hashes) do
     :global.trans({{__MODULE__, context.maker_mapping, operation}, self()}, fn ->
       with {:ok, record} <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
-           true <- record[:phase] not in [:pre_dispatch, :expired],
+           true <- record[:phase] not in [:pre_dispatch, :expired, :replacement_required],
            {:ok, mapping} <- Mapping.fetch(context.maker_mapping, key(operation)),
            true <- LiveReads.same?(mapping.owner, context.user),
            true <- map_size(hashes) > 0,

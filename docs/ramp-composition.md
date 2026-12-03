@@ -94,15 +94,21 @@ immediately. For an interrupted built-in handoff, use
 state. When it proves no dispatch was possible, the leg returns to `:ready`.
 Ambiguous failures stay in doubt.
 Peer resume delegates to its existing recovery API without repeating Xochi.
-For onramp, explicit Peer `:status` clears an indexed debit when it proves
-that the widget never started. It returns the leg to `:ready` for the same
-unexpired approval. Expiry before dispatch, including expiry during
-confirmation or before the first child checkpoint, reports
-`:replacement_required`. Obtain
-a fresh preview for the same wallet and planned USDC amount, update
-`peer_context` and `peer_approval`, call `retry_peer/3` with the new operation,
-then separately approve the replacement. Completed sibling legs and the
-previous Peer attempt remain in the composition.
+For onramp, explicit Peer `:status` clears an indexed debit when the checkpoint
+proves that the widget never started. It returns the leg to `:ready` when the
+unexpired approval has validated quote terms and recorded consent. If the
+quote expires or requires fresh terms, the built-in leg moves to
+`:replacement_required` once the child proves that the widget never started.
+
+Obtain a new V3 exact-fiat preview and verify its net USDC. If the amount and
+wallet match the saved plan, update `peer_context` and `peer_approval`, call
+`retry_peer/3` with the new operation, then separately approve the replacement.
+Completed sibling legs and the previous Peer attempt remain in the composition.
+If the net USDC differs, the saved plan cannot accept the replacement. After the
+old onramp leg reaches `:replacement_required`, build a fresh plan with the new
+preview and net USDC, create a composition with a new ID, and obtain fresh
+approval. Check the route amount against the new preview before approving.
+
 If a maker operation proves its deposit was never submitted, a renewed quote
 can retain the same operation. Put the fresh preview in `peer_context`, then
 set `peer_context.action_ref` to `"recover_peer"` and include the new

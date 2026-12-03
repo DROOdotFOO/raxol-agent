@@ -65,15 +65,8 @@ defmodule Raxol.Payments.Ramp.Peer do
   end
 
   @impl true
-  def approve(operation, quote, command, context) do
-    case coordinator(operation, context) do
-      Onramp ->
-        Onramp.approve(operation, quote, command, Map.put(context, :peer_quote_required, true))
-
-      module ->
-        module.approve(operation, quote, command, context)
-    end
-  end
+  def approve(operation, quote, command, context),
+    do: coordinator(operation, context).approve(operation, quote, command, context)
 
   @impl true
   def status(operation, context), do: coordinator(operation, context).status(operation, context)

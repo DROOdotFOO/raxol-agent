@@ -3,7 +3,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
   alias Raxol.Payments.Actions.Payments
   alias Raxol.Payments.Actions.Payments.{DiscoverRamps, PreviewRamp}
   alias Raxol.Payments.{Checkpoint, Ledger, Ramp, SpendingPolicy}
-  alias Raxol.Payments.Ramp.Peer
+  alias Raxol.Payments.Ramp.{Onramp, Peer}
   alias Raxol.Payments.Ramps
   alias Raxol.Payments.TestSupport.PeerReadiness
   @fixture Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
@@ -210,7 +210,19 @@ defmodule Raxol.Payments.Ramp.PeerTest do
       preview = reviewed(token, read_context)
       assert preview.pay["atomic"] == cents
       assert preview.receive["atomic"] == "20006000"
-      assert {:error, :approval_required} = execute(preview, blocked)
+
+      assert {:error, :fresh_quote_required} = execute(preview, blocked)
+
+      direct = reviewed(token, read_context)
+
+      assert {:error, :fresh_quote_required} =
+               Onramp.approve(
+                 direct.operation_id,
+                 direct.quote_id,
+                 %{expected_revision: "0", idempotency_key: direct.quote_id},
+                 Map.put(blocked, :preview, direct)
+               )
+
       refute_received :widget_started
     end
 
@@ -240,7 +252,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
       | on_confirm: fn _, _ -> flunk("historical consent cannot be renewed in place") end
     }
 
-    assert {:error, :approval_required} = execute(saved, blocked)
+    assert {:error, :fresh_quote_required} = execute(saved, blocked)
     refute_received :widget_started
 
     fresh = reviewed(intent(), ctx)
@@ -257,7 +269,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
 
     prepared = %{older | phase: :pre_dispatch, dispatched: false}
     assert :ok = Checkpoint.put(ctx.checkpoint, key, prepared)
-    assert {:error, :approval_required} = execute(fresh, blocked)
+    assert {:error, :fresh_quote_required} = execute(fresh, blocked)
     refute_received :widget_started
   end
 
