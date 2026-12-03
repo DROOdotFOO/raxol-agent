@@ -100,15 +100,25 @@ so a domain allowlist must admit `peer`. The ledger reserves once before initial
 signaling. Session spend uses a rolling time window. Lifetime spend uses all
 restored history for the same agent.
 
+First widget handoff requires a validated V3 exact-fiat preview. The adapter
+checks that the gross signal amount equals the floor of the wire fiat amount
+times 10^18 divided by the quoted conversion rate. Exact-token and historical
+quotes remain available for inspection. The payable fiat for exact-token quotes
+cannot be bound before the widget starts.
+
+`Ramps.run/3` and `Ramps.status/2` can return `{:error, :fresh_quote_required}`
+for an inspection-only preview or a historical approval that never dispatched.
+Obtain a new exact-fiat preview, verify the expected net USDC and the deadline,
+and obtain fresh consent for the new operation. Already-started operations
+continue through status reconciliation.
+
 `Ramps.status/2` releases an indexed debit when the checkpoint proves the
-widget was never called. It returns `{:error, :approval_required}` while the
-same reviewed quote is current. Repeating the exact `Ramps.run/3` approval can
-reuse that consent. On expiry it returns `{:error, :quote_expired}` and closes
-the old approval. Obtain a fresh preview and operation, then request new
-consent. In a composition, use `Composition.retry_peer/3` to replace the leg
-after status reports `:replacement_required`. An uncertain widget call
-requires status reconciliation. Completion keeps the debit and retires its
-release reference.
+widget was never called. For a current, validated pre-dispatch approval it
+returns `{:error, :approval_required}`, and repeating the exact `Ramps.run/3`
+approval can reuse that consent. On expiry it returns `{:error, :quote_expired}`
+and closes the old approval. Obtain a fresh preview and consent. An uncertain
+widget call requires status reconciliation. Completion keeps the debit and
+retires its release reference.
 
 ### Durable Peer spending limits
 

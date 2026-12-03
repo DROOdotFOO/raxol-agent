@@ -351,7 +351,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       {plan, context} = setup_plan("onramp")
       clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
       ledger = start_supervised!({Ledger, []})
-      peer = peer_fixture(clock, ledger, self())
+      peer = peer_fixture(clock, ledger, self(), context.checkpoint)
       first = fresh_peer_preview(peer)
       plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
       context = Map.delete(context, :peer_api)
@@ -388,6 +388,65 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     end
   end
 
+  for offset <- [0, 1] do
+    test "an inspection-only Peer leg with net offset #{offset} requires a fresh exact-fiat approval" do
+      {plan, context} = setup_plan("onramp")
+      context = Map.delete(context, :peer_api)
+      clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
+      ledger = start_supervised!({Ledger, []})
+
+      token = peer_fixture(clock, ledger, self(), context.checkpoint, unquote(offset))
+      inspected = fresh_peer_preview(token)
+
+      plan = %{
+        plan
+        | peer_operation: inspected.operation_id,
+          peer_atomic: inspected.receive["atomic"]
+      }
+
+      initial = reviewed_peer(context, token, inspected, "inspection")
+      assert {:ok, _} = Composition.create("c", plan, initial)
+
+      assert {:ok, %{peer: %{state: :replacement_required}}} =
+               Composition.advance("c", :peer, :approve, initial)
+
+      assert {:error, :fresh_quote_required} = Ramps.status(inspected.operation_id, token)
+      refute_received :peer_consent
+      refute_received {:widget, _}
+      assert Decimal.equal?(Ledger.get_totals(ledger, token.agent_id, token.policy).lifetime, 0)
+
+      fiat = peer_fixture(clock, ledger, self(), context.checkpoint)
+      fresh = fresh_peer_preview(fiat)
+      next = reviewed_peer(context, fiat, fresh, "fresh")
+      approve_replacement(unquote(offset), plan, fresh, next)
+      assert_received :peer_consent
+      assert_received {:widget, :intent_signaling}
+      refute_received {:widget, _}
+      assert Decimal.equal?(Ledger.get_totals(ledger, fiat.agent_id, fiat.policy).lifetime, 100)
+    end
+  end
+
+  defp approve_replacement(0, _plan, fresh, context) do
+    assert {:ok, %{peer: %{state: :ready}, peer_history: [%{state: :replacement_required}]}} =
+             Composition.retry_peer("c", fresh.operation_id, context)
+
+    assert {:ok, %{peer: %{state: :in_doubt}}} =
+             Composition.advance("c", :peer, :approve, context)
+  end
+
+  defp approve_replacement(1, plan, fresh, context) do
+    assert {:error, :reconcile_required} =
+             Composition.retry_peer("c", fresh.operation_id, context)
+
+    assert {:ok, %{peer: %{state: :replacement_required}}} = Composition.status("c", context)
+
+    restarted = %{plan | peer_operation: fresh.operation_id, peer_atomic: fresh.receive["atomic"]}
+    assert {:ok, %{peer: %{state: :ready}}} = Composition.create("fresh", restarted, context)
+
+    assert {:ok, %{peer: %{state: :in_doubt}}} =
+             Composition.advance("fresh", :peer, :approve, context)
+  end
+
   defp expire_unstarted(context, clock, :before_confirmation) do
     Agent.update(clock, &DateTime.add(&1, 61))
     Composition.advance("c", :peer, :status, context)
@@ -418,7 +477,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
     ledger = start_supervised!({Ledger, []})
     other = start_supervised!(Supervisor.child_spec({Ledger, []}, id: :replacement_ledger))
-    peer = peer_fixture(clock, ledger, self())
+    peer = peer_fixture(clock, ledger, self(), context.checkpoint)
     preview = fresh_peer_preview(peer)
     plan = %{plan | peer_operation: preview.operation_id, peer_atomic: preview.receive["atomic"]}
     c = reviewed_peer(Map.delete(context, :peer_api), peer, preview, "first")
@@ -497,58 +556,73 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
   defp restore_env(key, {:ok, original}), do: Application.put_env(:raxol_payments, key, original)
   defp restore_env(key, :error), do: Application.delete_env(:raxol_payments, key)
 
-  test "an expired undispatched Peer debit is released before a fresh leg can be approved" do
-    {plan, context} = setup_plan("onramp")
-    {_, table} = context.checkpoint
-    store = {InterruptedCheckpoint, table}
-    clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
-    ledger = start_supervised!({Ledger, []})
-    owner = self()
-    peer = peer_fixture(clock, ledger, owner)
-    first = fresh_peer_preview(peer)
-    plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
-    context = context |> Map.delete(:peer_api) |> Map.put(:checkpoint, store)
-    initial = reviewed_peer(context, peer, first, "first")
-    assert {:ok, _} = Composition.create("c", plan, initial)
+  for reason <- [:expiry, :historical_consent] do
+    test "an undispatched Peer debit is released on #{reason} before a fresh leg can be approved" do
+      {plan, context} = setup_plan("onramp")
+      {_, table} = context.checkpoint
+      store = {InterruptedCheckpoint, table}
+      clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
+      ledger = start_supervised!({Ledger, []})
+      owner = self()
+      peer = peer_fixture(clock, ledger, owner, store)
+      first = fresh_peer_preview(peer)
+      plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
+      context = context |> Map.delete(:peer_api) |> Map.put(:checkpoint, store)
+      initial = reviewed_peer(context, peer, first, "first")
+      assert {:ok, _} = Composition.create("c", plan, initial)
 
-    {pid, ref} =
-      spawn_monitor(fn ->
-        Process.put(:interrupt_onramp, true)
-        Composition.advance("c", :peer, :approve, initial)
-      end)
+      {pid, ref} =
+        spawn_monitor(fn ->
+          Process.put(:interrupt_onramp, true)
+          Composition.advance("c", :peer, :approve, initial)
+        end)
 
-    assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
-    assert_received :peer_consent
-    refute_received {:widget, _}
-    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}
+      assert_received :peer_consent
+      refute_received {:widget, _}
+      assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
 
+      expected = retire_undispatched_quote(unquote(reason), clock, store, first.operation_id)
+
+      assert {:ok, %{peer: %{state: :replacement_required}}} =
+               Composition.advance("c", :peer, :status, initial)
+
+      assert {:error, ^expected} = Ramps.status(first.operation_id, peer)
+
+      assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 0)
+      assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, initial)
+
+      fresh = fresh_peer_preview(peer)
+      next = reviewed_peer(context, peer, fresh, "fresh")
+      wrong = put_in(next.peer_context.agent_id, "other")
+
+      assert {:error, :reconcile_required} =
+               Composition.retry_peer("c", fresh.operation_id, wrong)
+
+      assert {:ok, %{peer: %{state: :ready}, peer_history: [%{state: :replacement_required}]}} =
+               Composition.retry_peer("c", fresh.operation_id, next)
+
+      refute_received :peer_consent
+      assert {:ok, %{peer: %{state: :in_doubt}}} = Composition.advance("c", :peer, :approve, next)
+      assert_received :peer_consent
+      assert_received {:widget, :intent_signaling}
+      assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
+
+      assert {:error, :reconcile_required} =
+               Composition.retry_peer("c", first.operation_id, initial)
+    end
+  end
+
+  defp retire_undispatched_quote(:expiry, clock, _store, _operation) do
     Agent.update(clock, &DateTime.add(&1, 61))
+    :quote_expired
+  end
 
-    assert {:ok, %{peer: %{state: :replacement_required}}} =
-             Composition.advance("c", :peer, :status, initial)
-
-    assert {:error, :quote_expired} =
-             Ramps.status(first.operation_id, Map.put(peer, :checkpoint, store))
-
-    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 0)
-    assert {:error, :leg_not_ready} = Composition.advance("c", :peer, :approve, initial)
-
-    fresh = fresh_peer_preview(peer)
-    next = reviewed_peer(context, peer, fresh, "fresh")
-    wrong = put_in(next.peer_context.agent_id, "other")
-    assert {:error, :reconcile_required} = Composition.retry_peer("c", fresh.operation_id, wrong)
-
-    assert {:ok, %{peer: %{state: :ready}, peer_history: [%{state: :replacement_required}]}} =
-             Composition.retry_peer("c", fresh.operation_id, next)
-
-    refute_received :peer_consent
-    assert {:ok, %{peer: %{state: :in_doubt}}} = Composition.advance("c", :peer, :approve, next)
-    assert_received :peer_consent
-    assert_received {:widget, :intent_signaling}
-    assert Decimal.equal?(Ledger.get_totals(ledger, peer.agent_id, peer.policy).lifetime, 100)
-
-    assert {:error, :reconcile_required} =
-             Composition.retry_peer("c", first.operation_id, initial)
+  defp retire_undispatched_quote(:historical_consent, _clock, store, operation) do
+    key = "peer_onramp:" <> operation
+    assert {:ok, record} = Checkpoint.fetch(store, key)
+    assert :ok = Checkpoint.put(store, key, Map.delete(record, :validated_consent))
+    :fresh_quote_required
   end
 
   test "built-in route releases an interrupted pre-submit debit against its original ledger" do
@@ -1329,9 +1403,10 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     preview
   end
 
-  defp peer_fixture(clock, ledger, owner) do
-    fixture = Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
+  defp peer_fixture(clock, ledger, owner, checkpoint, token_offset \\ nil) do
+    fixture = Path.expand("../../../fixtures/ramp/peer_quote_v3.json", __DIR__)
     body = fixture |> File.read!() |> Jason.decode!()
+    {body, net} = quote_for_side(body, token_offset)
     orchestrator = body["responseObject"]["orchestratorAddress"]
     fiat = %{"kind" => "fiat", "currency" => "USD", "decimals" => 2}
 
@@ -1350,7 +1425,11 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       recipient: @recipient,
       fiat: fiat,
       crypto: crypto,
-      exact: %{"side" => "fiat", "money" => %{"asset" => fiat, "atomic" => "10000"}}
+      exact:
+        if(net,
+          do: %{"side" => "crypto", "money" => %{"asset" => crypto, "atomic" => net}},
+          else: %{"side" => "fiat", "money" => %{"asset" => fiat, "atomic" => "10000"}}
+        )
     }
 
     %{
@@ -1361,7 +1440,8 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       user: @recipient,
       orchestrator: orchestrator,
       interaction_ready: true,
-      ready_rails: ["wise"],
+      ready_rails: ["revolut"],
+      checkpoint: checkpoint,
       now: fn -> Agent.get(clock, & &1) end,
       on_confirm: fn _, _ ->
         send(owner, :peer_consent)
@@ -1373,6 +1453,21 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       end,
       req_options: [plug: fn conn -> peer_quote(conn, clock, body) end]
     }
+  end
+
+  defp quote_for_side(body, nil), do: {body, nil}
+
+  defp quote_for_side(body, offset) do
+    net = Integer.to_string(99_000_000 + offset)
+    gross = Integer.to_string(100_000_000 + offset)
+    path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+
+    updated =
+      body
+      |> put_in(path ++ ["tokenAmount"], net)
+      |> put_in(path ++ ["intent", "amount"], gross)
+
+    {updated, net}
   end
 
   defp peer_quote(conn, clock, body) do

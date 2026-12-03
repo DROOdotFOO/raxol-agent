@@ -35,7 +35,7 @@ defmodule Raxol.Payments.Ramp.Composition do
     end)
   end
 
-  @doc "Replace a failed, refunded, or proven undispatched expired Peer leg."
+  @doc "Replace a failed, refunded, or proven undispatched Peer leg that requires a fresh quote."
   def retry_peer(id, operation, context) do
     lock(id, context, fn ->
       with {:ok, record} <- Checkpoint.fetch(context.checkpoint, key(id)),
@@ -71,7 +71,10 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp replaceable_peer?(%{peer: %{state: :replacement_required}} = record, context) do
     checkpointed?(:peer, context) and record.peer[:checkpointed_child] == true and
-      Onramp.status(record.peer.operation, peer_context(context)) == {:error, :quote_expired}
+      Onramp.status(record.peer.operation, peer_context(context)) in [
+        {:error, :quote_expired},
+        {:error, :fresh_quote_required}
+      ]
   end
 
   defp replaceable_peer?(record, _context) do
@@ -88,6 +91,7 @@ defmodule Raxol.Payments.Ramp.Composition do
          expires when is_binary(expires) <- preview.expires_at,
          {:ok, expiry, 0} <- DateTime.from_iso8601(expires),
          :gt <- DateTime.compare(expiry, now),
+         :ok <- OnrampReads.validate_preview(peer_context(context), operation, preview),
          :error <- Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> operation),
          :error <- Checkpoint.fetch(context.checkpoint, "peer_maker:" <> operation) do
       true
@@ -341,7 +345,7 @@ defmodule Raxol.Payments.Ramp.Composition do
 
   defp onramp_status_needed?(record, context) do
     case Checkpoint.fetch(context.checkpoint, "peer_onramp:" <> record.peer.operation) do
-      {:ok, %{phase: phase}} -> phase in [:pre_dispatch, :expired]
+      {:ok, %{phase: phase}} -> phase in [:pre_dispatch, :expired, :replacement_required]
       :error -> expired_peer_review?(record, context)
       _ -> false
     end
@@ -491,8 +495,9 @@ defmodule Raxol.Payments.Ramp.Composition do
   defp apply_result(
          %{peer: %{checkpointed_child: true}} = record,
          :peer,
-         {:error, :quote_expired}
-       ),
+         {:error, reason}
+       )
+       when reason in [:quote_expired, :fresh_quote_required],
        do: put_in(record.peer.state, :replacement_required)
 
   defp apply_result(record, :peer, {:requires_user, action, snapshot}) do

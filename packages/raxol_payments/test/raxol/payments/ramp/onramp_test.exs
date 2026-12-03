@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
   alias Raxol.Payments.{Checkpoint, Ledger, SpendingPolicy}
   alias Raxol.Payments.Ramp
   alias Raxol.Payments.Ramp.Onramp
+  alias Raxol.Payments.Ramp.Peer.OnrampReads
   alias Raxol.Payments.Ramps
 
   defmodule MemoryReader do
@@ -44,10 +45,25 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
       policy: SpendingPolicy.unrestricted(),
       preview: %{preview | leg_order: ["peer"], expires_at: "2099-01-01T00:00:00Z"},
       now: fn -> ~U[2026-11-16 12:00:00Z] end,
+      user: "0x0000000000000000000000000000000000000001",
       onramp_reader: {MemoryReader, :signaled},
       on_confirm: fn _, _ -> :approve end,
       widget: fn _, _, _ -> :ready end
     }
+    |> with_validated_quote()
+  end
+
+  defp with_validated_quote(context) do
+    preview = context.preview
+
+    :ok =
+      Checkpoint.put(context.checkpoint, "peer_onramp_quote:" <> preview.operation_id, %{
+        preview_digest: OnrampReads.digest(preview),
+        owner: context.user,
+        economics_validated: true
+      })
+
+    context
   end
 
   defp command(revision \\ "0"),
@@ -154,7 +170,12 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     }
 
     assert {:error, :session_conflict} =
-             Onramp.approve("op_other", changed.preview.quote_id, command(), changed)
+             Onramp.approve(
+               "op_other",
+               changed.preview.quote_id,
+               command(),
+               with_validated_quote(changed)
+             )
   end
 
   test "expiry during confirmation releases the undispatched reservation" do
@@ -173,6 +194,7 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
         end,
         widget: fn _, _, _ -> flunk("expired quote must not dispatch") end
       })
+      |> with_validated_quote()
 
     assert {:error, :quote_expired} =
              Onramp.approve(preview.operation_id, preview.quote_id, command(), c)
@@ -206,7 +228,7 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
       c = context()
       c = %{c | policy: Map.put(c.policy, cap, amount)}
       assert {:requires_user, _, _} = Onramp.approve(op, quote, command(), c)
-      other = %{c | preview: %{c.preview | operation_id: "op_other"}}
+      other = with_validated_quote(%{c | preview: %{c.preview | operation_id: "op_other"}})
       next = %{command() | idempotency_key: "second_operation"}
       assert {:error, :approval_required} = Onramp.approve("op_other", quote, next, other)
       assert Decimal.equal?(Ledger.get_totals(c.ledger, c.agent_id, c.policy).lifetime, amount)
@@ -421,7 +443,7 @@ defmodule Raxol.Payments.Ramp.OnrampTest do
     assert {:error, :session_conflict, ^latest} =
              Onramp.approve(op, c.preview.quote_id, %{command() | idempotency_key: "changed"}, c)
 
-    other = %{c | preview: %{c.preview | operation_id: "op_other"}}
+    other = with_validated_quote(%{c | preview: %{c.preview | operation_id: "op_other"}})
 
     assert {:error, :session_conflict} =
              Onramp.approve("op_other", c.preview.quote_id, command(), other)

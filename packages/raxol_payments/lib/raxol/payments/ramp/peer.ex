@@ -25,6 +25,7 @@ defmodule Raxol.Payments.Ramp.Peer do
   alias Raxol.Payments.{Checkpoint, Ramp}
   alias Raxol.Payments.Ramp.{Coherence, Onramp}
   alias Raxol.Payments.Ramp.Peer.{ABI, Discovery, LiveReads, Maker, OnrampReads}
+  @rate_scale 1_000_000_000_000_000_000
   # OrchestratorV4 and RateManagerV1 cap manager fees at 5% in 1e18 units.
   @max_manager_fee 50_000_000_000_000_000
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
@@ -324,6 +325,7 @@ defmodule Raxol.Payments.Ramp.Peer do
          {:ok, values} <- quote_values(q, intent, fee),
          terms = OnrampReads.quote_terms(q, method_hash, intent.fiat["currency"]),
          true <- usable_quote_terms?(terms, q, legacy?),
+         {:ok, terms} <- economic_terms(terms, q, intent.exact["side"], legacy?),
          {:ok, offer} <- offer_message(rail, values, terms, data, intent, now) do
       {offer, values, terms}
     else
@@ -343,6 +345,20 @@ defmodule Raxol.Payments.Ramp.Peer do
   end
 
   defp usable_quote_terms?(nil, _, false), do: false
+
+  # Historical envelopes retain read-only compatibility.
+  defp economic_terms(terms, _, _, true), do: {:ok, terms}
+
+  defp economic_terms(terms, quote, "fiat", false) do
+    fiat = LiveReads.uint!(quote["fiatAmount"])
+
+    if terms.signal_amount == div(fiat * @rate_scale, terms.conversion_rate),
+      do: {:ok, Map.put(terms, :economics_validated, true)},
+      else: :error
+  end
+
+  # Exact-token payable fiat cannot be independently checked before signaling.
+  defp economic_terms(terms, _, "crypto", false), do: {:ok, terms}
 
   # SDK 0.17.0 compares trimmed, lowercase names and the registered method hash.
   defp canonical_method(value) when is_binary(value),

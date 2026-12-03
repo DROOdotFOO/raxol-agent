@@ -7,9 +7,10 @@ defmodule Raxol.Payments.Ramp.Onramp do
   returns `:ready`, `:held`, `:released`, `:pending` or `:setup_required`.
   It must authenticate the user and bind the operation to the approved preview.
   `:interaction_ready` must attest the desktop extension or Peer app is ready.
-  No provider payload is accepted here. Public action references are correlation
-  identifiers, never bearer capabilities. Callers must scope checkpoint stores
-  to the authenticated principal. Stores must survive the calling process.
+  No provider payload is accepted here. First dispatch requires a validated
+  preview saved by the built-in Peer adapter. Use the same durable checkpoint
+  store for preview, approval and recovery, scoped to the authenticated
+  principal. Public action references identify operations without granting access.
 
   Every stage is checkpointed before dispatch. An interrupted dispatch is never
   retried; recovery belongs to status reconciliation. Local commands are
@@ -52,27 +53,31 @@ defmodule Raxol.Payments.Ramp.Onramp do
          {:ok, preview} <- reviewed_preview(operation, quote, context),
          {:ok, principal} <- principal(context),
          false <- unexpired?(preview, context) do
-      close_unstarted(preview, principal, context)
+      close_unstarted(preview, principal, :expired, context)
     else
       _ -> {:error, :operation_not_found}
     end
   end
 
-  defp close_unstarted(preview, principal, context) do
+  defp close_unstarted(preview, principal, phase, context) do
     operation = preview.operation_id
 
     with :ok <- Recovery.reserve(context, operation, "onramp"),
          :ok <-
            Checkpoint.put_new(context.checkpoint, key(operation), %{
-             phase: :expired,
+             phase: phase,
              principal: principal
            }) do
-      {:error, :quote_expired}
+      closed_result(phase)
     end
   end
 
-  defp status_record(%{phase: :expired} = record, context) do
-    if owned?(record, context), do: {:error, :quote_expired}, else: {:error, :operation_not_found}
+  defp closed_result(:expired), do: {:error, :quote_expired}
+  defp closed_result(:replacement_required), do: {:error, :fresh_quote_required}
+
+  defp status_record(%{phase: phase} = record, context)
+       when phase in [:expired, :replacement_required] do
+    if owned?(record, context), do: closed_result(phase), else: {:error, :operation_not_found}
   end
 
   defp status_record(record, context) do
@@ -83,7 +88,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
     end
   end
 
-  defp resume_record(%{phase: :expired}, _, _, _), do: {:error, :quote_expired}
+  defp resume_record(%{phase: phase}, _, _, _) when phase in [:expired, :replacement_required],
+    do: closed_result(phase)
 
   defp resume_record(%{phase: :pre_dispatch}, _, _, _), do: {:error, :approval_required}
 
@@ -216,7 +222,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
       else: {:error, :operation_not_found}
   end
 
-  defp replay_owned(%{phase: :expired}, _, _, _), do: {:error, :quote_expired}
+  defp replay_owned(%{phase: phase}, _, _, _) when phase in [:expired, :replacement_required],
+    do: closed_result(phase)
 
   defp replay_owned(record, quote, command, context) do
     cond do
@@ -239,6 +246,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
          true <- command[:expected_revision] == "0" and valid_command?(command),
          {:ok, principal} <- principal(context),
          :ok <- current_review(preview, principal, context),
+         :ok <- executable_review(preview, principal, context),
          {:ok, identity} <- Ledger.peer_identity(context.ledger, context.agent_id),
          :ok <- Recovery.reserve(context, operation, "onramp"),
          claim when claim in [:new, :replayed] <-
@@ -249,13 +257,25 @@ defmodule Raxol.Payments.Ramp.Onramp do
       start_approved(operation, quote, command, preview, principal, identity, context)
     else
       :conflict -> {:error, :session_conflict}
-      {:error, :quote_expired} = error -> error
+      {:error, reason} = error when reason in [:quote_expired, :fresh_quote_required] -> error
       _ -> {:error, :approval_required}
     end
   end
 
   defp current_review(preview, principal, context) do
-    if unexpired?(preview, context), do: :ok, else: close_unstarted(preview, principal, context)
+    if unexpired?(preview, context),
+      do: :ok,
+      else: close_unstarted(preview, principal, :expired, context)
+  end
+
+  defp executable_review(preview, principal, context) do
+    case OnrampReads.validate_preview(context, preview.operation_id, preview) do
+      {:error, :fresh_quote_required} ->
+        close_unstarted(preview, principal, :replacement_required, context)
+
+      result ->
+        result
+    end
   end
 
   defp start_approved(operation, quote, command, preview, principal, identity, context) do
@@ -267,6 +287,7 @@ defmodule Raxol.Payments.Ramp.Onramp do
       preview_digest: OnrampReads.digest(preview),
       quote_expires_at: preview.expires_at,
       phase: :pre_dispatch,
+      validated_consent: true,
       action_ref: "action_" <> Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false),
       stage: 0,
       dispatched: false,
@@ -281,7 +302,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
   defp retry_initial(record, context) do
     operation = record.snapshot.operation_id
 
-    with {:ok, _} <- principal(context),
+    with true <- validated_consent?(record, context),
+         {:ok, _} <- principal(context),
          {:ok, preview} <- valid_preview(operation, record.quote_id, context),
          true <- OnrampReads.digest(preview) == record.preview_digest do
       reserve_dispatch(record, preview, context)
@@ -293,13 +315,26 @@ defmodule Raxol.Payments.Ramp.Onramp do
   defp pre_dispatch_status(record, context) do
     with true <- owned?(record, context),
          :ok <- release_pre_dispatch(record, context) do
-      if expired?(record, context),
-        do: expire(record, context),
-        else: {:error, :approval_required}
+      cond do
+        expired?(record, context) ->
+          close_pre_dispatch(record, :expired, context)
+
+        validated_consent?(record, context) ->
+          {:error, :approval_required}
+
+        true ->
+          close_pre_dispatch(record, :replacement_required, context)
+      end
     else
       false -> {:error, :operation_not_found}
       error -> error
     end
+  end
+
+  defp validated_consent?(record, context) do
+    record[:validated_consent] == true and
+      OnrampReads.validate_binding(context, record.snapshot.operation_id, record.preview_digest) ==
+        :ok
   end
 
   defp expired?(%{quote_expires_at: expiry}, context),
@@ -313,8 +348,8 @@ defmodule Raxol.Payments.Ramp.Onramp do
 
   defp expired?(_, _), do: false
 
-  defp expire(record, context) do
-    with :ok <- save(%{record | phase: :expired}, context), do: {:error, :quote_expired}
+  defp close_pre_dispatch(record, phase, context) do
+    with :ok <- save(%{record | phase: phase}, context), do: closed_result(phase)
   end
 
   defp release_pre_dispatch(record, context) do
@@ -353,7 +388,11 @@ defmodule Raxol.Payments.Ramp.Onramp do
       end
     else
       false ->
-        with :ok <- release_pre_dispatch(record, context), do: expire(record, context)
+        with :ok <- release_pre_dispatch(record, context),
+             do: close_pre_dispatch(record, :expired, context)
+
+      {:error, :fresh_quote_required} ->
+        pre_dispatch_status(record, context)
 
       error ->
         error
