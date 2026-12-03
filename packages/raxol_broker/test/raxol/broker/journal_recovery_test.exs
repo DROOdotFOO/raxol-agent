@@ -280,6 +280,54 @@ defmodule Raxol.Broker.JournalRecoveryTest do
   end
 
   describe "lifecycle" do
+    test "a busy joined Writer refuses admission before recovery", %{opts: opts, path: path} do
+      {base, session} = Journal.location(path)
+      {:ok, handle} = FileStore.open(session, base_dir: base, chain: true)
+      writer = handle.writer
+      test_pid = self()
+      gate = make_ref()
+
+      blocked =
+        Task.async(fn ->
+          :sys.replace_state(
+            writer,
+            fn state ->
+              send(test_pid, {gate, :busy})
+              receive do: ({^gate, :release} -> state)
+            end,
+            :infinity
+          )
+        end)
+
+      try do
+        assert_receive {^gate, :busy}, 5_000
+
+        starter =
+          Task.async(fn ->
+            Process.flag(:trap_exit, true)
+            Journal.start_link(opts)
+          end)
+
+        assert Task.yield(starter, 5_500) ==
+                 {:ok, {:error, {:journal_open_failed, :writer_report_protection_unconfirmed}}}
+
+        assert {:messages, messages} = Process.info(writer, :messages)
+        refute Enum.any?(messages, &match?({:"$gen_call", _, _}, &1))
+      after
+        send(writer, {gate, :release})
+      end
+
+      Task.await(blocked)
+      assert Process.alive?(writer)
+      assert writer!(path) == writer
+      assert records(path) == []
+
+      assert {{:dictionary, Raxol.Broker.JournalReports}, :undefined} =
+               :erlang.process_info(writer, {:dictionary, Raxol.Broker.JournalReports})
+
+      assert :ok = FileStore.close(handle)
+    end
+
     for mode <- [:owned, :joined] do
       test "a #{mode} Broker Writer's failed append is redacted without changing other reports",
            context do

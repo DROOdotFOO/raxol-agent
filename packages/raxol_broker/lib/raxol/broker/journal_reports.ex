@@ -6,6 +6,7 @@ defmodule Raxol.Broker.JournalReports do
   alias Raxol.Broker.{Journal, Redact}
 
   @filter __MODULE__
+  @admission_timeout 5_000
   @own_fields [:pid, :registered_name, :initial_call, :message_queue_len]
 
   def install! do
@@ -18,29 +19,43 @@ defmodule Raxol.Broker.JournalReports do
   def open_store(session, opts) do
     Process.put(@filter, :opening_writer)
 
-    with {:ok, handle} <- FileStore.open(session, opts) do
-      mark_writer(handle.writer)
+    with {:ok, handle} <- FileStore.open(session, opts),
+         :ok <- mark_writer(handle.writer) do
       {:ok, handle}
     end
   after
     Process.delete(@filter)
   end
 
+  # Broker recovery, verify and status use FileStore's local-PID flush.
+  # A global registration can resolve outside that supported boundary.
+  defp mark_writer(pid) when node(pid) != node(), do: {:error, :remote_writer_unsupported}
+
   defp mark_writer(pid) do
     # Mark the Writer before the Journal sends it any records, including
     # when FileStore.open/2 joined a Writer started by a different caller.
+    deadline = System.monotonic_time(:millisecond) + @admission_timeout
+
     :sys.replace_state(
       pid,
       fn state ->
+        # A timed-out system call can still be queued in a busy Writer.
+        true = System.monotonic_time(:millisecond) < deadline
+
+        # Confirm the installed filter from the process that will emit reports.
+        {@filter, {filter, nil}} =
+          :logger.get_primary_config().filters |> List.keyfind(@filter, 0)
+
+        true = filter == (&__MODULE__.filter/2)
         Process.put(@filter, :writer)
         state
       end,
-      :infinity
+      @admission_timeout
     )
+
+    :ok
   catch
-    # Journal handles the Writer exit through its link, including when
-    # linking to a joined Writer that exited before admission completed.
-    :exit, _reason -> :ok
+    _, _reason -> {:error, :writer_report_protection_unconfirmed}
   end
 
   @doc false

@@ -133,6 +133,8 @@ defmodule Raxol.Broker.Journal do
   the UTC `DateTime` stamped on records (default `DateTime.utc_now/0`), and
   `:write_deadline`, the milliseconds each Writer call may take before the
   journal kills the Writer and stops (default 60_000, see "Writes and recovery").
+  A shared Writer must run on the Journal's BEAM node. The locked FileStore
+  requires a local Writer for the flush used by recovery and verification.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
