@@ -73,7 +73,8 @@ The initial adapter supports direct USD/Base USDC onramps. It queries Peer's
 public Curator v3 best-by-platform API for each discovery and preview. Offers
 apply to the exact requested amount; preview requotes and rejects changed prices,
 fees, rails or requirements. HTTP Date must be within 30 seconds, Age must be
-zero/absent, and quote expiry must be within five minutes. Missing/malformed/stale
+zero/absent, and quote expiry must be within five minutes. Offers and previews
+express that same expiry instant in UTC. Missing/malformed/stale
 responses fail closed, and no raw response or provider error reaches action
 results. Fractional fiat cents are rejected without rounding.
 

@@ -8,7 +8,8 @@ defmodule Raxol.Payments.Ramp.Peer do
   `:now` may supply a deterministic clock. No raw payload is returned or logged.
 
   HTTP Date must be within 30 seconds, Age must be absent/zero, and expiry
-  must be future and at most five minutes away.
+  must be future and at most five minutes away. Explicit ISO 8601 offsets are
+  normalized to UTC before exposing the quote deadline.
 
   Direct USD/Base USDC ramps without region constraints are supported.
   Onramp execution delegates to `Onramp`, offramp execution to `Peer.Maker`.
@@ -224,10 +225,9 @@ defmodule Raxol.Payments.Ramp.Peer do
          {:ok, body} <- decode_body(response.body),
          %{"success" => true, "responseObject" => data} <- body,
          true <- valid_corridor?(data, intent, context),
-         {:ok, expiry, 0} <- DateTime.from_iso8601(data["quoteExpiresAt"]),
-         true <- DateTime.compare(expiry, now) == :gt,
-         true <- DateTime.diff(expiry, now) <= 300,
+         {:ok, deadline} <- quote_deadline(data["quoteExpiresAt"], now),
          platforms when is_list(platforms) and length(platforms) <= 128 <- data["platformQuotes"] do
+      data = Map.put(data, "quoteExpiresAt", deadline)
       entries = Enum.map(platforms, &normalize_platform(&1, data, intent, now, context))
 
       collect_offers(Enum.reject(entries, &is_nil/1))
@@ -235,6 +235,17 @@ defmodule Raxol.Payments.Ramp.Peer do
       _ -> {:error, :invalid_provider_response}
     end
   end
+
+  defp quote_deadline(value, now) when is_binary(value) do
+    with {:ok, expiry, _offset} <- DateTime.from_iso8601(value),
+         :gt <- DateTime.compare(expiry, now),
+         limit = DateTime.add(now, 300, :second),
+         true <- DateTime.compare(expiry, limit) != :gt do
+      {:ok, DateTime.to_iso8601(expiry)}
+    end
+  end
+
+  defp quote_deadline(_, _), do: :error
 
   defp collect_offers(entries) do
     with false <- :error in entries,

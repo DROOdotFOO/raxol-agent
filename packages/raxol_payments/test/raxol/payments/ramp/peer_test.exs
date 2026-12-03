@@ -2,7 +2,7 @@ defmodule Raxol.Payments.Ramp.PeerTest do
   use ExUnit.Case, async: true
   alias Raxol.Payments.Actions.Payments
   alias Raxol.Payments.Actions.Payments.{DiscoverRamps, PreviewRamp}
-  alias Raxol.Payments.{Checkpoint, Ramp}
+  alias Raxol.Payments.{Checkpoint, Ledger, Ramp, SpendingPolicy}
   alias Raxol.Payments.Ramp.Peer
   alias Raxol.Payments.Ramps
   alias Raxol.Payments.TestSupport.PeerReadiness
@@ -366,6 +366,80 @@ defmodule Raxol.Payments.Ramp.PeerTest do
         orchestrator: Peer.ABI.address("orchestratorV4")
     }
     |> Map.put(:checkpoint, Checkpoint.ETS.new())
+  end
+
+  test "v3 expiry uses the exact UTC instant through requote and approval" do
+    path = ["responseObject", "quoteExpiresAt"]
+    offset = put_in(@v3_body, path, "2026-11-16T13:01:00.125+01:00")
+    equivalent = put_in(@v3_body, path, "2026-11-16T07:01:00.125-05:00")
+    canonical = "2026-11-16T12:01:00.125Z"
+    ledger = start_supervised!(Ledger)
+
+    for request <- [intent(), exact_token_intent()] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+      assert {:ok, [offer]} = Ramps.discover(request, v3_context(offset, opts))
+      assert offer.availability["valid_until"] == canonical
+
+      ctx = v3_context(equivalent, opts)
+      assert {:ok, [^offer]} = Ramps.discover(request, ctx)
+
+      assert {:ok, preview} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+      assert preview.expires_at == canonical
+      assert preview.offer_id == offer.offer_id
+      assert preview.capability_revision == offer.capability_revision
+
+      approval = %{
+        quote_id: preview.quote_id,
+        command: %{expected_revision: "0", idempotency_key: "test_expiry"}
+      }
+
+      at_expiry =
+        Map.merge(ctx, %{
+          preview: preview,
+          now: fn -> ~U[2026-11-16 12:01:00.125Z] end,
+          ledger: ledger,
+          agent_id: :peer_expiry_test,
+          policy: SpendingPolicy.unrestricted(),
+          on_confirm: fn _, _ -> flunk("expired preview cannot prompt") end,
+          widget: fn _, _, _ -> flunk("expired preview cannot dispatch") end
+        })
+
+      assert {:error, :quote_expired} = Ramps.run(preview.operation_id, approval, at_expiry)
+      assert {:error, :quote_expired} = Ramps.run(preview.operation_id, approval, at_expiry)
+
+      assert {:error, :invalid_provider_response} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, at_expiry)
+    end
+  end
+
+  test "v3 expiry requires a future timestamp within the exact five-minute limit" do
+    path = ["responseObject", "quoteExpiresAt"]
+
+    for request <- [intent(), exact_token_intent()] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+      cutoff = put_in(@v3_body, path, "2026-11-16T13:05:00+01:00")
+      assert {:ok, [offer]} = Ramps.discover(request, v3_context(cutoff, opts))
+      assert offer.availability["valid_until"] == "2026-11-16T12:05:00Z"
+
+      for expiry <- [
+            nil,
+            "invalid",
+            "2026-11-16T12:01:00",
+            "2026-11-16T13:00:00+01:00",
+            "2026-11-16T12:05:00.000001Z",
+            "2026-11-16T12:06:00Z"
+          ] do
+        assert_v3_refused(put_in(@v3_body, path, expiry), offer, request)
+      end
+
+      {_, missing} = pop_in(@v3_body, path)
+      assert_v3_refused(missing, offer, request)
+
+      stale = v3_context(cutoff, opts ++ [date: "Mon, 16 Nov 2026 11:59:29 GMT"])
+      assert {:error, :invalid_provider_response} = Ramps.discover(request, stale)
+    end
   end
 
   test "readiness requires an available offer and a successful matching preview" do
