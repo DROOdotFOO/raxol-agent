@@ -815,7 +815,9 @@ defmodule Raxol.Broker.Executor do
 
   defp dispatch({:propose_equity, account, intent}, from, %{account: account} = state) do
     case Policy.normalize(intent, %Context{}) do
-      {:ok, %Intent{provenance: :llm} = intent, context} ->
+      {:ok, %Intent{provenance: provenance} = intent, context}
+      when provenance == :llm or
+             (is_tuple(provenance) and elem(provenance, 0) == :model_turn) ->
         if Review.equity?(intent) and Intent.agent_proposal_id?(intent.id),
           do: awaiting(bind_proposal(state, intent, context), from),
           else: {:reply, {:error, :invalid_proposal}, state}

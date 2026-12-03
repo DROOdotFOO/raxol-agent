@@ -569,6 +569,40 @@ The dashboard reads the processes registered under their default names;
 `config :raxol_broker, Raxol.Broker.Dashboard, executor: ..., journal: ...`
 names others.
 
+## Broker-hosted Agent turns
+
+Use `Raxol.Broker.AgentTurn.run/3` with the Broker read client and executor
+selected by the host. Pass a fresh prompt and a stable logical order ID to
+reuse across retries. The return value is the list of ordinary Agent stream
+events.
+
+```elixir
+events = Raxol.Broker.AgentTurn.run(
+  prompt,
+  %{client: read_client, executor: executor, account_number: account, intent_id: order_id},
+  backend: backend,
+  backend_opts: backend_opts,
+  meter: meter
+)
+```
+
+The hosted turn offers live, catalogued quote, filing, alert and scanner
+reads and the guarded equity proposal below. The frozen Robinhood catalog
+has no dedicated news read. News returned inside a supported external
+result, such as a filing exhibit, inherits that read’s source. A proposal
+after an external read requires Broker review or is denied by policy.
+The quote read exposes validated tickers and numeric last prices. The
+journal records a generated turn ID and ordered read IDs such as
+`get_sec_filing:1`. Repeated successful reads get distinct IDs.
+
+For dashboard metering, start `Raxol.Broker.AgentTurn.Meter` under the host’s
+supervision and supply the same process as `:meter` to the turn and the
+dashboard options. Optional `:rates` maps billed model names to Agent
+`BenchmarkProfile` input and output USD rates per million tokens. The
+dashboard shows in-memory model token totals and estimated cost separately
+from deterministic policy’s zero model cost. Missing token counts or
+prices appear as unknown.
+
 ## Equity proposals from an Agent turn
 
 Opt in to the sensitive proposal Action when the host has an authenticated
