@@ -86,7 +86,7 @@ defmodule Raxol.Broker.Journal do
 
   alias Raxol.Agent.Journal.FileStore
   alias Raxol.Agent.OperatorFile
-  alias Raxol.Broker.{Intent, Policy, Redact}
+  alias Raxol.Broker.{Intent, JournalReports, Policy, Redact}
   alias Raxol.Broker.Journal.{Codec, Groups, Index}
   alias Raxol.Broker.Executor.Review
   alias Raxol.Broker.Policy.Context
@@ -133,9 +133,12 @@ defmodule Raxol.Broker.Journal do
   the UTC `DateTime` stamped on records (default `DateTime.utc_now/0`), and
   `:write_deadline`, the milliseconds each Writer call may take before the
   journal kills the Writer and stops (default 60_000, see "Writes and recovery").
+  A shared Writer must run on the Journal's BEAM node. The locked FileStore
+  requires a local Writer for the flush used by recovery and verification.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts \\ []) do
+    :ok = JournalReports.install!()
     name = Keyword.get(opts, :name, __MODULE__)
     GenServer.start_link(__MODULE__, Keyword.put(opts, :name, name), name: name)
   end
@@ -261,20 +264,62 @@ defmodule Raxol.Broker.Journal do
       title: "raxol broker journal"
     ]
 
-    with {:ok, handle} <- FileStore.open(session, opts) do
+    with {:ok, handle} <- JournalReports.open_store(session, opts) do
       # A joined Writer was started by (and is linked to) another process:
       # link it here too, so its death stops this journal instead of leaving
       # it appending into a dead handle.
       unless handle.owner?, do: Process.link(handle.writer)
+
       {:ok, handle}
     end
   end
 
   @impl GenServer
   def terminate(_reason, state) do
+    # proc_lib reports the pending mailbox separately from GenServer status.
+    Process.flag(:sensitive, true)
     FileStore.close(state.handle)
   catch
     :exit, _ -> :ok
+  end
+
+  @impl GenServer
+  def format_status(status) do
+    Map.new(status, fn
+      {:state, state} ->
+        {:state,
+         %{
+           status: status_reason(state.status),
+           write_deadline: state.write_deadline,
+           open_group_count: map_size(state.open)
+         }}
+
+      {:reason, reason} ->
+        {:reason, status_reason(reason)}
+
+      {:message, message} ->
+        {:message, Redact.shape(message)}
+
+      {:log, _events} ->
+        {:log, []}
+
+      other ->
+        other
+    end)
+  end
+
+  defp status_reason({:journal_writer_down, reason}),
+    do: {:journal_writer_down, reason_tag(reason)}
+
+  defp status_reason({:writer_stalled, ms}) when is_integer(ms), do: {:writer_stalled, ms}
+  defp status_reason({:damaged, offset}) when is_integer(offset), do: {:damaged, offset}
+  defp status_reason(reason), do: reason_tag(reason)
+
+  defp reason_tag(reason) do
+    case Redact.collapse(reason) do
+      {tag, _detail} -> tag
+      tag -> tag
+    end
   end
 
   @doc """
@@ -958,7 +1003,7 @@ defmodule Raxol.Broker.Journal do
 
   @impl GenServer
   def handle_info({:EXIT, writer, reason}, %{handle: %{writer: writer}} = state),
-    do: {:stop, {:journal_writer_down, reason}, state}
+    do: {:stop, {:journal_writer_down, reason_tag(reason)}, state}
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, %{claimant: {pid, ref}} = state) do
     :ets.delete(state.table, :executor_authorization)

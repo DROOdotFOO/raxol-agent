@@ -280,6 +280,122 @@ defmodule Raxol.Broker.JournalRecoveryTest do
   end
 
   describe "lifecycle" do
+    test "a busy joined Writer refuses admission before recovery", %{opts: opts, path: path} do
+      {base, session} = Journal.location(path)
+      {:ok, handle} = FileStore.open(session, base_dir: base, chain: true)
+      writer = handle.writer
+      test_pid = self()
+      gate = make_ref()
+
+      blocked =
+        Task.async(fn ->
+          :sys.replace_state(
+            writer,
+            fn state ->
+              send(test_pid, {gate, :busy})
+              receive do: ({^gate, :release} -> state)
+            end,
+            :infinity
+          )
+        end)
+
+      try do
+        assert_receive {^gate, :busy}, 5_000
+
+        starter =
+          Task.async(fn ->
+            Process.flag(:trap_exit, true)
+            Journal.start_link(opts)
+          end)
+
+        assert Task.yield(starter, 5_500) ==
+                 {:ok, {:error, {:journal_open_failed, :writer_report_protection_unconfirmed}}}
+
+        assert {:messages, messages} = Process.info(writer, :messages)
+        refute Enum.any?(messages, &match?({:"$gen_call", _, _}, &1))
+      after
+        send(writer, {gate, :release})
+      end
+
+      Task.await(blocked)
+      assert Process.alive?(writer)
+      assert writer!(path) == writer
+      assert records(path) == []
+
+      assert {{:dictionary, Raxol.Broker.JournalReports}, :undefined} =
+               :erlang.process_info(writer, {:dictionary, Raxol.Broker.JournalReports})
+
+      assert :ok = FileStore.close(handle)
+    end
+
+    for mode <- [:owned, :joined] do
+      test "a #{mode} Broker Writer's failed append is redacted without changing other reports",
+           context do
+        verify_writer_reports(unquote(mode), context)
+      end
+    end
+
+    test "status and writer failure reports omit the journal's data", %{
+      opts: opts,
+      path: path,
+      name: name
+    } do
+      journal = start!(opts)
+      writer = writer!(path)
+
+      account = "synthetic-account-267"
+      intent_id = "synthetic-intent-267"
+      context_marker = "synthetic-context-267"
+      pending = "synthetic-pending-267"
+      binding = Journal.authorization(account, [])
+      assert :ok = Journal.claim(name, binding)
+      intent = %{limit("2") | id: intent_id}
+      ctx = context(quotes: %{context_marker => d("1")})
+      assert {:ok, id} = Journal.open_group(intent, ctx, name)
+      markers = [account, binding["policy_digest"], intent_id, context_marker, id]
+
+      status = inspect(:sys.get_status(journal), limit: :infinity, printable_limit: :infinity)
+      status_leaks? = String.contains?(status, markers)
+      status_has_deadline? = String.contains?(status, "write_deadline")
+
+      :ok = :sys.log(journal, true)
+      assert :ok = Journal.claim(name, binding)
+
+      # Queue a message from inside the EXIT handler's debug hook. It
+      # survives until proc_lib builds its separate crash report.
+      :ok =
+        :sys.install(
+          journal,
+          {fn
+             _, {:in, {:EXIT, ^writer, :killed}}, _ ->
+               send(self(), {:pending, pending})
+               :done
+
+             state, _, _ ->
+               state
+           end, nil}
+        )
+
+      log = ExUnit.CaptureLog.capture_log(fn -> kill_writer!(path, journal) end)
+      log_leaks? = String.contains?(log, markers)
+      mailbox_leaks? = String.contains?(log, pending)
+
+      stop_report? =
+        String.contains?(log, "journal_writer_down") and
+          String.contains?(log, Atom.to_string(name))
+
+      assert status_has_deadline?
+      assert stop_report?
+      assert {status_leaks?, log_leaks?, mailbox_leaks?} == {false, false, false}
+
+      assert Enum.any?(records(path), &(&1["group_id"] == id and &1["type"] == "intent"))
+      start!(opts)
+      assert Journal.verify(name) == :ok
+
+      assert %{"type" => "close", "group_id" => ^id, "reason" => "crash_before_verdict"} =
+               List.last(records(path))
+    end
+
     test "a stray message is logged by its tag only", %{opts: opts} do
       pid = start!(opts)
 
@@ -404,5 +520,82 @@ defmodule Raxol.Broker.JournalRecoveryTest do
       assert {:error, _} = Journal.open_group(limit("1"), ctx, name)
       assert {:error, _} = Journal.today_notional(@day, name)
     end
+  end
+
+  defp verify_writer_reports(mode, %{name: name, opts: opts, path: path}) do
+    {journal, handle} = start_for_writer_report!(mode, opts, path)
+    journal_ref = Process.monitor(journal)
+    broker_marker = "synthetic-broker-append-267"
+    pending_marker = "synthetic-writer-mailbox-267"
+    unrelated_marker = "synthetic-unrelated-append-267"
+    {:ok, unrelated} = FileStore.open("unrelated", base_dir: Path.dirname(path), chain: true)
+    Process.unlink(unrelated.writer)
+
+    :ok =
+      :sys.install(
+        handle.writer,
+        {fn
+           _, {:in, {:"$gen_call", _, {:append_many, _}}}, _ ->
+             send(self(), {:pending, pending_marker})
+             :done
+
+           state, _, _ ->
+             state
+         end, nil}
+      )
+
+    log =
+      ExUnit.CaptureLog.capture_log(fn ->
+        # A malformed second event raises inside the real Writer callback.
+        # The good first event is still part of the failed append request.
+        assert {:error, {:writer_down, _}} =
+                 FileStore.append_many(handle, [%{"intent" => broker_marker}, :invalid])
+
+        assert_receive {:DOWN, ^journal_ref, :process, ^journal,
+                        {:journal_writer_down, :function_clause}},
+                       5_000
+
+        assert {:error, {:writer_down, _}} =
+                 FileStore.append_many(unrelated, [%{"intent" => unrelated_marker}, :invalid])
+      end)
+
+    broker_report? = String.contains?(log, inspect(handle.writer))
+    failure_report? = String.contains?(log, "function_clause")
+    unrelated_visible? = String.contains?(log, unrelated_marker)
+    broker_leaks? = String.contains?(log, [broker_marker, pending_marker])
+
+    assert {broker_report?, failure_report?, unrelated_visible?, broker_leaks?} ==
+             {true, true, true, false}
+
+    start!(opts)
+    assert Journal.verify(name) == :ok
+    assert records(path) == []
+  end
+
+  defp start_for_writer_report!(:owned, opts, _path) do
+    journal = start!(opts)
+    %{handle: %FileStore{owner?: true} = handle} = :sys.get_state(journal)
+    {journal, handle}
+  end
+
+  defp start_for_writer_report!(:joined, opts, path) do
+    {base, session} = Journal.location(path)
+
+    {:ok, %FileStore{owner?: true, writer: writer}} =
+      FileStore.open(session, base_dir: base, chain: true)
+
+    Process.unlink(writer)
+
+    on_exit(fn ->
+      if Process.alive?(writer), do: GenServer.stop(writer)
+    end)
+
+    start!(opts)
+    stop_supervised!(opts[:name])
+    assert Process.alive?(writer)
+
+    journal = start!(opts)
+    %{handle: %FileStore{owner?: false, writer: ^writer} = handle} = :sys.get_state(journal)
+    {journal, handle}
   end
 end
