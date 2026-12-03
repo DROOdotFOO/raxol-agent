@@ -351,7 +351,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       {plan, context} = setup_plan("onramp")
       clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
       ledger = start_supervised!({Ledger, []})
-      peer = peer_fixture(clock, ledger, self())
+      peer = peer_fixture(clock, ledger, self(), context.checkpoint)
       first = fresh_peer_preview(peer)
       plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
       context = Map.delete(context, :peer_api)
@@ -418,7 +418,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
     ledger = start_supervised!({Ledger, []})
     other = start_supervised!(Supervisor.child_spec({Ledger, []}, id: :replacement_ledger))
-    peer = peer_fixture(clock, ledger, self())
+    peer = peer_fixture(clock, ledger, self(), context.checkpoint)
     preview = fresh_peer_preview(peer)
     plan = %{plan | peer_operation: preview.operation_id, peer_atomic: preview.receive["atomic"]}
     c = reviewed_peer(Map.delete(context, :peer_api), peer, preview, "first")
@@ -504,7 +504,7 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     clock = start_supervised!({Agent, fn -> ~U[2026-11-16 12:00:00Z] end})
     ledger = start_supervised!({Ledger, []})
     owner = self()
-    peer = peer_fixture(clock, ledger, owner)
+    peer = peer_fixture(clock, ledger, owner, store)
     first = fresh_peer_preview(peer)
     plan = %{plan | peer_operation: first.operation_id, peer_atomic: first.receive["atomic"]}
     context = context |> Map.delete(:peer_api) |> Map.put(:checkpoint, store)
@@ -1329,8 +1329,8 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
     preview
   end
 
-  defp peer_fixture(clock, ledger, owner) do
-    fixture = Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
+  defp peer_fixture(clock, ledger, owner, checkpoint) do
+    fixture = Path.expand("../../../fixtures/ramp/peer_quote_v3.json", __DIR__)
     body = fixture |> File.read!() |> Jason.decode!()
     orchestrator = body["responseObject"]["orchestratorAddress"]
     fiat = %{"kind" => "fiat", "currency" => "USD", "decimals" => 2}
@@ -1361,7 +1361,8 @@ defmodule Raxol.Payments.Ramp.CompositionTest do
       user: @recipient,
       orchestrator: orchestrator,
       interaction_ready: true,
-      ready_rails: ["wise"],
+      ready_rails: ["revolut"],
+      checkpoint: checkpoint,
       now: fn -> Agent.get(clock, & &1) end,
       on_confirm: fn _, _ ->
         send(owner, :peer_consent)
