@@ -60,11 +60,9 @@ defmodule Raxol.Payments.LedgerPropertyTest do
   end
 
   defp stop_ledger(pid) do
-    try do
-      GenServer.stop(pid)
-    catch
-      :exit, _ -> :ok
-    end
+    GenServer.stop(pid)
+  catch
+    :exit, _ -> :ok
   end
 
   defp run_sequence(ledger, agent_id, policy, amounts) do

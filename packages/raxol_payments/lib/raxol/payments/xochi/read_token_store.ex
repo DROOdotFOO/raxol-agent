@@ -17,24 +17,30 @@ defmodule Raxol.Payments.Xochi.ReadTokenStore do
           String.t(),
           String.t() | nil,
           term(),
-          integer()
+          integer(),
+          keyword()
         ) :: :ok
-  def put(store, base_url, principal, intent_id, token, now)
+  def put(store, base_url, principal, intent_id, token, now, opts \\ [])
+
+  def put(store, base_url, principal, intent_id, token, now, opts)
       when is_binary(principal) and is_binary(intent_id) and intent_id != "" do
     if ExecuteResponse.read_token?(token) do
-      Checkpoint.put(store, key(base_url, principal, intent_id), %{
+      record = %{
         kind: :xochi_read_token,
         principal: principal,
         intent_id: intent_id,
         secret: Secret.new(token),
         expires_at: now + @token_ttl_seconds
-      })
+      }
+
+      record = if opts[:retain], do: Map.delete(record, :expires_at), else: record
+      Checkpoint.put(store, key(base_url, principal, intent_id), record)
     else
       :ok
     end
   end
 
-  def put(_store, _base_url, _principal, _intent_id, _token, _now), do: :ok
+  def put(_store, _base_url, _principal, _intent_id, _token, _now, _opts), do: :ok
 
   @spec fetch(Checkpoint.store() | nil, String.t(), String.t() | nil, String.t(), integer()) ::
           String.t() | nil

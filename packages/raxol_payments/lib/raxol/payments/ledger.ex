@@ -1,6 +1,6 @@
 defmodule Raxol.Payments.Ledger do
   @moduledoc """
-  ETS-backed spend tracking for agent payment operations.
+  Spend tracking with optional local durable history for agent payment operations.
 
   Tracks all payments made by an agent with timestamps, enabling
   sliding-window session limits and lifetime totals. One Ledger
@@ -25,7 +25,8 @@ defmodule Raxol.Payments.Ledger do
 
   use Raxol.Core.Behaviours.BaseManager
 
-  alias Raxol.Payments.SpendingPolicy
+  alias Raxol.Payments.{Deployment, SpendingPolicy}
+  alias Raxol.Payments.Ledger.Journal
 
   # Reservation tags (intent id -> reserved amount) accumulate on every dispatch
   # and are dropped when the intent reaches a terminal poll. An intent that is
@@ -43,6 +44,45 @@ defmodule Raxol.Payments.Ledger do
           timestamp_ms: integer(),
           metadata: map()
         }
+
+  @doc """
+  Provision a new private ledger directory and return its generated identity.
+
+  Supply authoritative historical debits, as ledger entry maps, before
+  migrating existing accounts. Supply an empty list only for new accounts.
+  Existing directories are never overwritten.
+  """
+  @spec provision(String.t(), [entry()]) :: {:ok, String.t()} | {:error, term()}
+  def provision(path, history), do: Journal.provision(path, history)
+
+  @doc false
+  def identity(server), do: GenServer.call(server, :ledger_identity)
+
+  @doc false
+  def forget_peer_spend(server, agent_id, ref, expected \\ nil),
+    do: GenServer.call(server, {:forget_peer, agent_id, ref, expected})
+
+  @doc false
+  def peer_identity(server, agent_id) do
+    GenServer.call(server, {:peer_identity, agent_id})
+  catch
+    _, _ -> {:error, :ledger_history_unavailable}
+  end
+
+  @doc false
+  def peer_ready?(server, agent_id), do: GenServer.call(server, {:peer_ready, agent_id})
+
+  @doc false
+  def peer_reserved?(server, agent_id, ref),
+    do: GenServer.call(server, {:peer_reserved, agent_id, ref})
+
+  @doc false
+  def try_peer_spend(server, agent_id, amount, policy, metadata, ref, expected \\ nil),
+    do: GenServer.call(server, {:peer_spend, agent_id, amount, policy, metadata, ref, expected})
+
+  @doc false
+  def release_peer_spend(server, agent_id, ref, expected \\ nil),
+    do: GenServer.call(server, {:release_peer, agent_id, ref, expected})
 
   @doc """
   Record a completed payment.
@@ -92,7 +132,25 @@ defmodule Raxol.Payments.Ledger do
         ) ::
           :ok | {:over_limit, atom()}
   def try_spend(server, agent_id, amount, policy, metadata \\ %{}) do
-    GenServer.call(server, {:try_spend, agent_id, amount, policy, metadata})
+    GenServer.call(server, {:try_spend, agent_id, amount, policy, metadata, nil})
+  end
+
+  @doc """
+  Check budget and record a reservation with its existing operation reference.
+  The reference remains available until explicitly released or forgotten.
+  """
+  @spec try_spend_tagged(
+          GenServer.server(),
+          term(),
+          Decimal.t(),
+          SpendingPolicy.t(),
+          map(),
+          String.t()
+        ) ::
+          :ok | {:over_limit, atom()}
+  def try_spend_tagged(server, agent_id, amount, policy, metadata, ref)
+      when is_binary(ref) and ref != "" do
+    GenServer.call(server, {:try_spend, agent_id, amount, policy, metadata, ref})
   end
 
   @doc """
@@ -298,22 +356,47 @@ defmodule Raxol.Payments.Ledger do
     sweep_ms = Keyword.get(opts, :reservation_sweep_ms, @reservation_sweep_ms)
     schedule_sweep(sweep_ms)
 
-    {:ok,
-     %{
-       table: table,
-       subscribers: %{},
-       frozen?: false,
-       reservations: %{},
-       reservation_ttl_ms: Keyword.get(opts, :reservation_ttl_ms, @reservation_ttl_ms),
-       max_reservations: Keyword.get(opts, :max_reservations, @max_reservations),
-       reservation_sweep_ms: sweep_ms
-     }}
+    state = %{
+      table: table,
+      journal: nil,
+      journal_id: nil,
+      identity: Base.url_encode64(:crypto.strong_rand_bytes(32), padding: false),
+      subscribers: %{},
+      frozen?: false,
+      reservations: %{},
+      reservation_ttl_ms: Keyword.get(opts, :reservation_ttl_ms, @reservation_ttl_ms),
+      max_reservations: Keyword.get(opts, :max_reservations, @max_reservations),
+      reservation_sweep_ms: sweep_ms
+    }
+
+    restore(state, Keyword.get(opts, :journal))
   end
+
+  defp restore(state, nil), do: {:ok, state}
+
+  defp restore(state, {path, id}) do
+    # Replay table changes in order before admitting a single request.
+    case Journal.open(path, id, &replay(state.table, &1)) do
+      {:ok, log} -> {:ok, %{state | journal: log, journal_id: id, identity: id}}
+      {:error, reason} -> {:stop, reason}
+    end
+  end
+
+  defp restore(_, _), do: {:stop, :ledger_history_unavailable}
+
+  defp replay(table, {:spend, entry, ref}), do: insert_spend(table, entry, ref)
+
+  defp replay(table, {:release, entry, ref}) do
+    remove_pending(table, entry.agent_id, ref)
+    :ets.insert(table, {entry.agent_id, entry})
+  end
+
+  defp replay(table, {:forget, agent, ref}), do: remove_pending(table, agent, ref)
 
   @impl Raxol.Core.Behaviours.BaseManager
   def handle_manager_cast({:record, agent_id, amount, metadata}, state) do
     entry = build_entry(agent_id, amount, metadata)
-    :ets.insert(state.table, {agent_id, entry})
+    persist(state, {:spend, entry, nil})
     notify_subscribers(state.subscribers, entry)
     {:noreply, state}
   end
@@ -321,7 +404,7 @@ defmodule Raxol.Payments.Ledger do
   def handle_manager_cast({:release, agent_id, amount, metadata}, state) do
     release_meta = Map.put(metadata, :type, :release)
     entry = build_entry(agent_id, Decimal.negate(amount), release_meta)
-    :ets.insert(state.table, {agent_id, entry})
+    persist(state, {:spend, entry, nil})
     notify_subscribers(state.subscribers, entry)
     {:noreply, state}
   end
@@ -349,6 +432,8 @@ defmodule Raxol.Payments.Ledger do
     do: {:noreply, state}
 
   def handle_manager_cast({:forget_reservation, agent_id, intent_id}, state) do
+    persist(state, {:forget, agent_id, intent_id})
+
     {:noreply, %{state | reservations: Map.delete(state.reservations, {agent_id, intent_id})}}
   end
 
@@ -358,15 +443,74 @@ defmodule Raxol.Payments.Ledger do
     {:reply, result, state}
   end
 
+  def handle_manager_call(:ledger_identity, _from, state), do: {:reply, state.identity, state}
+
+  def handle_manager_call({:forget_peer, agent_id, ref, expected}, _from, state) do
+    if peer_continuous?(state, agent_id, expected) do
+      if pending_reservation(state.table, agent_id, ref),
+        do: persist(state, {:forget, agent_id, ref})
+
+      {:reply, :ok, state}
+    else
+      {:reply, {:error, :ledger_history_unavailable}, state}
+    end
+  end
+
+  def handle_manager_call({:peer_identity, agent_id}, _from, state) do
+    result =
+      if peer_continuous?(state, agent_id),
+        do: {:ok, state.identity},
+        else: {:error, :ledger_history_unavailable}
+
+    {:reply, result, state}
+  end
+
+  def handle_manager_call({:peer_ready, agent_id}, _from, state),
+    do: {:reply, peer_continuous?(state, agent_id), state}
+
+  def handle_manager_call({:peer_reserved, agent_id, ref}, _from, state) do
+    present =
+      peer_continuous?(state, agent_id) and pending_reservation(state.table, agent_id, ref) != nil
+
+    {:reply, present, state}
+  end
+
   def handle_manager_call(
-        {:try_spend, agent_id, amount, policy, metadata},
-        _from,
+        {:peer_spend, agent_id, amount, policy, metadata, ref, expected},
+        from,
         state
       ) do
+    cond do
+      not peer_continuous?(state, agent_id, expected) ->
+        {:reply, {:over_limit, :ledger_history_unavailable}, state}
+
+      pending_reservation(state.table, agent_id, ref) != nil ->
+        {:reply, {:over_limit, :reservation_exists}, state}
+
+      true ->
+        handle_manager_call({:try_spend, agent_id, amount, policy, metadata, ref}, from, state)
+    end
+  end
+
+  def handle_manager_call({:release_peer, agent_id, ref, expected}, _from, state) do
+    if peer_continuous?(state, agent_id, expected) do
+      case pending_reservation(state.table, agent_id, ref) do
+        {_, :pending, %{amount: amount, timestamp_ms: at, currency: currency}} ->
+          release_tagged(state, {agent_id, ref}, amount, at, currency)
+
+        nil ->
+          {:reply, :noop, state}
+      end
+    else
+      {:reply, {:error, :ledger_history_unavailable}, state}
+    end
+  end
+
+  def handle_manager_call({:try_spend, agent_id, amount, policy, metadata, ref}, _from, state) do
     case check_budget_or_frozen(state, agent_id, amount, policy) do
       :ok ->
         entry = build_entry(agent_id, amount, metadata)
-        :ets.insert(state.table, {agent_id, entry})
+        persist(state, {:spend, entry, ref})
         notify_subscribers(state.subscribers, entry)
 
         :telemetry.execute(
@@ -398,28 +542,24 @@ defmodule Raxol.Payments.Ledger do
   def handle_manager_call({:release_by_intent, agent_id, intent_id}, _from, state) do
     key = {agent_id, intent_id}
 
-    case Map.fetch(state.reservations, key) do
-      {:ok, {amount, _at}} ->
-        entry =
-          build_entry(agent_id, Decimal.negate(amount), %{
-            type: :release,
-            intent_id: intent_id,
-            reason: :refunded
-          })
+    case pending_reservation(state.table, agent_id, intent_id) do
+      {_, :pending, %{amount: amount, timestamp_ms: at, currency: currency}} ->
+        release_tagged(state, key, amount, at, currency)
 
-        :ets.insert(state.table, {agent_id, entry})
-        notify_subscribers(state.subscribers, entry)
+      nil ->
+        case Map.pop(state.reservations, key) do
+          {nil, _} ->
+            {:reply, :noop, state}
 
-        :telemetry.execute(
-          [:raxol, :payments, :refund_reconciled],
-          %{amount: amount},
-          %{agent_id: agent_id, intent_id: intent_id}
-        )
-
-        {:reply, :released, %{state | reservations: Map.delete(state.reservations, key)}}
-
-      :error ->
-        {:reply, :noop, state}
+          {{amount, _at}, reservations} ->
+            release_tagged(
+              %{state | reservations: reservations},
+              key,
+              amount,
+              System.system_time(:millisecond),
+              "USDC"
+            )
+        end
     end
   end
 
@@ -478,6 +618,10 @@ defmodule Raxol.Payments.Ledger do
   end
 
   @impl true
+  def terminate(_reason, %{journal: nil}), do: :ok
+  def terminate(_reason, %{journal: journal}), do: :disk_log.close(journal)
+
+  @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     {:noreply, %{state | subscribers: Map.delete(state.subscribers, ref)}}
   end
@@ -488,6 +632,73 @@ defmodule Raxol.Payments.Ledger do
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  defp peer_continuous?(state, agent_id, expected),
+    do: expected in [nil, state.identity] and peer_continuous?(state, agent_id)
+
+  defp peer_continuous?(state, agent_id) do
+    if Deployment.production?() do
+      id = Application.get_env(:raxol_payments, :peer_ledger_id)
+      is_binary(id) and id == state.journal_id and stable_agent?(agent_id)
+    else
+      true
+    end
+  end
+
+  defp stable_agent?({:peer_cashout, agent}), do: stable_agent?(agent)
+  defp stable_agent?(agent) when is_binary(agent), do: byte_size(agent) > 0
+  defp stable_agent?(agent), do: is_atom(agent) and agent not in [nil, :unknown, true, false]
+
+  defp persist(state, event) do
+    # Sync the whole logical mutation before updating cached totals or replying.
+    # An I/O error terminates the ledger, and recovery must restore the journal.
+    Journal.append!(state.journal, event)
+    replay(state.table, event)
+  end
+
+  defp remove_pending(table, agent_id, ref) do
+    case pending_reservation(table, agent_id, ref) do
+      nil -> :ok
+      row -> :ets.delete_object(table, row)
+    end
+  end
+
+  defp pending_reservation(table, agent_id, ref) do
+    table
+    |> :ets.lookup({:pending_reservation, agent_id, ref})
+    |> Enum.find(&match?({_, :pending, _}, &1))
+  end
+
+  defp insert_spend(table, entry, nil), do: :ets.insert(table, {entry.agent_id, entry})
+
+  defp insert_spend(table, entry, ref) do
+    # ETS inserts the debit and its recovery index atomically.
+    :ets.insert(table, [
+      {entry.agent_id, entry},
+      {{:pending_reservation, entry.agent_id, ref}, :pending, entry}
+    ])
+  end
+
+  defp release_tagged(state, {agent_id, intent_id}, amount, at, currency) do
+    entry =
+      build_entry(agent_id, Decimal.negate(amount), %{
+        type: :release,
+        intent_id: intent_id,
+        reason: :refunded
+      })
+
+    entry = %{entry | timestamp_ms: at, currency: currency}
+    persist(state, {:release, entry, intent_id})
+    notify_subscribers(state.subscribers, entry)
+
+    :telemetry.execute(
+      [:raxol, :payments, :refund_reconciled],
+      %{amount: amount},
+      %{agent_id: agent_id, intent_id: intent_id}
+    )
+
+    {:reply, :released, state}
+  end
 
   # Drop tags past the TTL, then cap the map to its newest entries. Runs off the
   # sweep timer and the manual `sweep_reservations/1`, never on the tag hot path.
@@ -613,7 +824,10 @@ defmodule Raxol.Payments.Ledger do
 
   defp get_entries(table, agent_id) do
     :ets.lookup(table, agent_id)
-    |> Enum.map(fn {_key, entry} -> entry end)
+    |> Enum.flat_map(fn
+      {_key, entry} -> [entry]
+      {_key, :pending, _entry} -> []
+    end)
     |> Enum.sort_by(& &1.timestamp_ms)
   end
 

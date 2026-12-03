@@ -23,6 +23,7 @@ defmodule Raxol.Payments.Protocols.MPP do
 
   @behaviour Raxol.Payments.Protocol
 
+  alias Raxol.Payments.Assets
   alias Raxol.Payments.Headers
 
   @impl true
@@ -141,7 +142,7 @@ defmodule Raxol.Payments.Protocols.MPP do
     amount
     |> to_string()
     |> String.to_integer()
-    |> Raxol.Payments.Assets.to_human(decimals)
+    |> Assets.to_human(decimals)
   end
 
   defp extract_payment_challenge(auth_header) do
@@ -163,7 +164,7 @@ defmodule Raxol.Payments.Protocols.MPP do
   # signed, so the challenge is rejected at parse time -- fail closed rather
   # than guess the unit.
   defp validate_positive_amount(amount) do
-    case Raxol.Payments.Assets.parse_atomic(amount) do
+    case Assets.parse_atomic(amount) do
       {:ok, _} -> :ok
       :error -> {:error, {:invalid_amount, amount}}
     end
@@ -180,14 +181,14 @@ defmodule Raxol.Payments.Protocols.MPP do
   # -- a volatile token, a contract address, an unknown code -- has no unit a
   # cap can be written in, so the challenge is refused.
   defp currency_unit(currency) when is_binary(currency) do
-    code = Raxol.Payments.Assets.fold_symbol(currency)
+    code = Assets.fold_symbol(currency)
 
     cond do
       Map.has_key?(@fiat_minor_units, code) ->
         {:ok, code, Map.fetch!(@fiat_minor_units, code)}
 
-      peg = Raxol.Payments.Assets.symbol_peg(code) ->
-        {:ok, peg, Raxol.Payments.Assets.decimals(code)}
+      peg = Assets.symbol_peg(code) ->
+        {:ok, peg, Assets.decimals(code)}
 
       true ->
         {:error, {:unpriced_currency, currency}}

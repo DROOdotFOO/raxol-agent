@@ -570,15 +570,15 @@ defmodule Raxol.Payments.EIP712Test do
       assert byte_size(pubkey) == 65
       assert <<0x04, _xy::binary-size(64)>> = pubkey
 
-      assert Raxol.Payments.EIP712.address_from_pubkey(pubkey) ==
+      assert EIP712.address_from_pubkey(pubkey) ==
                "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
     end
 
     test "normalize_address trims, downcases and strips a leading 0x" do
-      assert Raxol.Payments.EIP712.normalize_address("  0xAbCdEf0123456789  ") ==
+      assert EIP712.normalize_address("  0xAbCdEf0123456789  ") ==
                "abcdef0123456789"
 
-      assert Raxol.Payments.EIP712.normalize_address("deadBEEF") == "deadbeef"
+      assert EIP712.normalize_address("deadBEEF") == "deadbeef"
     end
   end
 

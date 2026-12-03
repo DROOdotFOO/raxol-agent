@@ -2,6 +2,7 @@ defmodule Raxol.Payments.DeploymentTest do
   # async: false -- mutates process-global env (Application env + OS env).
   use ExUnit.Case, async: false
 
+  alias Raxol.Core.Boundary.Evaluation
   alias Raxol.Payments.Deployment
 
   setup do
@@ -88,12 +89,12 @@ defmodule Raxol.Payments.DeploymentTest do
     # the restrictive half (here) must read ONE predicate; two keys would let one
     # enable anonymous evaluation while a signing node still boots.
     test "the canonical config key alone refuses the co-location" do
-      {app, key} = Raxol.Core.Boundary.Evaluation.config_key()
+      {app, key} = Evaluation.config_key()
       Application.put_env(:raxol_payments, :deployment, :production)
       Application.put_env(app, key, true)
       on_exit(fn -> Application.delete_env(app, key) end)
 
-      assert Raxol.Core.Boundary.Evaluation.exposed?()
+      assert Evaluation.exposed?()
 
       assert_raise ArgumentError, ~r/exposes the interactive REPL/, fn ->
         Deployment.assert_signing_isolated!()
@@ -107,7 +108,7 @@ defmodule Raxol.Payments.DeploymentTest do
       Application.put_env(:raxol_payments, :deployment, :production)
       Application.put_env(:raxol_payments, :repl_exposed, true)
 
-      refute Raxol.Core.Boundary.Evaluation.exposed?()
+      refute Evaluation.exposed?()
 
       assert_raise ArgumentError, ~r/exposes the interactive REPL/, fn ->
         Deployment.assert_signing_isolated!()

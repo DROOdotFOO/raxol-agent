@@ -54,7 +54,7 @@ defmodule Raxol.Payments.Actions.SpendGate do
   a failed payment does not permanently consume the agent's budget.
   """
 
-  alias Raxol.Payments.{Ledger, PolicyGate, SpendingPolicy, SpendPricing}
+  alias Raxol.Payments.{Deployment, Ledger, PolicyGate, SpendingPolicy, SpendPricing}
 
   @type target :: {:domain, String.t()} | {:address, String.t()}
 
@@ -79,6 +79,7 @@ defmodule Raxol.Payments.Actions.SpendGate do
   * `:metadata` -- map recorded with the ledger entry on success, with the
     policy's `currency`, `source_asset` and `source_amount` (the unconverted
     amount) added.
+  * `:reservation_ref` -- existing operation reference to attach atomically to the spend.
   """
   @spec authorize(map(), Decimal.t(), keyword()) :: {:ok, Decimal.t()} | {:error, error()}
   def authorize(context, %Decimal{} = amount, opts \\ []) when is_map(context) do
@@ -92,7 +93,8 @@ defmodule Raxol.Payments.Actions.SpendGate do
          {:ok, spend} <- SpendPricing.to_policy_unit(policy, amount, asset, context),
          :ok <- validate_amount(spend),
          :ok <- gate(policy, spend, target, context),
-         :ok <- reserve(context, spend, metadata(policy, opts, asset, amount)) do
+         :ok <-
+           reserve(context, spend, metadata(policy, opts, asset, amount), opts) do
       {:ok, spend}
     end
   end
@@ -161,6 +163,26 @@ defmodule Raxol.Payments.Actions.SpendGate do
     end
   end
 
+  @doc false
+  def forget_peer_by_intent(%{ledger: ledger} = context, ref),
+    do: Ledger.forget_peer_spend(ledger, agent_id(context), ref, context[:ledger_identity])
+
+  def forget_peer_by_intent(_, _), do: {:error, :ledger_history_unavailable}
+
+  @doc false
+  def release_peer_by_intent(context, ref) do
+    case Map.get(context, :ledger) do
+      nil ->
+        if Deployment.production?(), do: {:error, :ledger_history_unavailable}, else: :ok
+
+      ledger ->
+        case Ledger.release_peer_spend(ledger, agent_id(context), ref, context[:ledger_identity]) do
+          result when result in [:released, :noop] -> :ok
+          error -> error
+        end
+    end
+  end
+
   defp agent_id(context), do: Map.get(context, :agent_id, :unknown)
 
   # A spend must be a positive, finite amount. Zero, negative, and non-finite
@@ -200,7 +222,7 @@ defmodule Raxol.Payments.Actions.SpendGate do
         Application.get_env(
           :raxol_payments,
           :require_policy,
-          Raxol.Payments.Deployment.production?()
+          Deployment.production?()
         )
     end
   end
@@ -254,18 +276,47 @@ defmodule Raxol.Payments.Actions.SpendGate do
   # With a ledger the spend is checked against every cap and recorded
   # atomically. Without one only `per_request_max` can be checked, and nothing
   # is recorded.
-  defp reserve(context, amount, metadata) do
-    case {Map.get(context, :ledger), Map.get(context, :policy)} do
-      {_ledger, nil} ->
-        :ok
+  defp reserve(context, amount, metadata, opts) do
+    ledger = Map.get(context, :ledger)
+    policy = Map.get(context, :policy)
 
-      {nil, %SpendingPolicy{} = policy} ->
-        over_budget(Ledger.check_request(amount, policy))
-
-      {ledger, %SpendingPolicy{} = policy} ->
-        agent_id = Map.get(context, :agent_id, :unknown)
-        over_budget(Ledger.try_spend(ledger, agent_id, amount, policy, metadata))
+    if opts[:peer_budget] == true do
+      reserve_peer(ledger, policy, context, amount, metadata, opts[:reservation_ref])
+    else
+      reserve_standard(ledger, policy, context, amount, metadata, opts[:reservation_ref])
     end
+  end
+
+  defp reserve_peer(ledger, %SpendingPolicy{} = policy, context, amount, metadata, ref)
+       when not is_nil(ledger) and is_binary(ref) do
+    over_budget(
+      Ledger.try_peer_spend(
+        ledger,
+        agent_id(context),
+        amount,
+        policy,
+        metadata,
+        ref,
+        context[:ledger_identity]
+      )
+    )
+  end
+
+  defp reserve_peer(_, _, _, _, _, _), do: {:error, {:over_budget, :ledger_history_unavailable}}
+
+  defp reserve_standard(_ledger, nil, _, _, _, _), do: :ok
+
+  defp reserve_standard(nil, %SpendingPolicy{} = policy, _, amount, _, _),
+    do: over_budget(Ledger.check_request(amount, policy))
+
+  defp reserve_standard(ledger, policy, context, amount, metadata, ref) when is_binary(ref),
+    do:
+      over_budget(
+        Ledger.try_spend_tagged(ledger, agent_id(context), amount, policy, metadata, ref)
+      )
+
+  defp reserve_standard(ledger, policy, context, amount, metadata, _) do
+    over_budget(Ledger.try_spend(ledger, agent_id(context), amount, policy, metadata))
   end
 
   defp over_budget(:ok), do: :ok

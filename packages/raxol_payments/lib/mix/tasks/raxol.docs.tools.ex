@@ -23,6 +23,9 @@ defmodule Mix.Tasks.Raxol.Docs.Tools do
 
   use Mix.Task
 
+  alias Raxol.Agent.Actions.Skills
+  alias Raxol.Payments.Actions.Payments
+
   @impl true
   def run(argv) do
     {opts, _, _} = OptionParser.parse(argv, switches: [check: :boolean])
@@ -64,13 +67,13 @@ defmodule Mix.Tasks.Raxol.Docs.Tools do
 
   defp load_actions do
     modules =
-      Raxol.Agent.Actions.Skills.actions() ++
+      Skills.actions() ++
         [
           Raxol.Agent.Actions.Cronjob,
           Raxol.Agent.Actions.Web3,
           Raxol.Agent.Actions.FX
         ] ++
-        Raxol.Payments.Actions.Payments.actions()
+        Payments.actions()
 
     modules
     |> Enum.uniq()

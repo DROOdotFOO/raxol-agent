@@ -8,7 +8,9 @@ defmodule Raxol.Broker.MCP.ClientTest do
   callback socket, the encrypted store, the MCP transport and the refresh
   logic are all the real ones.
   """
-  use ExUnit.Case, async: true
+  # CaptureLog observes the broker and its children through the global logger.
+  # Run after async cases so unrelated crash reports cannot enter the capture.
+  use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
 

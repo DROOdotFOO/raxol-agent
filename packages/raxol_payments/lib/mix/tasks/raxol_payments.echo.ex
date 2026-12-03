@@ -24,6 +24,7 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
 
   use Mix.Task
 
+  alias Raxol.Payments.EchoServer
   alias Raxol.Payments.EIP712
   alias Raxol.Payments.Xochi.Schemas
 
@@ -50,7 +51,7 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
       |> Enum.reject(fn {_k, v} -> is_nil(v) end)
       |> Keyword.put_new_lazy(:asset, fn -> default_asset!(opts[:network]) end)
 
-    case Raxol.Payments.EchoServer.start_link(server_opts) do
+    case EchoServer.start_link(server_opts) do
       {:ok, _pid} ->
         port = Keyword.get(server_opts, :port, 4002)
         Mix.shell().info("x402 echo listening on http://localhost:#{port} (Ctrl-C to stop)")
@@ -64,7 +65,7 @@ defmodule Mix.Tasks.RaxolPayments.Echo do
   # `EchoServer.default_asset/1`'s message is for an Elixir caller and names
   # the `:asset` option; someone at a shell typed flags, so this names the flag.
   defp default_asset!(network) do
-    case Raxol.Payments.EchoServer.default_asset(network) do
+    case EchoServer.default_asset(network) do
       {:ok, asset} ->
         asset
 

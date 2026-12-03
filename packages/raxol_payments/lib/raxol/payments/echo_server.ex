@@ -52,6 +52,9 @@ defmodule Raxol.Payments.EchoServer do
 
   import Plug.Conn
 
+  alias Raxol.Payments.Assets
+  alias Raxol.Payments.Protocols.X402
+
   @default_pay_to "0x" <> String.duplicate("ab", 20)
   @default_network "eip155:8453"
   # 1 cent USDC (6 decimals)
@@ -238,8 +241,8 @@ defmodule Raxol.Payments.EchoServer do
   def default_asset(network \\ nil) do
     network = network || @default_network
 
-    with {:ok, usdc} <- Raxol.Payments.Assets.address(network, "USDC"),
-         true <- Raxol.Payments.Protocols.X402.signable_asset?(network, usdc) do
+    with {:ok, usdc} <- Assets.address(network, "USDC"),
+         true <- X402.signable_asset?(network, usdc) do
       {:ok, usdc}
     else
       _ ->

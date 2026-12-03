@@ -40,7 +40,7 @@ defmodule Raxol.Broker.JournalRecoveryTest do
           |> Enum.take(3)
           |> Enum.each(&(:ok = Journal.append_to_group(id, &1, name)))
 
-          send(parent, {:reviewed, id})
+          send(parent, {:reviewed, self(), id})
 
           receive do
             :go ->
@@ -52,8 +52,13 @@ defmodule Raxol.Broker.JournalRecoveryTest do
           end
         end)
 
-      assert_receive {:reviewed, id}
-      {placer, id}
+      # The linked claimant has to finish real journal writes before the
+      # stall starts. Setup is bounded by the ExUnit test timeout.
+      pid = placer.pid
+
+      receive do
+        {:reviewed, ^pid, id} -> {placer, id}
+      end
     end
 
     test "placing waits on a stalled journal by default, and lands",
@@ -68,8 +73,11 @@ defmodule Raxol.Broker.JournalRecoveryTest do
       send(placer.pid, :go)
 
       # The call is made while the journal is suspended, with no deadline.
-      assert_receive {:trace, _, :call,
-                      {GenServer, :call, [^name, {:append_to_group, ^id, {:placing}}, :infinity]}}
+      pid = placer.pid
+
+      assert_receive {:trace, ^pid, :call,
+                      {GenServer, :call, [^name, {:append_to_group, ^id, {:placing}}, :infinity]}},
+                     5_000
 
       :ok = :sys.resume(journal)
       assert Task.await(placer, :infinity) == :ok
@@ -94,7 +102,8 @@ defmodule Raxol.Broker.JournalRecoveryTest do
       # The journal calls its suspended Writer with the default deadline.
       assert_receive {:trace, ^journal, :call,
                       {GenServer, :call,
-                       [^writer, {:append_many, [%{"type" => "placing"}]}, 60_000]}}
+                       [^writer, {:append_many, [%{"type" => "placing"}]}, 60_000]}},
+                     5_000
 
       :ok = :sys.resume(writer)
       assert Task.await(placer, :infinity) == :ok

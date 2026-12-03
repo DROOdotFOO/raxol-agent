@@ -1,8 +1,8 @@
 defmodule Raxol.Payments.SettlementRecorderTest do
   use ExUnit.Case, async: true
 
-  alias Raxol.Payments.{SettlementLedger, SettlementRecorder}
   alias Raxol.Payments.ChainReader.Stub
+  alias Raxol.Payments.{SettlementLedger, SettlementRecorder}
 
   setup do
     table = String.to_atom("slr_#{System.unique_integer([:positive])}")

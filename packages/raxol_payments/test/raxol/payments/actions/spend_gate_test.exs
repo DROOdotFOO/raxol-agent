@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Actions.SpendGateTest do
   use ExUnit.Case, async: false
 
   alias Raxol.Payments.Actions.SpendGate
+  alias Raxol.Payments.Failure
   alias Raxol.Payments.{Ledger, SpendingPolicy}
   alias Raxol.Payments.Prices.Static
 
@@ -247,8 +248,8 @@ defmodule Raxol.Payments.Actions.SpendGateTest do
       assert {:error, {:invalid_policy, :per_request_max} = reason} =
                SpendGate.authorize(ctx, Decimal.new("1000000"), asset: @weth)
 
-      assert %Raxol.Payments.Failure{reason: :config_error, retryable?: false} =
-               Raxol.Payments.Failure.from(reason)
+      assert %Failure{reason: :config_error, retryable?: false} =
+               Failure.from(reason)
     end
 
     test "a policy that is not a SpendingPolicy is refused as a configuration error" do
@@ -450,7 +451,7 @@ defmodule Raxol.Payments.Actions.SpendGateTest do
       # One request: no retry, no `retry-after` wait.
       assert_received :coingecko_called
       refute_received :coingecko_called
-      assert %Raxol.Payments.Failure{retryable?: true} = Raxol.Payments.Failure.from(reason)
+      assert %Failure{retryable?: true} = Failure.from(reason)
     end
 
     test "a configured CoinGecko source prices the spend" do

@@ -18,8 +18,8 @@ defmodule Raxol.Payments.EIP712GoldenTest do
 
   use ExUnit.Case, async: true
 
-  alias Raxol.Payments.{EIP712, Mandate}
   alias Raxol.Payments.Assets.UsdcDomains
+  alias Raxol.Payments.{EIP712, Mandate}
   alias Raxol.Payments.Protocols.Permit2
   alias Raxol.Payments.Test.ConformanceSigner
 

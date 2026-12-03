@@ -8,9 +8,9 @@ defmodule Raxol.Payments.SecurityTest do
 
   use ExUnit.Case, async: true
 
-  alias Raxol.Payments.Protocols.X402
-  alias Raxol.Payments.Protocols.MPP
   alias Raxol.Payments.Ledger
+  alias Raxol.Payments.Protocols.MPP
+  alias Raxol.Payments.Protocols.X402
   alias Raxol.Payments.SpendingPolicy
 
   @valid_address "0x" <> String.duplicate("ab", 20)

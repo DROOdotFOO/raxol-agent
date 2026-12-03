@@ -89,7 +89,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     ]
 
   alias Raxol.Payments.Actions.SpendGate
-  alias Raxol.Payments.{Checkpoint, Failure, Poll}
+  alias Raxol.Payments.{Checkpoint, Failure, Ledger, Poll}
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Xochi.{ReadTokenStore, SettlementState, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.IntentStatus
@@ -108,23 +108,242 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
     case authorize_poll(context, config, principal, intent_id) do
       {:ok, owner} ->
-        poll_or_replay(params, context, config, principal, owner, intent_id)
+        context = Map.put(context, :composition_budget, owner && owner[:composition])
+        poll_owned(params, context, config, principal, owner, intent_id)
 
       {:error, %Failure{} = failure} ->
         {:error, failure}
     end
   end
 
+  defp poll_owned(params, %{composition_budget: {ref, _, _}} = ctx, config, principal, owner, id) do
+    key =
+      Checkpoint.derive_key([
+        :xochi_delivery,
+        ReadTokenStore.origin(config.base_url),
+        principal,
+        ref,
+        id
+      ])
+
+    :global.trans({{__MODULE__, ctx.checkpoint, ref}, self()}, fn ->
+      ctx = Map.put(ctx, :delivery_key, key)
+      ctx = Map.put(ctx, :delivery_route, delivery_route(ctx, id))
+
+      params
+      |> poll_or_replay(ctx, config, principal, owner, id)
+      |> with_delivery(ctx, id)
+    end)
+  end
+
+  defp poll_owned(params, context, config, principal, owner, id),
+    do: poll_or_replay(params, context, config, principal, owner, id)
+
   defp poll_or_replay(params, context, config, principal, owner, intent_id) do
     case committed_terminal(context, config, principal, intent_id) do
+      {:ok, %{status: :never_dispatched} = terminal} ->
+        if absence_safe?(context, intent_id),
+          do: replay_terminal(context, principal, intent_id, terminal),
+          else: poll_provider(params, context, config, principal, owner, intent_id)
+
       {:ok, terminal} ->
-        replay_terminal(context, intent_id, terminal)
+        with :ok <- refresh_legacy_delivery(params, context, config, principal, intent_id),
+             do: replay_terminal(context, principal, intent_id, terminal)
 
       :error ->
-        opts = poll_opts(params, context, principal, intent_id)
-        budget = Keyword.get(opts, :budget_ms, Poll.default_budget_ms())
-        result = Xochi.poll_status_timed(config, intent_id, opts)
-        handle_result(result, context, principal, owner, intent_id, budget)
+        poll_provider(params, context, config, principal, owner, intent_id)
+    end
+  end
+
+  defp poll_provider(params, context, config, principal, owner, intent_id) do
+    opts = poll_opts(params, context, principal, intent_id)
+    budget = Keyword.get(opts, :budget_ms, Poll.default_budget_ms())
+    result = Xochi.poll_status_timed(config, intent_id, opts)
+    handle_result(result, context, principal, owner, intent_id, budget)
+  end
+
+  @doc false
+  def verify_legacy_delivery(%{checkpoint: store, xochi_config: config} = ctx, id, ref) do
+    principal = SettlementState.principal(ctx)
+
+    with {:ok, %{dispatch_key: ^ref}} <-
+           SettlementState.owner(store, config.base_url, principal, id, now(ctx)),
+         {:ok, %{intent_id: ^id}} <- Checkpoint.fetch(store, ref),
+         facts when is_map(facts) <- fresh_delivery(%{timeout_ms: 0}, ctx, config, principal, id) do
+      {:ok, facts}
+    else
+      _ -> {:error, :delivery_verification_required}
+    end
+  end
+
+  defp refresh_legacy_delivery(params, %{delivery_key: _} = ctx, config, principal, id) do
+    with {:ok, %{state: :completed, operation: ^id} = leg, route, :ready} <-
+           composition_leg(ctx, id),
+         false <- leg[:delivery_verified] == true or spendable_observation?(ctx, route) do
+      remember_delivery(ctx, fresh_delivery(params, ctx, config, principal, id))
+    else
+      _ -> :ok
+    end
+  end
+
+  defp refresh_legacy_delivery(_, _, _, _, _), do: :ok
+
+  defp spendable_observation?(ctx, route) do
+    case read_delivery(ctx) do
+      {:ok, facts} -> SettlementState.spendable_delivery?(facts, route)
+      :error -> false
+    end
+  end
+
+  defp fresh_delivery(params, ctx, config, principal, id) do
+    opts = poll_opts(params, ctx, principal, id)
+
+    case Xochi.poll_status_timed(config, id, opts) do
+      {:ok, %IntentStatus{intent_id: ^id, status: :completed} = observed, _} ->
+        observed |> summary(0, 0) |> SettlementState.delivery_facts()
+
+      {:error, {:timeout, %IntentStatus{intent_id: ^id} = observed}} ->
+        observed |> summary(0, 0) |> SettlementState.delivery_facts()
+
+      _ ->
+        nil
+    end
+  end
+
+  defp composition_leg(
+         %{composition_id: composition, composition_budget: {ref, identity, agent}} = ctx,
+         id
+       )
+       when is_binary(composition) do
+    with {:ok,
+          %{
+            plan: %{route: route},
+            peer: %{state: peer_state},
+            xochi: %{attempt: attempt, budget: {^agent, ^identity}} = leg
+          }} <-
+           Checkpoint.fetch(ctx.checkpoint, "ramp_composition:" <> composition),
+         ^ref <- Checkpoint.derive_key(["ramp-route", composition, attempt]),
+         true <- leg.operation in [nil, id] do
+      {:ok, leg, route, peer_state}
+    else
+      _ -> :error
+    end
+  end
+
+  defp composition_leg(_, _), do: :error
+
+  defp delivery_route(ctx, id) do
+    case composition_leg(ctx, id) do
+      {:ok, _, route, _} -> route
+      :error -> %{}
+    end
+  end
+
+  defp absence_safe?(%{delivery_key: key} = ctx, id) do
+    Checkpoint.fetch(ctx.checkpoint, key) == :error and
+      match?({:ok, %{state: state}, _, _} when state != :completed, composition_leg(ctx, id))
+  end
+
+  defp absence_safe?(_, _), do: true
+
+  defp remember_delivery(_, nil), do: :ok
+
+  defp remember_delivery(%{delivery_key: key, checkpoint: store, delivery_route: route}, observed) do
+    observation = %{proven_observation: observed}
+
+    case Checkpoint.fetch(store, key) do
+      :error ->
+        Checkpoint.put_new(store, key, observation)
+
+      {:ok, %{proven_observation: established}} ->
+        if SettlementState.spendable_delivery?(observed, route) and
+             not SettlementState.spendable_delivery?(established, route),
+           do: Checkpoint.put(store, key, observation),
+           else: :ok
+
+      {:ok, _legacy} ->
+        # Older flat rows can protect the charge, but might combine fields
+        # from different observations. Only a new whole view can supersede them.
+        if SettlementState.spendable_delivery?(observed, route),
+          do: Checkpoint.put(store, key, observation),
+          else: :ok
+    end
+  end
+
+  defp remember_delivery(_, _), do: :ok
+
+  defp read_delivery(ctx) do
+    case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
+      {:ok, %{proven_observation: facts}} -> {:ok, facts}
+      _ -> :error
+    end
+  end
+
+  defp with_delivery({:ok, receipt}, ctx, _id) do
+    case read_delivery(ctx) do
+      {:ok, facts} -> {:ok, Map.put(receipt, :delivery, facts)}
+      :error -> {:ok, receipt}
+    end
+  end
+
+  defp with_delivery({:error, %Failure{detail: :conflicting_absence}} = error, ctx, id) do
+    case read_delivery(ctx) do
+      {:ok, facts} ->
+        {:ok,
+         %{intent_id: id, status: "in_doubt", terminal: false, delivery: facts, reconciling: true}}
+
+      :error ->
+        error
+    end
+  end
+
+  defp with_delivery(
+         {:error, %Failure{detail: {:composition_terminal, status}} = failure},
+         ctx,
+         _
+       ) do
+    case Checkpoint.fetch(ctx.checkpoint, ctx.delivery_key) do
+      {:ok, %{proven_observation: facts}} ->
+        {:error, %{failure | detail: {:composition_terminal, status, facts}}}
+
+      {:ok, legacy} ->
+        if SettlementState.spendable_delivery?(
+             Map.get(legacy, :observation, legacy),
+             ctx.delivery_route
+           ),
+           do:
+             {:error, %{failure | detail: {:composition_terminal, status, :unverified_delivery}}},
+           else: {:error, failure}
+
+      :error ->
+        {:error, failure}
+    end
+  end
+
+  defp with_delivery(result, _, _), do: result
+
+  defp authorize_poll(
+         %{checkpoint: store, composition_attempt_ref: ref} = context,
+         config,
+         principal,
+         intent_id
+       )
+       when is_binary(ref) and is_binary(principal) do
+    origin = ReadTokenStore.origin(config.base_url)
+    agent = Map.get(context, :agent_id, :unknown)
+
+    case Checkpoint.fetch(store, ref) do
+      {:ok,
+       %{
+         composition_origin: ^origin,
+         composition: {^ref, _, ^agent},
+         principal: ^principal,
+         intent_id: ^intent_id
+       } = record} ->
+        {:ok, record}
+
+      _ ->
+        {:error, Failure.from({:intent_not_owned, intent_id})}
     end
   end
 
@@ -138,6 +357,21 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp authorize_poll(_context, _config, _principal, _intent_id), do: {:ok, nil}
 
+  defp handle_result({:ok, %IntentStatus{intent_id: actual}, _}, %{delivery_key: _}, _, _, id, _)
+       when actual != id,
+       do: {:error, Failure.from(:invalid_status_reference)}
+
+  defp handle_result(
+         {:error, {:timeout, %IntentStatus{intent_id: actual}}},
+         %{delivery_key: _},
+         _,
+         _,
+         id,
+         _
+       )
+       when actual != id,
+       do: {:error, Failure.from(:invalid_status_reference)}
+
   defp handle_result(
          {:ok, %IntentStatus{status: :completed} = status, elapsed_ms},
          ctx,
@@ -146,28 +380,11 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id,
          budget
        ) do
-    summary = summary(status, elapsed_ms, budget)
-    result = {:ok, summary}
-    commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.forget_reservation(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
-  end
+    receipt = summary(status, elapsed_ms, budget)
 
-  defp handle_result(
-         {:ok, %IntentStatus{status: :refunded} = status, _elapsed_ms},
-         ctx,
-         principal,
-         _owner,
-         id,
-         _budget
-       ) do
-    reason = status.error || status.refund_reason || status.substatus_message
-    result = {:error, Failure.from({:settlement, :refunded, reason})}
-    commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.release_by_intent(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
+    with :ok <- remember_delivery(ctx, SettlementState.delivery_facts(receipt)) do
+      terminal_result(ctx, principal, id, status, {:ok, receipt})
+    end
   end
 
   defp handle_result(
@@ -178,12 +395,9 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id,
          _budget
        ) do
-    reason = status.error || status.substatus_message
+    reason = status.error || status.refund_reason || status.substatus_message
     result = {:error, Failure.from({:settlement, status.status, reason})}
-    commit_terminal(ctx, principal, id, status.status, result)
-    SpendGate.forget_reservation(ctx, id)
-    announce_terminal(ctx, id, status)
-    result
+    terminal_result(ctx, principal, id, status, result)
   end
 
   defp handle_result(
@@ -194,9 +408,14 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          id,
          budget
        ) do
-    if IntentStatus.settlement_confirmed?(last),
-      do: {:ok, %{summary(last, 0, budget) | settlement_speed: nil}},
-      else: stranded(ctx, id, last)
+    if IntentStatus.settlement_confirmed?(last) do
+      receipt = %{summary(last, 0, budget) | settlement_speed: nil}
+
+      with :ok <- remember_delivery(ctx, SettlementState.delivery_facts(receipt)),
+           do: {:ok, receipt}
+    else
+      stranded(ctx, id, last)
+    end
   end
 
   defp handle_result(
@@ -218,11 +437,7 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
          _budget
        ) do
     if owner && expired?(owner.deadline, now(ctx)) do
-      SpendGate.release_by_intent(ctx, id)
-      delete_dispatch_checkpoint(ctx.checkpoint, owner)
-      SettlementState.forget(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
-      ReadTokenStore.delete(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
-      {:error, Failure.from({:never_dispatched, id})}
+      never_dispatched(ctx, principal, owner, id)
     else
       {:error, Failure.from(elem(error, 1))}
     end
@@ -230,6 +445,23 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
 
   defp handle_result({:error, reason}, _ctx, _principal, _owner, _id, _budget) do
     {:error, Failure.from(reason)}
+  end
+
+  defp never_dispatched(%{composition_budget: {_, _, _}} = ctx, principal, _owner, id) do
+    if absence_safe?(ctx, id) do
+      status = %IntentStatus{intent_id: id, status: :never_dispatched, terminal: true}
+      terminal_result(ctx, principal, id, status, {:error, Failure.from({:never_dispatched, id})})
+    else
+      {:error, Failure.from(:conflicting_absence)}
+    end
+  end
+
+  defp never_dispatched(ctx, principal, owner, id) do
+    SpendGate.release_by_intent(ctx, id)
+    delete_dispatch_checkpoint(ctx.checkpoint, owner)
+    SettlementState.forget(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
+    ReadTokenStore.delete(ctx.checkpoint, ctx.xochi_config.base_url, principal, id)
+    {:error, Failure.from({:never_dispatched, id})}
   end
 
   defp delete_dispatch_checkpoint(store, %{dispatch_key: key}) when is_binary(key),
@@ -249,14 +481,27 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
     {:error, Failure.from({:stranded, id})}
   end
 
-  defp commit_terminal(ctx, principal, id, status, result) do
+  defp terminal_result(ctx, principal, id, status, result) do
+    record = %{status: status.status, return: result}
+    proof = if ctx[:composition_budget], do: compact_terminal(record), else: record
+
+    with :ok <- commit_terminal(ctx, principal, id, proof),
+         :ok <- compact_dispatch(ctx, id),
+         :ok <- reconcile_terminal(ctx, id, proof.status) do
+      announce_terminal_result(ctx, id, status)
+      terminal_return(proof, id)
+    end
+  end
+
+  defp commit_terminal(ctx, principal, id, proof) do
     SettlementState.commit_terminal(
       Map.get(ctx, :checkpoint),
       ctx.xochi_config.base_url,
       principal,
       id,
-      %{status: status, return: result},
-      now(ctx)
+      proof,
+      now(ctx),
+      retain: not is_nil(ctx[:composition_budget])
     )
   end
 
@@ -266,17 +511,130 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
       config.base_url,
       principal,
       id,
-      now(ctx)
+      now(ctx),
+      retain_token: not is_nil(ctx[:composition_budget])
     )
   end
 
-  defp replay_terminal(ctx, id, %{status: status, return: result}) do
-    reconcile_terminal(ctx, id, status)
-    announce_terminal(ctx, id, %IntentStatus{intent_id: id, status: status, terminal: true})
-    result
+  defp replay_terminal(ctx, principal, id, %{return: _} = old) do
+    if ctx[:composition_budget] do
+      proof = compact_terminal(old)
+
+      with :ok <- commit_terminal(ctx, principal, id, proof),
+           do: replay_disposition(ctx, id, proof)
+    else
+      replay_disposition(ctx, id, old)
+    end
   end
 
-  defp reconcile_terminal(ctx, id, :refunded), do: SpendGate.release_by_intent(ctx, id)
+  defp replay_terminal(ctx, _principal, id, proof), do: replay_disposition(ctx, id, proof)
+
+  defp replay_disposition(ctx, id, %{status: status} = proof) do
+    with :ok <- retire_token(ctx, id),
+         :ok <- compact_dispatch(ctx, id),
+         :ok <- reconcile_terminal(ctx, id, status) do
+      announce_terminal_result(ctx, id, %IntentStatus{
+        intent_id: id,
+        status: status,
+        terminal: true
+      })
+
+      terminal_return(proof, id)
+    end
+  end
+
+  defp retire_token(%{composition_budget: {_, _, _}} = ctx, id) do
+    ReadTokenStore.delete(
+      ctx.checkpoint,
+      ctx.xochi_config.base_url,
+      SettlementState.principal(ctx),
+      id
+    )
+  end
+
+  defp retire_token(_, _), do: :ok
+
+  defp compact_dispatch(%{composition_budget: {ref, _, _} = scope, checkpoint: store}, id) do
+    case Checkpoint.fetch(store, ref) do
+      {:ok, %{composition: ^scope, intent_id: ^id, summary: _} = old} ->
+        Checkpoint.put(store, ref, Map.delete(old, :summary))
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp compact_dispatch(_, _), do: :ok
+
+  defp compact_terminal(%{status: :completed, return: {:ok, receipt}}) do
+    chain = receipt[:settlement_chain_id]
+    type = receipt[:settlement_type]
+
+    %{
+      status: :completed,
+      settlement_confirmed: receipt[:settlement_confirmed] == true,
+      legs_withheld: receipt[:legs_withheld] == true,
+      settlement_chain_id: if(is_integer(chain) and chain in 1..9_007_199_254_740_991, do: chain),
+      settlement_type: if(type in ["public", "stealth", "shielded"], do: type)
+    }
+  end
+
+  defp compact_terminal(%{status: status})
+       when status in [:refunded, :expired, :never_dispatched],
+       do: %{status: status}
+
+  defp compact_terminal(_), do: %{status: :failed}
+
+  defp terminal_return(%{return: result}, _id), do: result
+
+  defp terminal_return(%{status: :completed} = proof, id),
+    do: {:ok, Map.merge(proof, %{intent_id: id, terminal: true, status: "completed"})}
+
+  defp terminal_return(%{status: :never_dispatched}, id),
+    do: {:error, Failure.from({:never_dispatched, id})}
+
+  defp terminal_return(%{status: status}, _id) do
+    failure = Failure.from({:settlement, status, {:composition_terminal, status}})
+
+    if status == :expired do
+      {:error,
+       %{
+         failure
+         | retryable?: false,
+           message: "The route expired. Its reservation is not available for retry."
+       }}
+    else
+      {:error, failure}
+    end
+  end
+
+  defp announce_terminal_result(_ctx, _id, %{status: :never_dispatched}), do: :ok
+  defp announce_terminal_result(ctx, id, status), do: announce_terminal(ctx, id, status)
+
+  defp reconcile_terminal(%{composition_budget: {ref, identity, agent}} = ctx, _id, status) do
+    if (Map.get(ctx, :agent_id, :unknown) == agent and ctx[:ledger]) &&
+         Ledger.identity(ctx.ledger) == identity do
+      ctx = Map.put(ctx, :ledger_identity, identity)
+
+      disposition =
+        if status in [:refunded, :never_dispatched],
+          do: SpendGate.release_peer_by_intent(ctx, ref),
+          else: SpendGate.forget_peer_by_intent(ctx, ref)
+
+      case disposition do
+        :ok -> :ok
+        _ -> {:error, Failure.from(:ledger_history_unavailable)}
+      end
+    else
+      {:error, Failure.from(:ledger_history_unavailable)}
+    end
+  end
+
+  defp reconcile_terminal(ctx, id, :refunded) do
+    SpendGate.release_by_intent(ctx, id)
+    :ok
+  end
+
   defp reconcile_terminal(ctx, id, _status), do: SpendGate.forget_reservation(ctx, id)
 
   defp announce_terminal(context, intent_id, status) do

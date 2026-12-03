@@ -184,6 +184,9 @@ defmodule Raxol.Payments.Relay.Schemas do
     The request that starts execution of a quoted transfer, with the gasless
     signature when there is one.
     """
+
+    alias Raxol.Payments.Relay.Schemas
+
     @enforce_keys [:transfer_id, :quote_id]
     defstruct [:transfer_id, :quote_id, :signature, :nonce]
 
@@ -200,8 +203,8 @@ defmodule Raxol.Payments.Relay.Schemas do
     @spec to_json(t()) :: map()
     def to_json(%__MODULE__{} = req) do
       %{"transfer_id" => req.transfer_id, "quote_id" => req.quote_id}
-      |> Raxol.Payments.Relay.Schemas.put_non_nil("signature", req.signature)
-      |> Raxol.Payments.Relay.Schemas.put_non_nil("nonce", req.nonce)
+      |> Schemas.put_non_nil("signature", req.signature)
+      |> Schemas.put_non_nil("nonce", req.nonce)
     end
   end
 

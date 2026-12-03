@@ -24,6 +24,8 @@ defmodule Raxol.Payments.Actions.Payments.GetQuote do
       ]
     ]
 
+  alias Raxol.Payments.Headers
+
   @spec run(map(), map()) :: {:ok, map()} | {:error, term()}
   @impl true
   def run(%{url: url} = params, _context) do
@@ -61,7 +63,7 @@ defmodule Raxol.Payments.Actions.Payments.GetQuote do
 
       case apply(Req, req_method, url: url) do
         {:ok, %{status: 402} = response} ->
-          headers = Raxol.Payments.Headers.flatten(response.headers)
+          headers = Headers.flatten(response.headers)
           detect_protocol(headers)
 
         {:ok, %{status: status}} when status in 200..299 ->

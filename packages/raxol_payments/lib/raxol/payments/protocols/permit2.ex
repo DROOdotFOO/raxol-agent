@@ -27,6 +27,8 @@ defmodule Raxol.Payments.Protocols.Permit2 do
   identical to the CLI's stripped output.
   """
 
+  alias Raxol.Payments.EIP712
+
   @behaviour Raxol.Payments.Protocol
 
   @permit2_address "0x000000000022D473030F116dDEE9F6B43aC78BA3"
@@ -111,7 +113,7 @@ defmodule Raxol.Payments.Protocols.Permit2 do
       message = build_message(parsed)
       domain = build_domain(chain_id)
 
-      with {:ok, digest} <- Raxol.Payments.EIP712.hash(domain, @types, message),
+      with {:ok, digest} <- EIP712.hash(domain, @types, message),
            {:ok, sig_bytes} <- wallet.sign_typed_data(domain, @types, message) do
         {:ok,
          %{

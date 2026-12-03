@@ -59,3 +59,95 @@ plugin = AgentPlugin.auto_pay(
 runs from `preflight.exs` (local echo server, no funds) to
 `crosschain_stealth_payment.exs` (in-process Xochi simulation, no funds) to
 `scripts/run_live_gates.sh` at the repository root (live settlement with real funds).
+
+## Peer ramps
+
+`Raxol.Payments.Ramps.discover/2` and `preview/4` accept a validated snake_case
+`ramp/1` intent and trusted runtime context. The `payment_discover_ramps` and
+`payment_preview_ramp` actions expose these through `context.ramps`; tool input
+cannot set the provider, transport, browser readiness, or wallet configuration.
+Amounts remain canonical atomic strings. The packaged canonical schema and
+cross-runtime vectors are pinned in `test/fixtures/ramp/README.md`.
+
+The initial adapter supports direct USD/Base USDC onramps. It queries Peer's
+public Curator v3 best-by-platform API for each discovery and preview. Offers
+apply to the exact requested amount; preview requotes and rejects changed prices,
+fees, rails or requirements. HTTP Date must be within 30 seconds, Age must be
+zero/absent, and the provider quote expiry must be in the future. Offers and
+previews expire at the earlier of the provider expiry and five minutes after the
+fresh local observation. Deadlines are expressed in UTC and truncated beyond
+microsecond precision. A fresh requote has its own observation window. An
+existing preview keeps its original deadline on approval or replay. Missing,
+malformed or stale responses fail closed, and no raw response or provider error
+reaches action results. Fractional fiat cents are rejected without rounding.
+
+Trusted runtime context requires `:user` and `:orchestrator` public addresses
+(the orchestrator must be obtained from the reviewed Peer deployment), plus
+`:interaction_ready` only after the user's browser extension, origin connection,
+and required payment-account enrollment have been checked. The `:ready_rails` list
+contains only the rail names for which those checks succeeded. None of these checks
+are inferred from an LLM request. `:req_options` injects Req transport for tests.
+
+Onramp recovery binds the finalized signal to the approved quote and a
+five-minute approval window. The trusted runtime supplies the same private,
+principal-scoped checkpoint store for preview, approval, and recovery. The
+public actions expose the quote summary and the user wallet owns all signatures.
+Approval requires a spending `:policy`, a `:ledger`, and the same stable
+`:agent_id` and authenticated `:user` on retries. The trusted `:on_confirm`
+callback asks for consent even below the policy threshold. Onramp checks the
+fiat amount as USD-equivalent USDC against the policy for the `peer` domain,
+so a domain allowlist must admit `peer`. The ledger reserves once before initial
+signaling. Session spend uses a rolling time window. Lifetime spend uses all
+restored history for the same agent.
+
+`Ramps.status/2` releases an indexed debit when the checkpoint proves the
+widget was never called. It returns `{:error, :approval_required}` while the
+same reviewed quote is current. Repeating the exact `Ramps.run/3` approval can
+reuse that consent. On expiry it returns `{:error, :quote_expired}` and closes
+the old approval. Obtain a fresh preview and operation, then request new
+consent. In a composition, use `Composition.retry_peer/3` to replace the leg
+after status reports `:replacement_required`. An uncertain widget call
+requires status reconciliation. Completion keeps the debit and retires its
+release reference.
+
+### Durable Peer spending limits
+
+Production Peer approvals and built-in composed Xochi spends require a
+provisioned ledger journal. Provision a new private directory with
+`Raxol.Payments.Ledger.provision(path, historical_debits)`. Use an empty list
+only for accounts with no earlier spend. Existing accounts require
+authoritative historical debit entries, including any unresolved spend
+conservatively carried forward. Reconcile ambiguous legacy debits before
+migration. Quotes and checkpoints cannot reconstruct an old unindexed debit.
+
+Pin the returned identity in application config as
+`config :raxol_payments, :peer_ledger_id, identity`. Start the supervised
+`Raxol.Payments.Ledger` with `journal: {path, identity}` and use the same path,
+identity and account keys after restart. The journal stores debits and indexed
+releases before acknowledging them. Missing, unreadable or mismatched history
+blocks production admission. Keep the journal on private persistent storage
+with a single VM writer and retain durable, principal-scoped checkpoints for
+active operations. Restore damaged or lost storage only from authoritative
+history. The default development ledger is in-memory and its totals last only
+as long as that ledger process.
+
+See the [Peer and Xochi composition guide](https://github.com/DROOdotFOO/raxol-agent/blob/main/docs/ramp-composition.md)
+for independent leg approvals and recovery.
+
+A `SIGNALED` intent cannot establish whether a later payment, proof, or
+submission widget stage ran when its response was lost. Such an operation
+stays `in_doubt` with status-only recovery until independent evidence resolves
+it. Recovery never re-executes the interrupted stage.
+
+Run deterministic coverage with `mix test test/raxol/payments/ramp`. A network
+check is excluded by default and requires an explicit opt-in:
+
+```sh
+PEER_USER_ADDRESS=0x... PEER_ORCHESTRATOR_ADDRESS=0x... \
+PEER_INTERACTION_READY=true PEER_READY_RAILS=wise \
+mix test --only live_peer test/raxol/payments/ramp/live_peer_test.exs
+```
+
+The current host's public probe returned HTTP 400. The positive fixture is
+synthetic SDK-shaped data, not a successful live recording; live availability
+must be demonstrated before release.

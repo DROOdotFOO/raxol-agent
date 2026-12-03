@@ -126,8 +126,9 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent.{Dispatch, Floor}
   alias Raxol.Payments.Actions.SpendGate
   alias Raxol.Payments.{Assets, Checkpoint, Failure, Router}
+  alias Raxol.Payments.Deployment
   alias Raxol.Payments.Protocols.Xochi
-  alias Raxol.Payments.Xochi.{Client, Stealth, SwapAnnouncer}
+  alias Raxol.Payments.Xochi.{Client, SettlementState, Stealth, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.QuoteRequest
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, Failure.t()}
@@ -190,11 +191,9 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     # Best-effort and non-blocking; a no-op unless a capability topic_id is set.
     SwapAnnouncer.announce_execute(context, reported, filled_quote, exec)
 
-    Checkpoint.put(store, key, %{
-      intent_id: summary.intent_id,
-      status: :in_flight,
-      summary: summary
-    })
+    receipt = %{intent_id: summary.intent_id, status: :in_flight, summary: summary}
+
+    Checkpoint.put(store, key, retained_receipt(context, store, key, receipt))
 
     {:ok, summary}
   end
@@ -217,6 +216,19 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   end
 
   defp assert_settlement_privacy(_request, _exec), do: :ok
+
+  defp retained_receipt(%{composition_attempt_ref: ref}, store, key, receipt)
+       when is_binary(ref) do
+    {:ok, dispatch} = Checkpoint.fetch(store, key)
+    Map.merge(dispatch, Map.take(receipt, [:intent_id, :status]))
+  end
+
+  defp retained_receipt(%{retain_dispatch_checkpoint: true}, store, key, receipt) do
+    {:ok, dispatch} = Checkpoint.fetch(store, key)
+    Map.merge(dispatch, receipt)
+  end
+
+  defp retained_receipt(_, _, _, receipt), do: receipt
 
   defp resolve_checkpoint(context, request) do
     case Map.get(context, :checkpoint) do
@@ -242,7 +254,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
         Application.get_env(
           :raxol_payments,
           :require_checkpoint,
-          Raxol.Payments.Deployment.production?()
+          Deployment.production?()
         )
     end
   end
@@ -382,7 +394,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     end
   end
 
-  defp settlement(params), do: Map.get(params, :settlement, "stealth")
+  defp settlement(params), do: SettlementState.effective_settlement(params)
 
   # Riddler rejects a stealth quote without the recipient's compressed spending
   # and viewing keys (from their ERC-6538 meta-address) and derives the stealth
@@ -436,11 +448,19 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   defp authorize(context, config, request, amount) do
     host = config |> Map.fetch!(:base_url) |> URI.parse() |> Map.get(:host)
 
-    SpendGate.authorize(context, amount,
+    opts = [
       asset: {:token, request.from_chain_id, request.from_token},
       target: {:domain, host},
       metadata: %{protocol: :xochi}
-    )
+    ]
+
+    opts =
+      case context[:composition_attempt_ref] do
+        ref when is_binary(ref) -> [peer_budget: true, reservation_ref: ref] ++ opts
+        _ -> opts
+      end
+
+    SpendGate.authorize(context, amount, opts)
   end
 
   # The stealth address is the one Xochi derived and announced server-side; a

@@ -40,6 +40,9 @@ defmodule Raxol.Payments.Zksar do
   | 0x06 | Non-Membership   | NOT on sanctions list                      |
   """
 
+  alias Raxol.Payments.Eip191
+  alias Raxol.Payments.EIP712
+
   @type proof_type ::
           :compliance
           | :risk_score
@@ -195,8 +198,8 @@ defmodule Raxol.Payments.Zksar do
         [
           "ZKSAR-Attestation-v1",
           Integer.to_string(type_code),
-          Raxol.Payments.EIP712.normalize_address(issuer),
-          Raxol.Payments.EIP712.normalize_address(subject),
+          EIP712.normalize_address(issuer),
+          EIP712.normalize_address(subject),
           Integer.to_string(issued_at),
           Integer.to_string(expires_at),
           Base.encode16(payload, case: :lower)
@@ -204,7 +207,7 @@ defmodule Raxol.Payments.Zksar do
         "\n"
       )
 
-    Raxol.Payments.Eip191.digest(message)
+    Eip191.digest(message)
   end
 
   @doc """
@@ -299,7 +302,7 @@ defmodule Raxol.Payments.Zksar do
   defp recover_signer(digest, signature) do
     with {:ok, {r, s, recovery_id}} <- decode_signature(signature),
          {:ok, pubkey} <- ExSecp256k1.recover(digest, r, s, recovery_id) do
-      {:ok, Raxol.Payments.EIP712.address_from_pubkey(pubkey)}
+      {:ok, EIP712.address_from_pubkey(pubkey)}
     else
       _ -> :error
     end
@@ -310,7 +313,7 @@ defmodule Raxol.Payments.Zksar do
   defp decode_signature(hex) when is_binary(hex) and byte_size(hex) == 130 do
     case Base.decode16(hex, case: :mixed) do
       {:ok, <<r::binary-size(32), s::binary-size(32), v::8>>} ->
-        {:ok, {r, s, Raxol.Payments.Eip191.normalize_recovery_id(v)}}
+        {:ok, {r, s, Eip191.normalize_recovery_id(v)}}
 
       _ ->
         :error
@@ -321,8 +324,8 @@ defmodule Raxol.Payments.Zksar do
 
   defp addr_eq?(a, b) when is_binary(a) and is_binary(b),
     do:
-      Raxol.Payments.EIP712.normalize_address(a) ==
-        Raxol.Payments.EIP712.normalize_address(b)
+      EIP712.normalize_address(a) ==
+        EIP712.normalize_address(b)
 
   defp addr_eq?(_, _), do: false
 end
