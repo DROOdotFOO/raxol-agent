@@ -442,6 +442,31 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     end
   end
 
+  test "v3 accepts extra fractional precision only within the raw deadline limit" do
+    path = ["responseObject", "quoteExpiresAt"]
+
+    for request <- [intent(), exact_token_intent()], separator <- [".", ","] do
+      opts = [exact_token: request["exact"]["side"] == "crypto"]
+
+      for {second, tail, canonical} <- [
+            {"13:05:00", "000000000", "2026-11-16T12:05:00.000000Z"},
+            {"13:04:59", "999999999", "2026-11-16T12:04:59.999999Z"}
+          ] do
+        stamp = "2026-11-16T" <> second <> separator <> tail <> "+01:00"
+        ctx = v3_context(put_in(@v3_body, path, stamp), opts)
+        assert {:ok, [offer]} = Ramps.discover(request, ctx)
+        assert offer.availability["valid_until"] == canonical
+
+        assert {:ok, preview} =
+                 Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+        assert preview.expires_at == canonical
+        late = put_in(@v3_body, path, "2026-11-16T13:05:00" <> separator <> "000000001+01:00")
+        assert_v3_refused(late, offer, request)
+      end
+    end
+  end
+
   test "readiness requires an available offer and a successful matching preview" do
     assert %Ramp.Preview{} = PeerReadiness.verify(intent(), context())
 
