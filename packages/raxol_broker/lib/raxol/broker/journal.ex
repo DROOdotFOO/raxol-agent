@@ -272,9 +272,50 @@ defmodule Raxol.Broker.Journal do
 
   @impl GenServer
   def terminate(_reason, state) do
+    # proc_lib reports the pending mailbox separately from GenServer status.
+    Process.flag(:sensitive, true)
     FileStore.close(state.handle)
   catch
     :exit, _ -> :ok
+  end
+
+  @impl GenServer
+  def format_status(status) do
+    Map.new(status, fn
+      {:state, state} ->
+        {:state,
+         %{
+           status: status_reason(state.status),
+           write_deadline: state.write_deadline,
+           open_group_count: map_size(state.open)
+         }}
+
+      {:reason, reason} ->
+        {:reason, status_reason(reason)}
+
+      {:message, message} ->
+        {:message, Redact.shape(message)}
+
+      {:log, _events} ->
+        {:log, []}
+
+      other ->
+        other
+    end)
+  end
+
+  defp status_reason({:journal_writer_down, reason}),
+    do: {:journal_writer_down, reason_tag(reason)}
+
+  defp status_reason({:writer_stalled, ms}) when is_integer(ms), do: {:writer_stalled, ms}
+  defp status_reason({:damaged, offset}) when is_integer(offset), do: {:damaged, offset}
+  defp status_reason(reason), do: reason_tag(reason)
+
+  defp reason_tag(reason) do
+    case Redact.collapse(reason) do
+      {tag, _detail} -> tag
+      tag -> tag
+    end
   end
 
   @doc """
@@ -958,7 +999,7 @@ defmodule Raxol.Broker.Journal do
 
   @impl GenServer
   def handle_info({:EXIT, writer, reason}, %{handle: %{writer: writer}} = state),
-    do: {:stop, {:journal_writer_down, reason}, state}
+    do: {:stop, {:journal_writer_down, reason_tag(reason)}, state}
 
   def handle_info({:DOWN, ref, :process, pid, _reason}, %{claimant: {pid, ref}} = state) do
     :ets.delete(state.table, :executor_authorization)

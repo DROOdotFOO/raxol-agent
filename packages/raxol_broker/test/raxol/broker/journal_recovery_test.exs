@@ -280,6 +280,67 @@ defmodule Raxol.Broker.JournalRecoveryTest do
   end
 
   describe "lifecycle" do
+    test "status and writer failure reports omit the journal's data", %{
+      opts: opts,
+      path: path,
+      name: name
+    } do
+      journal = start!(opts)
+      writer = writer!(path)
+
+      account = "synthetic-account-267"
+      intent_id = "synthetic-intent-267"
+      context_marker = "synthetic-context-267"
+      pending = "synthetic-pending-267"
+      binding = Journal.authorization(account, [])
+      assert :ok = Journal.claim(name, binding)
+      intent = %{limit("2") | id: intent_id}
+      ctx = context(quotes: %{context_marker => d("1")})
+      assert {:ok, id} = Journal.open_group(intent, ctx, name)
+      markers = [account, binding["policy_digest"], intent_id, context_marker, id]
+
+      status = inspect(:sys.get_status(journal), limit: :infinity, printable_limit: :infinity)
+      status_leaks? = String.contains?(status, markers)
+      status_has_deadline? = String.contains?(status, "write_deadline")
+
+      :ok = :sys.log(journal, true)
+      assert :ok = Journal.claim(name, binding)
+
+      # Queue a message from inside the EXIT handler's debug hook. It
+      # survives until proc_lib builds its separate crash report.
+      :ok =
+        :sys.install(
+          journal,
+          {fn
+             _, {:in, {:EXIT, ^writer, :killed}}, _ ->
+               send(self(), {:pending, pending})
+               :done
+
+             state, _, _ ->
+               state
+           end, nil}
+        )
+
+      log = ExUnit.CaptureLog.capture_log(fn -> kill_writer!(path, journal) end)
+      log_leaks? = String.contains?(log, markers)
+      mailbox_leaks? = String.contains?(log, pending)
+
+      stop_report? =
+        String.contains?(log, "journal_writer_down") and
+          String.contains?(log, Atom.to_string(name))
+
+      assert status_has_deadline?
+      assert stop_report?
+      assert {status_leaks?, log_leaks?, mailbox_leaks?} == {false, false, false}
+
+      assert Enum.any?(records(path), &(&1["group_id"] == id and &1["type"] == "intent"))
+      start!(opts)
+      assert Journal.verify(name) == :ok
+
+      assert %{"type" => "close", "group_id" => ^id, "reason" => "crash_before_verdict"} =
+               List.last(records(path))
+    end
+
     test "a stray message is logged by its tag only", %{opts: opts} do
       pid = start!(opts)
 
