@@ -14,6 +14,7 @@ defmodule Raxol.Broker.Journal.Index do
   # Only recorded notionals are read, never recomputed, so the live index
   # and the one rebuilt on start agree.
 
+  alias Raxol.Broker.Intent
   alias Raxol.Broker.Journal.Groups
 
   @minute_us 60_000_000
@@ -49,6 +50,14 @@ defmodule Raxol.Broker.Journal.Index do
     from = to_us - @minute_us
     spec = [{{{:order, :"$1", :_}, :_}, [{:>, :"$1", from}, {:"=<", :"$1", to_us}], [true]}]
     :ets.select_count(table, spec)
+  end
+
+  @spec proposal_resolution(table(), String.t()) :: String.t() | nil
+  def proposal_resolution(table, group_id) do
+    case :ets.lookup(table, {:proposal_resolution, group_id}) do
+      [{_, resolution}] -> resolution
+      [] -> nil
+    end
   end
 
   @spec intent_placing(table(), String.t()) :: String.t() | nil
@@ -167,8 +176,8 @@ defmodule Raxol.Broker.Journal.Index do
         "resolution" => resolution
       }) do
     case :ets.take(table, {:unresolved, id}) do
-      [{_, entry}] when resolution in ~w(absent declined expired) ->
-        failed(table, entry["intent_id"], id, entry)
+      [{_, entry}] ->
+        resolve(table, id, entry, resolution)
 
       _ ->
         :ok
@@ -176,6 +185,22 @@ defmodule Raxol.Broker.Journal.Index do
   end
 
   def event(_table, _record), do: true
+
+  defp resolve(table, id, %{"intent_id" => intent_id} = entry, resolution) do
+    cond do
+      resolution in ~w(approved placed declined expired) and
+          Intent.agent_proposal_id?(intent_id) ->
+        :ets.insert(table, {{:proposal_resolution, id}, resolution})
+
+        if resolution in ~w(declined expired), do: uncount(table, id, entry), else: :ok
+
+      resolution in ~w(absent declined expired) ->
+        failed(table, intent_id, id, entry)
+
+      true ->
+        :ok
+    end
+  end
 
   defp seq, do: System.unique_integer([:monotonic])
 
@@ -190,7 +215,10 @@ defmodule Raxol.Broker.Journal.Index do
   @spec failed(table(), String.t(), String.t(), map()) :: :ok | {:error, term()}
   def failed(table, intent_id, id, %{"at" => at}) do
     :ets.delete_object(table, {{:intent_placing, intent_id}, id})
+    uncount(table, id, %{"at" => at})
+  end
 
+  defp uncount(table, id, %{"at" => at}) do
     with {:ok, us} <- parse_us(at, {:unindexable_group, id, :at}) do
       :ets.delete(table, {:order, us, id})
       :ok

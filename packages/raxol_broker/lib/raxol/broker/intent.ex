@@ -104,6 +104,20 @@ defmodule Raxol.Broker.Intent do
     params: %{}
   ]
 
+  @agent_proposal_prefix "agent-equity:"
+
+  @doc "Derive a proposal identity from the host's account and logical order ID."
+  @spec agent_proposal_id(String.t(), String.t()) :: String.t()
+  def agent_proposal_id(account, host_id) do
+    digest = :crypto.hash(:sha256, :erlang.term_to_binary({account, host_id}))
+    @agent_proposal_prefix <> Base.encode16(digest, case: :lower)
+  end
+
+  @doc false
+  @spec agent_proposal_id?(term()) :: boolean()
+  def agent_proposal_id?(@agent_proposal_prefix <> <<_digest::binary-size(64)>>), do: true
+  def agent_proposal_id?(_id), do: false
+
   @doc "Every intent kind."
   @spec kinds() :: [kind()]
   def kinds, do: @kinds

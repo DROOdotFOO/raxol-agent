@@ -181,6 +181,17 @@ defmodule Raxol.Broker.Executor do
          do: GenServer.call(server, {:run, intent, context}, :infinity)
   end
 
+  @doc """
+  Submit an equity proposal for a host-bound account. This entry point
+  obtains evidence from the executor and requires Robinhood customer
+  approval regardless of the executor's default configuration.
+  """
+  @spec propose_equity(GenServer.server(), String.t(), Intent.t()) ::
+          result() | {:ok, {:proposal_resolved, String.t()}}
+  def propose_equity(server, account, %Intent{} = intent) when is_binary(account) do
+    GenServer.call(server, {:propose_equity, account, intent}, :infinity)
+  end
+
   @doc "Approve a parked ASK; `by` names who approved (non-empty string)."
   @spec approve(GenServer.server(), String.t(), String.t()) :: result()
   def approve(server, token, by) when is_binary(token) and is_binary(by) and by != "",
@@ -797,6 +808,21 @@ defmodule Raxol.Broker.Executor do
 
   # -- Dispatch -----------------------------------------------------------------
 
+  defp dispatch({:propose_equity, account, intent}, from, %{account: account} = state) do
+    case Policy.normalize(intent, %Context{}) do
+      {:ok, %Intent{provenance: :llm} = intent, context} ->
+        if Review.equity?(intent) and Intent.agent_proposal_id?(intent.id),
+          do: awaiting(run_intent(state, intent, context, true), from),
+          else: {:reply, {:error, :invalid_proposal}, state}
+
+      _ ->
+        {:reply, {:error, :invalid_proposal}, state}
+    end
+  end
+
+  defp dispatch({:propose_equity, _account, _intent}, _from, state),
+    do: {:reply, {:error, :account_mismatch}, state}
+
   defp dispatch({:run, intent, context}, from, state) do
     case Policy.normalize(intent, context) do
       {:ok, intent, context} -> awaiting(run_intent(state, intent, context), from)
@@ -844,12 +870,15 @@ defmodule Raxol.Broker.Executor do
 
   defp complete_stage(
          state,
-         %{stage: :context, intent: intent, authorization: authorization},
+         %{stage: :context, intent: intent, authorization: authorization} = pending,
          {:ok, context, context_at}
        ) do
     with :ok <- port_up(state),
          {:ok, group_id} <- open(state, intent, context, authorization) do
-      pre_review(state, intent, context, group_id, authorization, context_at)
+      pre_review(
+        state,
+        Map.merge(pending, %{group_id: group_id, context: context, context_at: context_at})
+      )
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
@@ -990,31 +1019,45 @@ defmodule Raxol.Broker.Executor do
 
   defp request_kind(_request), do: :request
 
-  defp run_intent(state, intent, context) do
+  defp run_intent(state, intent, context, proposal_only \\ false) do
     with :ok <- port_up(state),
          :ok <- Parked.check_intent(state.parked, intent),
          {:ok, nil} <- placed_before(state, intent),
          {:ok, _tool} <- Review.tool(intent) do
-      start_intent(state, intent, context, authorization(state, intent))
+      start_intent(state, intent, context, authorization(state, intent), proposal_only)
     else
-      {:ok, group_id} when is_binary(group_id) -> {:reply, {:ok, :duplicate}, state}
+      {:ok, group_id} when is_binary(group_id) -> duplicate(state, group_id, proposal_only)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp start_intent(state, intent, _context, :cleanup), do: cleanup_intent(state, intent)
+  defp duplicate(state, group_id, true) do
+    reply =
+      case safe(fn -> Journal.proposal_resolution(group_id, state.journal) end) do
+        {:ok, nil} -> {:ok, :duplicate}
+        {:ok, resolution} -> {:ok, {:proposal_resolved, resolution}}
+        {:error, _reason} = error -> error
+      end
 
-  defp start_intent(state, intent, context, generation) when is_reference(generation) do
+    {:reply, reply, state}
+  end
+
+  defp duplicate(state, _group_id, false), do: {:reply, {:ok, :duplicate}, state}
+
+  defp start_intent(state, intent, _context, :cleanup, false), do: cleanup_intent(state, intent)
+
+  defp start_intent(state, intent, context, generation, proposal_only)
+       when is_reference(generation) do
     context_stage(
       state,
       :context,
-      %{intent: intent, authorization: generation},
+      %{intent: intent, authorization: generation, proposal_only: proposal_only},
       %{context | review_warnings: []},
       intent
     )
   end
 
-  defp start_intent(state, intent, _context, nil) do
+  defp start_intent(state, intent, _context, nil, _proposal_only) do
     case open(state, intent, %Context{policy: state.policy}, nil) do
       {:ok, group_id} -> not_armed(state, group_id)
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1054,15 +1097,18 @@ defmodule Raxol.Broker.Executor do
     end)
   end
 
-  defp pre_review(state, intent, context, group_id, generation, context_at) do
-    if authorization(state, intent) == generation do
-      evaluate_pre_review(state, intent, context, group_id, generation, context_at)
+  defp pre_review(state, %{group_id: group_id} = pending) do
+    if current_attempt?(state, pending) do
+      evaluate_pre_review(state, pending)
     else
       not_armed(state, group_id)
     end
   end
 
-  defp evaluate_pre_review(state, intent, context, group_id, generation, context_at) do
+  defp evaluate_pre_review(
+         state,
+         %{intent: intent, context: context, group_id: group_id} = pending
+       ) do
     verdict = Policy.evaluate(intent, context)
 
     case {append(state, group_id, {:verdict, :pre_review, verdict}), verdict} do
@@ -1082,25 +1128,16 @@ defmodule Raxol.Broker.Executor do
         {:reply, {:deny, group_id, reason}, state}
 
       {:ok, _allow_or_ask} ->
-        review(state, intent, context, group_id, generation, context_at)
+        review(state, pending)
     end
   end
 
-  defp review(state, intent, context, group_id, generation, context_at) do
+  defp review(state, %{intent: intent} = pending) do
     %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
-    task = Task.async(fn -> Review.run(port, catalog, intent, account, timeout) end)
 
-    pending = %{
-      stage: :review,
-      authorization: generation,
-      ref: task.ref,
-      pid: task.pid,
-      intent: intent,
-      context: context,
-      context_at: context_at
-    }
-
-    {:await, Map.put(pending, :group_id, group_id), state}
+    read_stage(state, :review, pending, fn ->
+      Review.run(port, catalog, intent, account, timeout)
+    end)
   end
 
   defp reviewed(state, %{group_id: group_id}, {:error, reason}) do
@@ -1116,12 +1153,25 @@ defmodule Raxol.Broker.Executor do
 
     case append(state, pending.group_id, {:review, response}) do
       :ok ->
-        if current_attempt?(state, pending),
-          do: post_review(state, pending),
-          else: not_armed(state, pending.group_id)
+        finish_review(state, pending, response, warnings)
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
+    end
+  end
+
+  # Only an unambiguous proposal review can enter the post-review path,
+  # including any parked ASK that a human answers later.
+  defp finish_review(state, pending, response, warnings) do
+    cond do
+      not current_attempt?(state, pending) ->
+        not_armed(state, pending.group_id)
+
+      pending.proposal_only and not Review.proposal_confirmed?(response, warnings) ->
+        refuse_place(state, pending.group_id, :customer_approval_unconfirmed)
+
+      true ->
+        post_review(state, pending)
     end
   end
 

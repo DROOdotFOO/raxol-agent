@@ -569,6 +569,48 @@ The dashboard reads the processes registered under their default names;
 `config :raxol_broker, Raxol.Broker.Dashboard, executor: ..., journal: ...`
 names others.
 
+## Equity proposals from an Agent turn
+
+Opt in to the sensitive proposal Action when the host has an authenticated
+Broker executor, the account bound to it, and a stable ID for the user's
+logical order. Supply the same ID for retries, including across turns. Use a
+fresh ID for a separately authorized order. For example, with `backend`,
+`backend_opts`, `executor`, `account_number`, and `request_id` set by the host:
+
+```elixir
+alias Raxol.Agent.{Stream, ToolPolicy}
+alias Raxol.Broker.Actions.ProposeEquity
+
+Stream.react("Propose a regular-hours limit buy for 2 AAPL shares at $125.",
+  backend: backend,
+  backend_opts: backend_opts,
+  actions: [ProposeEquity],
+  context: %{
+    tool_authorizer: ToolPolicy.allowlist(["broker_propose_equity"]),
+    broker_proposal: %{
+      executor: executor,
+      account_number: account_number,
+      intent_id: request_id
+    }
+  }
+)
+|> Enum.to_list()
+```
+
+The Action supports market orders in shares or market buys in dollars, plus
+limit, stop-market, and stop-limit orders in whole shares. The Broker fetches
+its own evidence and requires an armed session, a policy decision and a
+Robinhood review that confirms customer approval without order checks. This
+applies even when ordinary calls on the executor permit direct placement.
+
+`broker_review_required` means a human must answer the Broker ASK through
+the dashboard. `robinhood_approval_pending` means the customer must approve
+or decline in Robinhood. Approval, decline, arming and cancellation stay on
+their operator surfaces. For `duplicate` or `outcome_unknown`, the host can
+inspect the journal and reconcile the existing attempt before acting.
+Reconciliation records confirmed existing orders and declines, and releases
+the policy reservation for a decline while keeping that proposal's ID fenced.
+
 ## Reconciliation
 
 When the executor first connects, and every five minutes after

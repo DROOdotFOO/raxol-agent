@@ -468,6 +468,13 @@ defmodule Raxol.Broker.Journal do
          do: select(fn -> {:ok, Index.intent_placing(server, intent_id)} end)
   end
 
+  @doc "The recorded terminal resolution of a host-bound agent proposal, if known."
+  @spec proposal_resolution(group_id(), server()) :: {:ok, String.t() | nil} | {:error, term()}
+  def proposal_resolution(group_id, server) do
+    with :ok <- healthy(server),
+         do: select(fn -> {:ok, Index.proposal_resolution(server, group_id)} end)
+  end
+
   @doc "Ids of the groups still open (no terminal record), oldest first."
   @spec open_groups(server()) :: {:ok, [group_id()]} | {:error, term()}
   def open_groups(server \\ __MODULE__), do: GenServer.call(server, :open_groups)
@@ -742,7 +749,9 @@ defmodule Raxol.Broker.Journal do
   Record how an unresolved group turned out: `"placed"` or `"approved"` (an
   order exists and keeps counting), or `"absent"`, `"declined"` or
   `"expired"` (none does: the group stops counting and its intent id is
-  free again). `detail` is journaled with it. Only the journal's claimant
+  free again for ordinary orders). Agent proposals retain their identity
+  after a customer decline or expiry. `detail` is journaled with it.
+  Only the journal's claimant
   (the executor) may write one: `{:error, {:not_claimant, group_id}}` for
   any other caller, `{:error, :unclaimed}` when nothing holds the claim.
   """
