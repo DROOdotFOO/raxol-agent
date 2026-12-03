@@ -183,6 +183,54 @@ defmodule Raxol.Broker.AgentTurnDeadlineTest do
     assert Fake.calls(ctx.server, "place_") == []
   end
 
+  test "close before worker exit retains a final receipt or settles its absence exactly once" do
+    rates = %{"mock-1" => %BenchmarkProfile{cost_per_mtok_in: 1.0, cost_per_mtok_out: 2.0}}
+
+    for finish? <- [true, false] do
+      meter = start_supervised!({Meter, rates: rates}, id: {:closing, finish?})
+      test = self()
+      turn = make_ref()
+      Meter.open(meter, turn)
+
+      {worker, monitor} =
+        spawn_monitor(fn ->
+          Meter.observe(meter, turn, :started)
+          send(test, :pending)
+
+          receive do
+            :release ->
+              if finish? do
+                Meter.observe(
+                  meter,
+                  turn,
+                  {:finished, %{model: "mock-1", usage: %{input_tokens: 7, output_tokens: 2}}}
+                )
+              end
+          end
+        end)
+
+      assert_receive :pending
+      close = :gen_server.send_request(meter, {:close, turn})
+      another_close = :gen_server.send_request(meter, {:close, turn})
+      # A subsequent call from this sender proves both closes were handled.
+      before_exit = Meter.snapshot(meter)
+      send(worker, :release)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+      assert {:reply, :ok} = :gen_server.wait_response(close, 1_000)
+      assert {:reply, :ok} = :gen_server.wait_response(another_close, 1_000)
+
+      expected = if finish?, do: {7, 2}, else: {nil, nil}
+
+      assert %{calls: 1, input_tokens: input, output_tokens: output, cost_usd: cost} =
+               Meter.snapshot(meter)
+
+      assert {input, output} == expected
+      if finish?, do: assert_in_delta(cost, 0.000011, 1.0e-12), else: assert(is_nil(cost))
+      assert %{calls: 0} = before_exit
+      assert_meter_settled(meter)
+    end
+  end
+
   test "explicit close and process DOWN settle only once and leave other turns usable" do
     for first <- [:close, :down] do
       meter = start_supervised!({Meter, []}, id: first)
@@ -198,9 +246,11 @@ defmodule Raxol.Broker.AgentTurnDeadlineTest do
         end)
 
       assert_receive :pending
-      if first == :close, do: Meter.close(meter, turn)
+      close = if first == :close, do: :gen_server.send_request(meter, {:close, turn})
+      _ = Meter.snapshot(meter)
       send(worker, :stop)
       assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+      if close, do: assert({:reply, :ok} = :gen_server.wait_response(close, 1_000))
       assert_meter_settled(meter)
       Meter.close(meter, turn)
       assert %{calls: 1, cost_usd: nil} = Meter.snapshot(meter)

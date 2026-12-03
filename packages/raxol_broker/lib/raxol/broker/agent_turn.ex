@@ -99,8 +99,8 @@ defmodule Raxol.Broker.AgentTurn do
       )
       |> Enum.to_list()
     after
-      # The stream cleanup has stopped its worker. Only an outstanding completion
-      # receipt can turn a cancellation into one call with unknown usage.
+      # Stream cleanup signals the worker to stop. If a completion is still
+      # pending, the meter settles it on worker DOWN after its final receipt.
       Meter.close(meter, turn)
     end
   end

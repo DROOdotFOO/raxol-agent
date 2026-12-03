@@ -53,7 +53,13 @@ defmodule Raxol.Broker.AgentTurn.Meter do
         ref = Process.monitor(owner)
 
         state
-        |> put_in([:turns, turn], %{owner_ref: ref, worker_ref: nil, worker: nil, pending: false})
+        |> put_in([:turns, turn], %{
+          owner_ref: ref,
+          worker_ref: nil,
+          worker: nil,
+          pending: false,
+          closing: []
+        })
         |> put_in([:monitors, ref], {turn, :owner})
       end
 
@@ -84,7 +90,18 @@ defmodule Raxol.Broker.AgentTurn.Meter do
     {:reply, :ok, state}
   end
 
-  def handle_call({:close, turn}, _from, state), do: {:reply, :ok, settle(state, turn)}
+  def handle_call({:close, turn}, from, state) do
+    case state.turns[turn] do
+      %{pending: pending, closing: closing} = entry when pending or closing != [] ->
+        # Close comes from the host, so it can arrive ahead of a worker's
+        # final receipt. Worker DOWN is ordered after that worker's messages.
+        {:noreply, put_in(state.turns[turn], %{entry | closing: [from | entry.closing]})}
+
+      _ ->
+        {:reply, :ok, settle(state, turn)}
+    end
+  end
+
   def handle_call({:record, info}, _from, state), do: {:reply, :ok, add_attempt(state, info)}
   def handle_call(:snapshot, _from, state), do: {:reply, state.totals, state}
 
@@ -137,7 +154,9 @@ defmodule Raxol.Broker.AgentTurn.Meter do
         state =
           %{state | turns: turns} |> unmonitor(entry.owner_ref) |> unmonitor(entry.worker_ref)
 
-        if entry.pending, do: add_attempt(state, %{}), else: state
+        state = if entry.pending, do: add_attempt(state, %{}), else: state
+        Enum.each(entry.closing, &GenServer.reply(&1, :ok))
+        state
     end
   end
 
