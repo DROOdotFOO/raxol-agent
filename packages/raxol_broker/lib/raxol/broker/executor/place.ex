@@ -63,12 +63,16 @@ defmodule Raxol.Broker.Executor.Place do
 
   alias Raxol.Agent.Secret
   alias Raxol.Broker.{Intent, Journal}
-  alias Raxol.Broker.Executor.{Port, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.{Port, ProposalEvidence, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.Port.ProposalSession
   alias Raxol.Broker.Tools.Catalog
 
   @failed_codes [-32_700, -32_600, -32_601, -32_602]
 
   @type env :: %{
+          optional(:proposal_only) => boolean(),
+          optional(:deadline) => integer(),
+          optional(:session_token) => String.t(),
           port: Port.t(),
           catalog: Catalog.session(),
           journal: Journal.server(),
@@ -99,8 +103,8 @@ defmodule Raxol.Broker.Executor.Place do
   def run(receipt, %Intent{} = intent, group_id, env) do
     with :ok <- verify(receipt, env.key, intent, group_id),
          {:ok, tool, args} <- permitted_call(intent, env),
-         :ok <- journal(group_id, {:placing}, env.journal) do
-      {status, response} = send_order(tool, args, intent, env)
+         :ok <- journal(group_id, placing_entry(env), env.journal) do
+      {status, response} = guarded_send(tool, args, intent, env)
 
       case journal(group_id, {:order, status, response}, env.journal) do
         :ok -> {:ok, status, response}
@@ -185,11 +189,34 @@ defmodule Raxol.Broker.Executor.Place do
 
   defp verify(_receipt, _key, _intent, _group_id), do: {:error, :invalid_receipt}
 
+  defp placing_entry(%{proposal_only: true} = env), do: {:proposal_placing, env[:deadline]}
+  defp placing_entry(_env), do: {:placing}
+
+  defp guarded_send(_tool, _args, _intent, %{proposal_only: true} = env)
+       when not is_map_key(env, :session_token) or not is_binary(env.session_token),
+       do: {:failed, %{"reason" => "proposal_session_changed", "not_sent" => true}}
+
+  defp guarded_send(tool, args, intent, env) do
+    if is_integer(env[:deadline]) and System.monotonic_time(:millisecond) >= env.deadline,
+      do: {:failed, %{"reason" => "ask_timeout", "not_sent" => true}},
+      else: send_order(tool, args, intent, env)
+  end
+
+  defp order_outcome({:placed, response}, args, _intent, %{proposal_only: true}),
+    do: ProposalEvidence.placement(response, args)
+
+  defp order_outcome(classified, _args, intent, env),
+    do: awaiting_owner(classified, intent, env.customer_approval_required)
+
   defp send_order(tool, args, intent, env) do
     env.port
-    |> Port.call(tool, args, env.timeout)
+    |> Port.call(
+      tool,
+      ProposalSession.place_args(args, env[:session_token], env[:deadline]),
+      env.timeout
+    )
     |> classify(tool)
-    |> awaiting_owner(intent, env.customer_approval_required)
+    |> order_outcome(args, intent, env)
   end
 
   # A place the review marked `customer_approval_required` reaches Robinhood
@@ -217,7 +244,7 @@ defmodule Raxol.Broker.Executor.Place do
 
   defp call_for(%Intent{kind: kind} = intent, account) do
     if Review.equity?(intent) do
-      args = Map.put(Review.order_args(intent, account), "ref_id", ref_id(intent.id))
+      args = equity_args(intent, account)
       {:ok, "place_equity_order", args}
     else
       {:error, {:no_adapter, kind}}
@@ -263,6 +290,7 @@ defmodule Raxol.Broker.Executor.Place do
   # `{:noproc, _}`: the client was already gone when the call was made
   # (`GenServer.call/3` exits `{:noproc, {GenServer, :call, _}}`), so no
   # request was written.
+  defp not_sent?(reason) when reason in [:proposal_session_changed, :ask_timeout], do: true
   defp not_sent?({:port_down, {:noproc, _call}}), do: true
   defp not_sent?({:not_ready, _status}), do: true
   defp not_sent?({:connect_failed, _reason}), do: true
@@ -272,6 +300,11 @@ defmodule Raxol.Broker.Executor.Place do
 
   defp not_sent?(reason),
     do: reason in [:busy, :unmetered_call, :breaker_open, :dns_failed, :no_http_client]
+
+  @doc false
+  @spec equity_args(Intent.t(), String.t()) :: map()
+  def equity_args(intent, account),
+    do: Map.put(Review.order_args(intent, account), "ref_id", ref_id(intent.id))
 
   @doc """
   The `ref_id` sent with a place: a version-8 UUID from the SHA-256 of the

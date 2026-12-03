@@ -7,7 +7,9 @@ defmodule Raxol.Broker.Journal.Groups do
   A group is the records sharing one `group_id`: intent, context snapshot,
   verdicts (`pre_review`, then `post_review`), review responses, approvals of
   an ASK, a `placing` record written just before the order call, and one
-  terminal record. Its outcome:
+  terminal record. The placement outcome is tracked separately from subsequent
+  reconciliation. Marked proposal groups expose only resolutions supported by
+  their recorded placement evidence. The placement outcomes are:
 
   | Outcome | When |
   | --- | --- |
@@ -20,10 +22,13 @@ defmodule Raxol.Broker.Journal.Groups do
   | `:open` | none of the above yet |
 
   An order counts toward notional and order rate from its `placing` record,
-  at the notional recorded there, until an order response says it failed:
+  at the notional recorded there. The index applies resolution records after
+  rebuilding the placement counts:
   `:placed`, `:pending_approval`, `:unknown` and `:in_flight` groups count
   unless their recorded notional is `nil` (cancels).
   """
+
+  alias Raxol.Broker.Executor.ProposalEvidence
 
   defstruct [
     :id,
@@ -94,8 +99,52 @@ defmodule Raxol.Broker.Journal.Groups do
     end
   end
 
+  defp finish(%__MODULE__{placing: %{"proposal_only" => true}, order: %{} = order} = group) do
+    args = ProposalEvidence.journal_args(group.intent, group.placing)
+    id = ProposalEvidence.approval_id(order["response"], args)
+    order = verified_order(order, args)
+
+    {records, _resolved} =
+      Enum.map_reduce(Enum.reverse(group.records), false, fn
+        %{"type" => "order"}, resolved ->
+          {order, resolved}
+
+        %{"type" => "resolve"} = record, resolved ->
+          if not resolved and order["status"] in ~w(unknown pending_approval) and
+               ProposalEvidence.resolution?(record, id, args),
+             do: {record, true},
+             else: {nil, resolved}
+
+        record, resolved ->
+          {record, resolved}
+      end)
+
+    %{
+      group
+      | records: Enum.reject(records, &is_nil/1),
+        order: order,
+        verdicts: Enum.reverse(group.verdicts)
+    }
+  end
+
+  defp finish(%__MODULE__{placing: %{"proposal_only" => true}} = group) do
+    records = Enum.reject(group.records, &(&1["type"] == "resolve"))
+    %{group | records: Enum.reverse(records), verdicts: Enum.reverse(group.verdicts)}
+  end
+
   defp finish(group),
     do: %{group | records: Enum.reverse(group.records), verdicts: Enum.reverse(group.verdicts)}
+
+  defp verified_order(%{"status" => status, "response" => response} = order, args)
+       when status in ~w(placed pending_approval) do
+    case ProposalEvidence.placement(response, args) do
+      {:placed, _} when status == "placed" -> order
+      {:pending_approval, _} when status == "pending_approval" -> order
+      _ -> Map.put(order, "status", "unknown")
+    end
+  end
+
+  defp verified_order(order, _args), do: order
 
   @doc "The group's outcome (see the moduledoc)."
   @spec outcome(t()) :: outcome()

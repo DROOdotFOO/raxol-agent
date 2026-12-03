@@ -13,6 +13,8 @@ defmodule Raxol.Broker.Executor.Parked do
           receipt: ReviewReceipt.t(),
           prompts: prompts(),
           customer_approval_required: boolean(),
+          proposal_only: boolean(),
+          deadline: integer(),
           expires_at: DateTime.t(),
           seq: integer()
         }
@@ -31,6 +33,8 @@ defmodule Raxol.Broker.Executor.Parked do
       receipt: receipt,
       prompts: prompts,
       customer_approval_required: pending.customer_approval_required,
+      proposal_only: pending.proposal_only,
+      deadline: pending.deadline,
       expires_at: expires_at,
       seq: System.unique_integer([:monotonic])
     }

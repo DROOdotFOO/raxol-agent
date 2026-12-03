@@ -14,6 +14,7 @@ defmodule Raxol.Broker.Journal.Index do
   # Only recorded notionals are read, never recomputed, so the live index
   # and the one rebuilt on start agree.
 
+  alias Raxol.Broker.Executor.ProposalEvidence
   alias Raxol.Broker.Journal.Groups
 
   @minute_us 60_000_000
@@ -51,6 +52,35 @@ defmodule Raxol.Broker.Journal.Index do
     :ets.select_count(table, spec)
   end
 
+  @spec proposal_binding(table(), String.t()) :: String.t() | nil
+  def proposal_binding(table, id) do
+    case :ets.lookup(table, {:proposal_binding, id}) do
+      [{_, fingerprint}] -> fingerprint
+      [] -> nil
+    end
+  end
+
+  @spec ordinary_owner?(table(), String.t()) :: boolean()
+  def ordinary_owner?(table, id), do: :ets.member(table, {:ordinary_owner, id})
+
+  @spec remember_ordinary(table(), String.t(), map()) :: :ok
+  def remember_ordinary(table, id, placing) do
+    unless placing["proposal_only"] == true, do: :ets.insert(table, {{:ordinary_owner, id}, true})
+    :ok
+  end
+
+  @spec confirmed_proposal(table(), String.t()) :: true
+  def confirmed_proposal(table, group_id),
+    do: :ets.insert(table, {{:proposal_resolution, group_id}, "placed"})
+
+  @spec proposal_resolution(table(), String.t()) :: String.t() | nil
+  def proposal_resolution(table, group_id) do
+    case :ets.lookup(table, {:proposal_resolution, group_id}) do
+      [{_, resolution}] -> resolution
+      [] -> nil
+    end
+  end
+
   @spec intent_placing(table(), String.t()) :: String.t() | nil
   def intent_placing(table, intent_id) do
     case :ets.lookup(table, {:intent_placing, intent_id}) do
@@ -81,6 +111,12 @@ defmodule Raxol.Broker.Journal.Index do
   # Events are indexed in journal order, so a later record wins. Each entry
   # carries a monotonic sequence number for ordered listings.
   @spec event(table(), map()) :: true
+  def event(table, %{"kind" => "broker", "type" => "intent", "intent" => %{"id" => id}})
+      when is_binary(id) do
+    if is_nil(proposal_binding(table, id)), do: remember_ordinary(table, id, %{})
+    true
+  end
+
   def event(table, %{"kind" => "broker", "type" => "emit"} = record) do
     case record do
       %{"intent" => %{"id" => id} = intent, "strategy_id" => strategy}
@@ -162,26 +198,73 @@ defmodule Raxol.Broker.Journal.Index do
 
   def event(table, %{
         "kind" => "broker",
-        "type" => "resolve",
-        "group_id" => id,
-        "resolution" => resolution
-      }) do
-    case :ets.take(table, {:unresolved, id}) do
-      [{_, entry}] when resolution in ~w(absent declined expired) ->
-        failed(table, entry["intent_id"], id, entry)
+        "type" => "proposal_binding",
+        "intent_id" => id,
+        "fingerprint" => fingerprint
+      })
+      when is_binary(id) and is_binary(fingerprint),
+      do: :ets.insert_new(table, {{:proposal_binding, id}, fingerprint})
 
-      _ ->
-        :ok
+  def event(table, %{"kind" => "broker", "type" => "resolve", "group_id" => id} = record) do
+    if resolution_allowed?(table, record) do
+      case :ets.take(table, {:unresolved, id}) do
+        [{_, entry}] -> resolve(table, id, entry, record["resolution"])
+        [] -> :ok
+      end
+    else
+      :ok
     end
   end
 
   def event(_table, _record), do: true
+
+  @spec resolution_allowed?(table(), map()) :: boolean()
+  def resolution_allowed?(table, %{"group_id" => id} = record) do
+    case :ets.lookup(table, {:unresolved, id}) do
+      [{_, %{"proposal_only" => true, "approval_id" => approval, "proposal_args" => args}}] ->
+        ProposalEvidence.resolution?(record, approval, args)
+
+      _ ->
+        true
+    end
+  end
+
+  @spec proposal_decision(table(), {tuple(), map()}) :: map()
+  def proposal_decision(table, {_key, %{"group_id" => id} = decision}) do
+    case {proposal_resolution(table, id), :ets.lookup(table, {:unresolved, id})} do
+      {resolution, _} when is_binary(resolution) ->
+        Map.put(decision, "outcome", resolution)
+
+      {nil, [{_, %{"proposal_only" => true, "status" => status}}]} ->
+        Map.put(decision, "outcome", status)
+
+      _ ->
+        decision
+    end
+  end
+
+  defp resolve(table, id, %{"intent_id" => intent_id} = entry, resolution) do
+    cond do
+      resolution in ~w(approved placed declined expired) and
+          entry["proposal_only"] == true ->
+        :ets.insert(table, {{:proposal_resolution, id}, resolution})
+
+        if resolution in ~w(declined expired), do: uncount(table, id, entry), else: :ok
+
+      resolution in ~w(absent declined expired) ->
+        failed(table, intent_id, id, entry)
+
+      true ->
+        :ok
+    end
+  end
 
   defp seq, do: System.unique_integer([:monotonic])
 
   @doc "Count a `placing` record written live for group `id`."
   @spec placed(table(), String.t(), String.t(), map()) :: :ok | {:error, term()}
   def placed(table, intent_id, id, placing) do
+    remember_ordinary(table, intent_id, placing)
     :ets.insert(table, {{:intent_placing, intent_id}, id})
     count(table, id, placing)
   end
@@ -190,7 +273,10 @@ defmodule Raxol.Broker.Journal.Index do
   @spec failed(table(), String.t(), String.t(), map()) :: :ok | {:error, term()}
   def failed(table, intent_id, id, %{"at" => at}) do
     :ets.delete_object(table, {{:intent_placing, intent_id}, id})
+    uncount(table, id, %{"at" => at})
+  end
 
+  defp uncount(table, id, %{"at" => at}) do
     with {:ok, us} <- parse_us(at, {:unindexable_group, id, :at}) do
       :ets.delete(table, {:order, us, id})
       :ok
@@ -218,10 +304,17 @@ defmodule Raxol.Broker.Journal.Index do
   end
 
   defp index_intent(_table, %Groups{placing: nil}), do: :ok
-  defp index_intent(_table, %Groups{order: %{"status" => "failed"}}), do: :ok
 
-  defp index_intent(table, %Groups{intent: %{"id" => intent_id}, id: id})
+  defp index_intent(table, %Groups{
+         order: %{"status" => "failed"},
+         intent: %{"id" => id},
+         placing: placing
+       }),
+       do: remember_ordinary(table, id, placing)
+
+  defp index_intent(table, %Groups{intent: %{"id" => intent_id}, id: id, placing: placing})
        when is_binary(intent_id) do
+    remember_ordinary(table, intent_id, placing)
     :ets.insert(table, {{:intent_placing, intent_id}, id})
     :ok
   end

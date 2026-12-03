@@ -119,8 +119,12 @@ defmodule Raxol.Broker.Executor do
   require Logger
 
   alias Raxol.Agent.Secret
+
   alias Raxol.Broker.Executor.{Options, Parked, Place, Port, Read, Review, ReviewReceipt}
+  alias Raxol.Broker.Executor.ProposalEvidence
+
   alias Raxol.Broker.Executor.Port.MCP, as: PortMCP
+  alias Raxol.Broker.Executor.Port.ProposalSession
   alias Raxol.Agent.Auth.Credential
 
   alias Raxol.Broker.{
@@ -179,6 +183,17 @@ defmodule Raxol.Broker.Executor do
   def run(server, %Intent{} = intent, %Context{} = context) do
     with {:ok, intent, context} <- Policy.normalize(intent, context),
          do: GenServer.call(server, {:run, intent, context}, :infinity)
+  end
+
+  @doc """
+  Submit an equity proposal for a host-bound account. This entry point
+  obtains evidence from the executor and requires Robinhood customer
+  approval regardless of the executor's default configuration.
+  """
+  @spec propose_equity(GenServer.server(), String.t(), Intent.t()) ::
+          result() | {:ok, {:proposal_resolved, String.t()}}
+  def propose_equity(server, account, %Intent{} = intent) when is_binary(account) do
+    GenServer.call(server, {:propose_equity, account, intent}, :infinity)
   end
 
   @doc "Approve a parked ASK; `by` names who approved (non-empty string)."
@@ -360,6 +375,7 @@ defmodule Raxol.Broker.Executor do
       restart_port: false,
       client_spec: client_spec,
       port: nil,
+      proposal_session: ProposalSession.new(),
       port_status: :connecting,
       connect: nil,
       catalog: %{},
@@ -566,7 +582,7 @@ defmodule Raxol.Broker.Executor do
   # from `:reconnect_ms`); a task waits for it, so this process keeps
   # answering meanwhile.
   defp connect(state) do
-    case PortMCP.start_client(state.client_spec) do
+    case PortMCP.start_client(ProposalSession.wrap(state.client_spec, state.proposal_session)) do
       {:ok, port} ->
         account = state.account
         task = Task.async(fn -> await_catalog(port, account) end)
@@ -797,10 +813,31 @@ defmodule Raxol.Broker.Executor do
 
   # -- Dispatch -----------------------------------------------------------------
 
+  defp dispatch({:propose_equity, account, intent}, from, %{account: account} = state) do
+    case Policy.normalize(intent, %Context{}) do
+      {:ok, %Intent{provenance: :llm} = intent, context} ->
+        if Review.equity?(intent) and Intent.agent_proposal_id?(intent.id),
+          do: awaiting(bind_proposal(state, intent, context), from),
+          else: {:reply, {:error, :invalid_proposal}, state}
+
+      _ ->
+        {:reply, {:error, :invalid_proposal}, state}
+    end
+  end
+
+  defp dispatch({:propose_equity, _account, _intent}, _from, state),
+    do: {:reply, {:error, :account_mismatch}, state}
+
   defp dispatch({:run, intent, context}, from, state) do
     case Policy.normalize(intent, context) do
-      {:ok, intent, context} -> awaiting(run_intent(state, intent, context), from)
-      {:error, reason} -> {:reply, {:error, reason}, state}
+      {:ok, intent, context} ->
+        case safe(fn -> Journal.ordinary_intent(intent.id, state.journal) end) do
+          :ok -> awaiting(run_intent(state, intent, context), from)
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
+
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
@@ -844,19 +881,25 @@ defmodule Raxol.Broker.Executor do
 
   defp complete_stage(
          state,
-         %{stage: :context, intent: intent, authorization: authorization},
+         %{stage: :context, intent: intent, authorization: authorization} = pending,
          {:ok, context, context_at}
        ) do
     with :ok <- port_up(state),
          {:ok, group_id} <- open(state, intent, context, authorization) do
-      pre_review(state, intent, context, group_id, authorization, context_at)
+      pre_review(
+        state,
+        Map.merge(pending, %{group_id: group_id, context: context, context_at: context_at})
+      )
     else
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
   defp complete_stage(state, %{stage: :approval_context} = pending, {:ok, context, context_at}),
-    do: approved(state, pending.group_id, pending.group, pending.by, context, context_at)
+    do: finish_approval_context(state, pending, context, context_at)
+
+  defp complete_stage(state, %{stage: :proposal_approval_review} = pending, result),
+    do: finish_approval_review(state, pending, result)
 
   defp complete_stage(state, %{stage: :reconcile}, {:ok, resolved}),
     do: {:reply, journal_resolutions(state, resolved), state}
@@ -869,27 +912,36 @@ defmodule Raxol.Broker.Executor do
 
   defp complete_stage(state, %{stage: :place_clock} = pending, {:ok, finished}) do
     with :ok <- placement_epoch(pending.context_at, finished),
-         :ok <- port_up(state) do
-      if current_attempt?(state, pending),
-        do:
-          send_order(
-            state,
-            pending.intent,
-            pending.group_id,
-            pending.receipt,
-            pending.customer_approval_required
-          ),
-        else: not_armed(state, pending.group_id)
+         :ok <- port_up(state),
+         :ok <- authorized_approval(state, pending),
+         :ok <- reviewed_port(state, pending) do
+      handoff_order(state, pending)
     else
-      {:error, reason} -> refuse_place(state, pending.group_id, reason)
+      {:error, reason} -> refuse_approval_place(state, pending, reason)
     end
   end
 
   defp complete_stage(state, %{stage: :place_clock} = pending, {:error, reason}),
-    do: refuse_place(state, pending.group_id, reason)
+    do: refuse_approval_place(state, pending, reason)
 
   defp complete_stage(state, _pending, {:error, reason}),
     do: {:reply, {:error, reason}, state}
+
+  defp handoff_order(state, pending) do
+    handoff =
+      if pending[:proposal_only],
+        do: Map.take(pending, [:proposal_only, :deadline, :reviewed_port, :session_token]),
+        else: %{}
+
+    send_order(
+      unpark_approval(state, pending),
+      pending.intent,
+      pending.group_id,
+      pending.receipt,
+      pending.customer_approval_required,
+      handoff
+    )
+  end
 
   defp stage_crashed(:review, reason), do: {:error, {:review_crashed, reason}}
   defp stage_crashed(stage, reason), do: {:error, {stage, {:crashed, reason}}}
@@ -990,31 +1042,63 @@ defmodule Raxol.Broker.Executor do
 
   defp request_kind(_request), do: :request
 
-  defp run_intent(state, intent, context) do
-    with :ok <- port_up(state),
-         :ok <- Parked.check_intent(state.parked, intent),
-         {:ok, nil} <- placed_before(state, intent),
-         {:ok, _tool} <- Review.tool(intent) do
-      start_intent(state, intent, context, authorization(state, intent))
-    else
-      {:ok, group_id} when is_binary(group_id) -> {:reply, {:ok, :duplicate}, state}
+  defp bind_proposal(state, intent, context) do
+    intent = ProposalEvidence.normalize_terms(intent)
+    fingerprint = intent |> Review.order_args(state.account) |> ProposalEvidence.fingerprint()
+
+    case safe(fn -> Journal.bind_proposal(intent.id, fingerprint, state.journal) end) do
+      :ok -> run_bound_proposal(state, intent, context)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp start_intent(state, intent, _context, :cleanup), do: cleanup_intent(state, intent)
+  defp run_bound_proposal(state, intent, context) do
+    case placed_before(state, intent) do
+      {:ok, id} when is_binary(id) -> duplicate(state, id, true)
+      {:ok, nil} -> run_intent(state, intent, context, true)
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
 
-  defp start_intent(state, intent, context, generation) when is_reference(generation) do
+  defp run_intent(state, intent, context, proposal_only \\ false) do
+    with :ok <- port_up(state),
+         :ok <- Parked.check_intent(state.parked, intent),
+         {:ok, nil} <- placed_before(state, intent),
+         {:ok, _tool} <- Review.tool(intent) do
+      start_intent(state, intent, context, authorization(state, intent), proposal_only)
+    else
+      {:ok, group_id} when is_binary(group_id) -> duplicate(state, group_id, proposal_only)
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  defp duplicate(state, group_id, true) do
+    reply =
+      case safe(fn -> Journal.proposal_resolution(group_id, state.journal) end) do
+        {:ok, nil} -> {:ok, :duplicate}
+        {:ok, resolution} -> {:ok, {:proposal_resolved, resolution}}
+        {:error, _reason} = error -> error
+      end
+
+    {:reply, reply, state}
+  end
+
+  defp duplicate(state, _group_id, false), do: {:reply, {:ok, :duplicate}, state}
+
+  defp start_intent(state, intent, _context, :cleanup, false), do: cleanup_intent(state, intent)
+
+  defp start_intent(state, intent, context, generation, proposal_only)
+       when is_reference(generation) do
     context_stage(
       state,
       :context,
-      %{intent: intent, authorization: generation},
+      %{intent: intent, authorization: generation, proposal_only: proposal_only},
       %{context | review_warnings: []},
       intent
     )
   end
 
-  defp start_intent(state, intent, _context, nil) do
+  defp start_intent(state, intent, _context, nil, _proposal_only) do
     case open(state, intent, %Context{policy: state.policy}, nil) do
       {:ok, group_id} -> not_armed(state, group_id)
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1054,15 +1138,18 @@ defmodule Raxol.Broker.Executor do
     end)
   end
 
-  defp pre_review(state, intent, context, group_id, generation, context_at) do
-    if authorization(state, intent) == generation do
-      evaluate_pre_review(state, intent, context, group_id, generation, context_at)
+  defp pre_review(state, %{group_id: group_id} = pending) do
+    if current_attempt?(state, pending) do
+      evaluate_pre_review(state, pending)
     else
       not_armed(state, group_id)
     end
   end
 
-  defp evaluate_pre_review(state, intent, context, group_id, generation, context_at) do
+  defp evaluate_pre_review(
+         state,
+         %{intent: intent, context: context, group_id: group_id} = pending
+       ) do
     verdict = Policy.evaluate(intent, context)
 
     case {append(state, group_id, {:verdict, :pre_review, verdict}), verdict} do
@@ -1082,26 +1169,25 @@ defmodule Raxol.Broker.Executor do
         {:reply, {:deny, group_id, reason}, state}
 
       {:ok, _allow_or_ask} ->
-        review(state, intent, context, group_id, generation, context_at)
+        review(state, pending)
     end
   end
 
-  defp review(state, intent, context, group_id, generation, context_at) do
+  defp review(state, pending), do: start_review(state, :review, pending)
+
+  defp start_review(state, stage, pending) do
     %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
-    task = Task.async(fn -> Review.run(port, catalog, intent, account, timeout) end)
+    token = if pending.proposal_only, do: ProposalSession.token()
+    pending = Map.merge(pending, %{reviewed_port: port, session_token: token})
 
-    pending = %{
-      stage: :review,
-      authorization: generation,
-      ref: task.ref,
-      pid: task.pid,
-      intent: intent,
-      context: context,
-      context_at: context_at
-    }
-
-    {:await, Map.put(pending, :group_id, group_id), state}
+    read_stage(state, stage, pending, fn ->
+      Review.run(port, catalog, pending.intent, account, timeout, token)
+    end)
   end
+
+  defp reviewed_port(%{port: port}, %{proposal_only: true, reviewed_port: port}), do: :ok
+  defp reviewed_port(_state, %{proposal_only: true}), do: {:error, :proposal_session_changed}
+  defp reviewed_port(_state, _pending), do: :ok
 
   defp reviewed(state, %{group_id: group_id}, {:error, reason}) do
     _ = close_group(state, group_id, :review_failed)
@@ -1116,14 +1202,30 @@ defmodule Raxol.Broker.Executor do
 
     case append(state, pending.group_id, {:review, response}) do
       :ok ->
-        if current_attempt?(state, pending),
-          do: post_review(state, pending),
-          else: not_armed(state, pending.group_id)
+        finish_review(state, pending, response, warnings)
 
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
   end
+
+  # Only an unambiguous proposal review can enter the post-review path,
+  # including any parked ASK that a human answers later.
+  defp finish_review(state, pending, response, warnings) do
+    cond do
+      not current_attempt?(state, pending) ->
+        not_armed(state, pending.group_id)
+
+      pending.proposal_only and not proposal_review?(state, pending.intent, response, warnings) ->
+        refuse_place(state, pending.group_id, :customer_approval_unconfirmed)
+
+      true ->
+        post_review(state, pending)
+    end
+  end
+
+  defp proposal_review?(state, intent, response, warnings),
+    do: ProposalEvidence.reviewed?(response, warnings, Review.order_args(intent, state.account))
 
   defp post_review(state, %{intent: intent, group_id: group_id} = pending) do
     receipt = ReviewReceipt.issue(Secret.reveal(state.key), intent, group_id)
@@ -1148,7 +1250,9 @@ defmodule Raxol.Broker.Executor do
   # whether or not anything shows it.
   defp park(state, %{group_id: group_id} = pending, receipt, prompts) do
     timeout = Keyword.fetch!(state.policy, :ask_timeout)
-    Process.send_after(self(), {:ask_timeout, group_id}, timeout)
+    deadline = System.monotonic_time(:millisecond) + timeout
+    Process.send_after(self(), {:ask_timeout, group_id}, deadline, abs: true)
+    pending = Map.put(pending, :deadline, deadline)
 
     expires_at = DateTime.add(DateTime.utc_now(), timeout, :millisecond)
     parked = Parked.put(state.parked, group_id, pending, receipt, prompts, expires_at)
@@ -1174,7 +1278,8 @@ defmodule Raxol.Broker.Executor do
   # Everything before the approval is journaled leaves the group parked.
   defp approve_parked(state, token, by) do
     with :ok <- port_up(state),
-         {:ok, group} <- Parked.fetch(state.parked, token) do
+         {:ok, group} <- Parked.fetch(state.parked, token),
+         :ok <- live_approval(state, approval_group(group, token)) do
       if current_attempt?(state, group) do
         context_stage(
           state,
@@ -1190,6 +1295,77 @@ defmodule Raxol.Broker.Executor do
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
+
+  defp finish_approval_context(
+         state,
+         %{group: %{proposal_only: true} = group} = pending,
+         context,
+         context_at
+       ) do
+    approval = approval_group(group, pending.group_id)
+
+    with :ok <- authorized_approval(state, approval),
+         :ok <- port_up(state) do
+      attrs = Map.merge(approval, %{context: context, context_at: context_at, by: pending.by})
+      start_review(state, :proposal_approval_review, attrs)
+    else
+      {:error, reason} -> refuse_approval_place(state, approval, reason)
+    end
+  end
+
+  defp finish_approval_context(state, pending, context, context_at),
+    do: approved(state, pending.group_id, pending.group, pending.by, context, context_at)
+
+  defp finish_approval_review(state, pending, result) do
+    with :ok <- authorized_approval(state, pending),
+         {:ok, response, warnings} <- result,
+         true <- proposal_review?(state, pending.intent, response, warnings),
+         :ok <- append(state, pending.group_id, {:review, response}),
+         :ok <-
+           safe(fn ->
+             Journal.record_context(pending.group_id, pending.context, state.journal)
+           end),
+         :ok <- authorized_approval(state, pending),
+         :ok <- append(state, pending.group_id, {:approval, :approved, pending.by}) do
+      recheck(state, pending.group_id, pending, pending.context, pending.context_at)
+    else
+      {:error, reason} -> refuse_approval_place(state, pending, reason)
+      false -> refuse_approval_place(state, pending, :customer_approval_unconfirmed)
+    end
+  end
+
+  defp authorized_approval(state, pending) do
+    with :ok <- live_approval(state, pending) do
+      if current_attempt?(state, pending), do: :ok, else: {:error, :not_armed}
+    end
+  end
+
+  defp approval_group(%{proposal_only: true} = group, token),
+    do: Map.merge(group, %{group_id: token, parked_approval: true})
+
+  defp approval_group(group, _token), do: group
+
+  defp live_approval(state, %{parked_approval: true, group_id: id, deadline: deadline}) do
+    if Map.has_key?(state.parked, id) and System.monotonic_time(:millisecond) < deadline,
+      do: :ok,
+      else: {:error, :ask_timeout}
+  end
+
+  defp live_approval(_state, _pending), do: :ok
+
+  defp unpark_approval(state, %{parked_approval: true, group_id: id}),
+    do: %{state | parked: Parked.delete(state.parked, id)}
+
+  defp unpark_approval(state, _pending), do: state
+
+  defp refuse_approval_place(state, %{parked_approval: true, group_id: id}, :ask_timeout),
+    do: {:reply, {:error, :ask_timeout}, ask_timed_out(state, id)}
+
+  defp refuse_approval_place(state, pending, :not_armed),
+    do: not_armed(unpark_approval(state, pending), pending.group_id)
+
+  defp refuse_approval_place(state, pending, reason),
+    do: refuse_place(unpark_approval(state, pending), pending.group_id, reason)
 
   defp approved(state, group_id, group, by, context, context_at) do
     unparked = %{state | parked: Parked.delete(state.parked, group_id)}
@@ -1217,7 +1393,7 @@ defmodule Raxol.Broker.Executor do
     case {append(state, group_id, {:verdict, :post_review, verdict}), verdict} do
       {{:error, reason}, _verdict} ->
         _ = close_group(state, group_id, :approval_failed)
-        {:reply, {:error, reason}, state}
+        {:reply, {:error, reason}, unpark_approval(state, group)}
 
       {:ok, {:deny, {:drawdown_breaker, detail} = reason}} ->
         Halt.pause(:drawdown_halt,
@@ -1226,10 +1402,10 @@ defmodule Raxol.Broker.Executor do
           detail: %{"group_id" => group_id, "detail" => Codec.term(detail)}
         )
 
-        {:reply, {:deny, group_id, reason}, state}
+        {:reply, {:deny, group_id, reason}, unpark_approval(state, group)}
 
       {:ok, {:deny, reason}} ->
-        {:reply, {:deny, group_id, reason}, state}
+        {:reply, {:deny, group_id, reason}, unpark_approval(state, group)}
 
       {:ok, _ask_answered_or_allow} ->
         place(state, Map.merge(group, %{group_id: group_id, context_at: context_at}))
@@ -1251,10 +1427,10 @@ defmodule Raxol.Broker.Executor do
   defp place(state, %{intent: intent, group_id: group_id} = pending) do
     cond do
       port_up(state) != :ok ->
-        refuse_place(state, group_id, :port_not_ready)
+        refuse_approval_place(state, pending, :port_not_ready)
 
       not current_attempt?(state, pending) ->
-        not_armed(state, group_id)
+        refuse_approval_place(state, pending, :not_armed)
 
       intent.kind in [:cancel, :decline] ->
         send_order(state, intent, group_id, pending.receipt, pending.customer_approval_required)
@@ -1269,6 +1445,11 @@ defmodule Raxol.Broker.Executor do
             :receipt,
             :authorization,
             :customer_approval_required,
+            :proposal_only,
+            :parked_approval,
+            :reviewed_port,
+            :session_token,
+            :deadline,
             :context_at
           ])
 
@@ -1306,20 +1487,23 @@ defmodule Raxol.Broker.Executor do
     {:reply, {:error, :not_armed}, state}
   end
 
+  defp send_order(state, intent, group_id, receipt, customer_approval_required, handoff \\ %{})
+
   defp send_order(
          %{require_customer_approval: true} = state,
          %Intent{kind: kind},
          group_id,
          _receipt,
-         customer_approval_required
+         customer_approval_required,
+         _handoff
        )
        when kind not in [:cancel, :decline] and customer_approval_required != true do
     refuse_place(state, group_id, :customer_approval_unconfirmed)
   end
 
-  defp send_order(state, intent, group_id, receipt, customer_approval_required) do
+  defp send_order(state, intent, group_id, receipt, customer_approval_required, handoff) do
     env = %{
-      port: state.port,
+      port: Map.get(handoff, :reviewed_port, state.port),
       catalog: state.catalog,
       journal: state.journal,
       account: state.account,
@@ -1327,6 +1511,8 @@ defmodule Raxol.Broker.Executor do
       timeout: state.place_timeout,
       customer_approval_required: customer_approval_required
     }
+
+    env = Map.merge(env, handoff)
 
     reply =
       case Place.run(receipt, intent, group_id, env) do
@@ -1364,7 +1550,10 @@ defmodule Raxol.Broker.Executor do
 
       read_stage(state, :reconcile, %{}, fn ->
         {eligible, unbound} = Enum.split_with(entries, &(&1["account_number"] == env.account))
-        {unknown, pending} = Enum.split_with(eligible, &(&1["status"] == "unknown"))
+
+        {unknown, pending} =
+          Enum.split_with(eligible, &(&1["status"] == "unknown" and &1["proposal_only"] != true))
+
         failures = Enum.map(unbound, &resolution_failure(&1, :unverified_account))
 
         {:ok,
@@ -1592,6 +1781,14 @@ defmodule Raxol.Broker.Executor do
   end
 
   defp row_identity(row, key) when is_map(row), do: identity([row[key], row["id"]])
+
+  defp approval_resolution(%{"proposal_only" => true} = entry, approval) do
+    case ProposalEvidence.reconcile(approval, entry["approval_id"], entry["proposal_args"]) do
+      :pending -> []
+      {:ok, resolution, detail} -> [{entry, resolution, detail}]
+      {:error, reason} -> [resolution_failure(entry, reason)]
+    end
+  end
 
   defp approval_resolution(entry, approval) do
     detail = %{

@@ -62,6 +62,7 @@ defmodule Raxol.Broker.Executor.Review do
   """
 
   alias Raxol.Broker.Executor.Port
+  alias Raxol.Broker.Executor.Port.ProposalSession
   alias Raxol.Broker.Intent
   alias Raxol.Broker.Tools.Catalog
 
@@ -98,14 +99,26 @@ defmodule Raxol.Broker.Executor.Review do
   """
   @spec run(Port.t() | nil, Catalog.session(), Intent.t(), String.t(), timeout()) ::
           {:ok, map(), [String.t()]} | {:error, term()}
-  def run(port, catalog, %Intent{} = intent, account, timeout) do
+  def run(port, catalog, intent, account, timeout, token \\ nil)
+
+  @spec run(
+          Port.t() | nil,
+          Catalog.session(),
+          Intent.t(),
+          String.t(),
+          timeout(),
+          String.t() | nil
+        ) ::
+          {:ok, map(), [String.t()]} | {:error, term()}
+  def run(port, catalog, %Intent{} = intent, account, timeout, token) do
     case tool(intent) do
       {:ok, :none} ->
         {:ok, %{"tool" => nil, "note" => "#{intent.kind} has no review tool"}, []}
 
       {:ok, tool} ->
         with :ok <- Catalog.permit(catalog, tool, :review) do
-          port |> Port.call(tool, order_args(intent, account), timeout) |> read(tool)
+          args = ProposalSession.review_args(order_args(intent, account), token)
+          port |> Port.call(tool, args, timeout) |> read(tool)
         end
 
       {:error, _} = error ->
