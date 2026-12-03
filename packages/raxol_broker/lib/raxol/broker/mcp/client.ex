@@ -66,6 +66,8 @@ defmodule Raxol.Broker.MCP.Client do
   alias Raxol.Broker.CredentialStore
   alias Raxol.Broker.MCP.Client.{Backoff, Refresh, State}
   alias Raxol.Broker.Redact
+  alias Raxol.Broker.MCP.HostedReads
+  alias Raxol.Broker.Response
   alias Raxol.Broker.Tools.Catalog
   alias Raxol.MCP.CircuitBreaker
   alias Raxol.MCP.Client, as: Upstream
@@ -123,6 +125,22 @@ defmodule Raxol.Broker.MCP.Client do
     end
   end
 
+  @doc false
+  def hosted_tools(server, timeout) do
+    server
+    |> hosted_request("get_equity_quotes", HostedReads.list_args(), timeout)
+    |> Response.body()
+  end
+
+  @doc false
+  def hosted_read(server, tool, args, scope) do
+    hosted_request(server, tool, HostedReads.read_args(args, scope), @default_call_timeout)
+  end
+
+  defp hosted_request(server, tool, args, timeout) do
+    GenServer.call(server, {:hosted_request, tool, args, timeout}, timeout)
+  end
+
   @doc """
   The authorization `call/3` applies: `:ok` for a tool the capture
   classifies `:read`, `{:error, {:tool_denied, name}}` for anything else.
@@ -157,7 +175,8 @@ defmodule Raxol.Broker.MCP.Client do
       state = %State{
         credential: credential,
         config: config,
-        reservations: Reservation.new(:robinhood_reservations)
+        reservations: Reservation.new(:robinhood_reservations),
+        hosted_reads: HostedReads.new()
       }
 
       {:ok, state, {:continue, :start}}
@@ -219,6 +238,16 @@ defmodule Raxol.Broker.MCP.Client do
     case authorize_tool(name) do
       :ok -> {:noreply, admit(state, from, {:call, name, args}, Backoff.attempt(timeout))}
       denied -> {:reply, denied, state}
+    end
+  end
+
+  def handle_call({:hosted_request, name, args, timeout}, from, state) do
+    mcp = state.config.mcp
+
+    if Keyword.has_key?(mcp, :command) or Keyword.get(mcp, :transport, :http) != :http do
+      {:reply, {:error, :hosted_reads_require_http}, state}
+    else
+      handle_call({:call, name, args, timeout}, from, state)
     end
   end
 
@@ -525,7 +554,7 @@ defmodule Raxol.Broker.MCP.Client do
       ] ++
         Keyword.drop(state.config.mcp, [:name, :url, :headers, :tables, :registry, :fail_fast])
 
-    case Upstream.start_link(spec) do
+    case Upstream.start_link(HostedReads.wrap(spec, state.hosted_reads)) do
       {:ok, pid} ->
         timeout = state.config.connect_timeout
         task = Task.async(fn -> await_tools(pid, timeout) end)

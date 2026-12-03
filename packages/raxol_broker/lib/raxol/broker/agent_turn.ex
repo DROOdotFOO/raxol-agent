@@ -5,9 +5,10 @@ defmodule Raxol.Broker.AgentTurn do
   executor, account and logical order ID. Pass a new prompt for each turn.
   """
 
+  alias Raxol.Agent.Backend.{HTTP, Lumo}
   alias Raxol.Agent.{Stream, ToolPolicy}
   alias Raxol.Broker.Actions.ProposeEquity
-  alias Raxol.Broker.AgentTurn.{Meter, Provenance, Reads}
+  alias Raxol.Broker.AgentTurn.{Lease, Meter, Provenance, Reads}
   alias Raxol.Broker.MCP.Client
 
   @default_timeout 120_000
@@ -25,57 +26,96 @@ defmodule Raxol.Broker.AgentTurn do
       when is_binary(prompt) do
     stream_opts = Keyword.take(opts, [:backend, :backend_opts, :system_prompt, :max_iterations])
 
-    with false <- Stream.native_tool_loop?(stream_opts),
-         {:ok, live} <- available_reads(client) do
-      run_framework(prompt, binding, live, stream_opts, opts)
+    with :ok <- backend_supported(stream_opts),
+         {:ok, deadline} <- turn_deadline(opts),
+         {:ok, live} <- available_reads(client, deadline) do
+      run_framework(prompt, binding, live, stream_opts, opts[:meter], deadline)
     else
-      true -> [{:error, :native_tool_loop_unsupported}]
       {:error, reason} -> [{:error, reason}]
     end
   end
 
-  defp available_reads(client) do
-    Client.list_tools(client)
+  defp turn_deadline(opts) do
+    case Keyword.get(opts, :timeout, @default_timeout) do
+      timeout when is_integer(timeout) and timeout > 0 ->
+        {:ok, System.monotonic_time(:millisecond) + min(timeout, @default_timeout)}
+
+      _ ->
+        {:error, :timeout}
+    end
+  end
+
+  defp backend_supported(opts) do
+    case opts[:backend] do
+      HTTP ->
+        if HTTP.framework_tools?(opts[:backend_opts] || []),
+          do: :ok,
+          else: {:error, :unsupported_broker_backend}
+
+      Lumo ->
+        {:error, :unsupported_broker_backend}
+
+      _ ->
+        if Stream.native_tool_loop?(opts), do: {:error, :native_tool_loop_unsupported}, else: :ok
+    end
+  end
+
+  defp available_reads(client, deadline) do
+    Client.hosted_tools(client, max(deadline - System.monotonic_time(:millisecond), 0))
   catch
+    :exit, {:timeout, _call} -> {:error, :timeout}
     :exit, _reason -> {:error, :read_client_unavailable}
   end
 
-  defp run_framework(prompt, binding, live, stream_opts, opts) do
+  defp run_framework(prompt, binding, live, stream_opts, meter, deadline) do
     reads = Reads.actions(binding.client, live)
     turn = Provenance.start()
-    meter = Keyword.get(opts, :meter)
-    deadline = System.monotonic_time(:millisecond) + Keyword.get(opts, :timeout, @default_timeout)
+    owner = self()
+    proposal = ProposeEquity.__action_meta__().name
+    names = Enum.map(reads, & &1.name)
+    Meter.open(meter, turn)
 
     context = %{
       broker_proposal: Map.take(binding, [:executor, :account_number, :intent_id]),
       broker_turn: turn,
-      tool_authorizer: authorize(reads, deadline),
-      tool_turn_usage_sink: &Meter.record(meter, &1)
+      broker_turn_owner: owner,
+      broker_turn_deadline: deadline,
+      tool_authorizer: authorize(proposal, names),
+      tool_batch_context: fn context, calls ->
+        Map.put(context, :broker_read_batch, Enum.any?(calls, &(&1["name"] in names)))
+      end,
+      completion_observer: &Meter.observe(meter, turn, &1)
     }
 
-    prompt
-    |> Stream.react(stream_opts ++ [actions: [ProposeEquity | reads], context: context])
-    |> Enum.map(&tap(&1, fn event -> record_completion(meter, event) end))
+    try do
+      prompt
+      |> Stream.react(
+        stream_opts ++ [actions: [ProposeEquity | reads], context: context, deadline: deadline]
+      )
+      |> Enum.to_list()
+    after
+      # The stream cleanup has stopped its worker. Only an outstanding completion
+      # receipt can turn a cancellation into one call with unknown usage.
+      Meter.close(meter, turn)
+    end
   end
 
-  defp record_completion(meter, {:done, info}), do: Meter.record(meter, info)
-
-  defp record_completion(_meter, {:error, reason})
-       when reason in [:max_iterations_reached, :no_backend],
-       do: :ok
-
-  defp record_completion(_meter, {:error, {:invalid_backend, _reason}}), do: :ok
-  defp record_completion(meter, {:error, _reason}), do: Meter.record(meter, %{})
-  defp record_completion(_meter, _event), do: :ok
-
-  defp authorize(reads, deadline) do
-    permitted =
-      ToolPolicy.allowlist([ProposeEquity.__action_meta__().name | Enum.map(reads, & &1.name)])
+  defp authorize(proposal, names) do
+    permitted = ToolPolicy.allowlist([proposal | names])
 
     fn action, params, context ->
-      if System.monotonic_time(:millisecond) < deadline,
-        do: permitted.(action, params, context),
-        else: {:deny, :turn_deadline}
+      lease = {context.broker_turn_owner, self(), context.broker_turn_deadline}
+
+      cond do
+        Lease.check(lease) != :ok ->
+          {:deny, :turn_deadline}
+
+        action == ProposeEquity and context.broker_read_batch ->
+          {:deny, :retry_after_read_results}
+
+        true ->
+          permitted.(action, params, context)
+      end
     end
   end
 end

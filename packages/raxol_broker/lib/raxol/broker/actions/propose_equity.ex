@@ -58,7 +58,7 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
 
     with true <- Map.keys(params) -- @input_fields == [],
          {:ok, intent} <- build_intent(params, opts) do
-      submit(executor, account, intent)
+      submit(executor, account, intent, lease(context))
     else
       _ -> {:error, :invalid_equity_terms}
     end
@@ -126,8 +126,13 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
 
   defp order_intent(_type, _side, _symbol, _terms, _opts), do: {:error, :invalid_equity_terms}
 
-  defp submit(executor, account, intent) do
-    executor |> Executor.propose_equity(account, intent) |> status()
+  defp lease(%{broker_turn_owner: owner, broker_turn_deadline: deadline}),
+    do: {owner, self(), deadline}
+
+  defp lease(_context), do: nil
+
+  defp submit(executor, account, intent, lease) do
+    executor |> Executor.propose_equity(account, intent, lease) |> status()
   catch
     :exit, _reason -> {:ok, %{status: "outcome_unknown"}}
   end

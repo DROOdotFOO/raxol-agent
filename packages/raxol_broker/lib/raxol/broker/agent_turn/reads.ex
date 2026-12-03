@@ -4,10 +4,11 @@ defmodule Raxol.Broker.AgentTurn.Reads do
   alias Raxol.Agent.Action.Dynamic
   alias Raxol.Broker.AgentTurn.Provenance
   alias Raxol.Broker.{Feed, Intent, Response, Tools}
+  alias Raxol.Broker.MCP.Client
   alias Raxol.Broker.Tools.Catalog
 
-  def actions(client, live) do
-    available = MapSet.new(live, & &1.name)
+  def actions(client, %{"scope" => scope, "names" => live}) do
+    available = MapSet.new(live)
 
     for %{"name" => tool} = captured <- Catalog.recorded_tools(),
         tool in Provenance.tools(),
@@ -17,15 +18,16 @@ defmodule Raxol.Broker.AgentTurn.Reads do
         name: tool,
         description: captured["description"],
         input_schema: Catalog.schema(tool),
-        invoke: fn params, %{broker_turn: turn} -> read(client, turn, tool, params) end
+        invoke: fn params, %{broker_turn: turn} -> read(client, scope, turn, tool, params) end
       }
     end
   end
 
-  defp read(client, turn, tool, params) do
+  defp read(client, scope, turn, tool, params) do
     args = Map.new(params, fn {key, value} -> {to_string(key), value} end)
 
-    with {:ok, body} <- client |> Tools.call(tool, args) |> Response.body(),
+    with :ok <- Tools.validate(tool, args),
+         {:ok, body} <- client |> Client.hosted_read(tool, args, scope) |> Response.body(),
          {:ok, output} <- payload(tool, args, body) do
       source = Provenance.record(turn, tool)
       {:ok, %{source: source, untrusted: Provenance.external?(tool), data: output}}

@@ -1,6 +1,7 @@
 defmodule Raxol.Broker.Executor.Port.ProposalSession do
   @moduledoc false
 
+  alias Raxol.Broker.AgentTurn.Lease
   alias Raxol.MCP.Client.Transport.Http.Exchange
 
   # Consumed inside the HTTP exchange wrapper, before serializing to the peer.
@@ -15,6 +16,14 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
 
   def place_args(args, nil, _deadline), do: args
   def place_args(args, token, deadline), do: Map.put(args, @marker, ["place", token, deadline])
+
+  def bind_lease(_table, _token, nil), do: :ok
+
+  def bind_lease(table, token, lease) do
+    :ets.select_replace(table, [
+      {{:review, token, :"$1", nil}, [], [{{:review, token, :"$1", {:const, lease}}}]}
+    ])
+  end
 
   def wrap(spec, table) do
     exchange = Keyword.get(spec, :exchange, &Exchange.run/3)
@@ -54,7 +63,7 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   # The upstream client can replace a legacy session without changing its
   # PID. Compare the actual outgoing session header at the HTTP boundary.
   defp forward(table, binding, "review", token, _deadline, dispatch) do
-    :ets.insert(table, {:review, token, nil})
+    :ets.insert(table, {:review, token, nil, nil})
     result = dispatch.()
 
     with {_, _, {:ok, session}} <- binding,
@@ -62,7 +71,7 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
          {:ok, echoed} <- session_header(headers),
          true <- is_nil(echoed) or echoed == session do
       :ets.select_replace(table, [
-        {{:review, token, nil}, [], [{:const, {:review, token, binding}}]}
+        {{:review, token, nil, nil}, [], [{:const, {:review, token, binding, nil}}]}
       ])
     end
 
@@ -71,10 +80,8 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
 
   defp forward(table, binding, "place", token, deadline, dispatch) do
     case {:ets.take(table, :review), binding} do
-      {[{:review, ^token, binding}], {_, _, {:ok, _}} = binding} ->
-        if is_integer(deadline) and System.monotonic_time(:millisecond) >= deadline,
-          do: {:error, :ask_timeout},
-          else: dispatch.()
+      {[{:review, ^token, binding, lease}], {_, _, {:ok, _}} = binding} ->
+        with :ok <- ask_live(deadline), :ok <- Lease.check(lease), do: dispatch.()
 
       _ ->
         {:error, :proposal_session_changed}
@@ -83,6 +90,12 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
 
   defp forward(_table, _binding, _tool, _token, _deadline, _dispatch),
     do: {:error, :proposal_session_changed}
+
+  defp ask_live(deadline) when is_integer(deadline) do
+    if System.monotonic_time(:millisecond) >= deadline, do: {:error, :ask_timeout}, else: :ok
+  end
+
+  defp ask_live(_deadline), do: :ok
 
   defp rotate(table, port) do
     replacement = {:connection, port, make_ref()}

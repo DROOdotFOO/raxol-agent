@@ -19,35 +19,104 @@ defmodule Raxol.Broker.AgentTurn.Meter do
   @doc "Start a meter with optional `:name` and `:rates`."
   def start_link(opts \\ []) do
     rates = Keyword.get(opts, :rates, %{})
-    Agent.start_link(fn -> {rates, @empty} end, Keyword.take(opts, [:name]))
+    Agent.start_link(fn -> {rates, @empty, %{}} end, Keyword.take(opts, [:name]))
   end
 
   @doc false
-  def record(nil, _info), do: :ok
+  def open(server, turn),
+    do: update(server, fn {r, t, active} -> {r, t, Map.put(active, turn, false)} end)
 
-  def record(server, info) do
-    usage = Map.get(info, :usage)
-    input = count(usage, @input)
-    output = count(usage, @output)
-    model = Map.get(info, :model)
-
-    Agent.update(server, fn {rates, totals} ->
-      cost = price(Map.get(rates, model), input, output)
-
-      {rates,
-       %{
-         calls: totals.calls + 1,
-         input_tokens: add(totals.input_tokens, input),
-         output_tokens: add(totals.output_tokens, output),
-         cost_usd: add(totals.cost_usd, cost)
-       }}
+  @doc false
+  def observe(server, turn, :started) do
+    update(server, fn {rates, totals, active} ->
+      {rates, totals, Map.replace(active, turn, true)}
     end)
+  end
+
+  def observe(server, turn, {:finished, info}) do
+    update(server, fn {rates, totals, active} ->
+      if active[turn] do
+        {rates, accumulate(totals, rates, info), Map.replace!(active, turn, false)}
+      else
+        {rates, totals, active}
+      end
+    end)
+  end
+
+  @doc false
+  def close(server, turn) do
+    update(server, fn {rates, totals, active} ->
+      {pending, active} = Map.pop(active, turn)
+      totals = if pending, do: accumulate(totals, rates, %{}), else: totals
+      {rates, totals, active}
+    end)
+  end
+
+  @doc false
+  def record(server, info) do
+    update(server, fn {rates, totals, active} ->
+      {rates, accumulate(totals, rates, info), active}
+    end)
+  end
+
+  defp update(nil, _fun), do: :ok
+
+  defp update(server, fun) do
+    Agent.update(server, fun)
   catch
     :exit, _reason -> :ok
   end
 
+  defp accumulate(totals, rates, info) do
+    usage = Map.get(info, :usage)
+    {input, ordinary_rate?} = input_usage(usage)
+    output = count(usage, @output)
+    model = Map.get(info, :model)
+
+    cost =
+      if ordinary_rate? and is_binary(model) and model != "",
+        do: price(Map.get(rates, model), input, output)
+
+    %{
+      calls: totals.calls + 1,
+      input_tokens: add(totals.input_tokens, input),
+      output_tokens: add(totals.output_tokens, output),
+      cost_usd: add(totals.cost_usd, cost)
+    }
+  end
+
+  # OpenAI-style prompt totals are inclusive. Anthropic reports the cache
+  # counters alongside (and outside) its ordinary input token count.
+  defp input_usage(usage) do
+    cached = cache_count(usage, :cache_read_input_tokens)
+    created = cache_count(usage, :cache_creation_input_tokens)
+    ordinary_rate? = cached == 0 and created == 0 and not nested_cache?(usage)
+
+    case count(usage, [:prompt_tokens]) do
+      nil -> {count(usage, @input) |> add(cached) |> add(created), ordinary_rate?}
+      inclusive -> {inclusive, ordinary_rate?}
+    end
+  end
+
+  defp nested_cache?(usage) when is_map(usage) do
+    Enum.any?([:prompt_tokens_details, :input_tokens_details], fn key ->
+      details = Map.get(usage, key, Map.get(usage, Atom.to_string(key)))
+      count(details, [:cached_tokens]) not in [nil, 0]
+    end)
+  end
+
+  defp nested_cache?(_usage), do: false
+
+  defp cache_count(usage, key) when is_map(usage) do
+    if Map.has_key?(usage, key) or Map.has_key?(usage, Atom.to_string(key)),
+      do: count(usage, [key]),
+      else: 0
+  end
+
+  defp cache_count(_usage, _key), do: 0
+
   @doc "Read model call count, token totals and estimated USD."
-  def snapshot(server), do: Agent.get(server, fn {_rates, totals} -> totals end)
+  def snapshot(server), do: Agent.get(server, fn {_rates, totals, _active} -> totals end)
 
   @doc false
   def lines(nil), do: []

@@ -2,7 +2,7 @@ defmodule Raxol.Broker.AgentTurnTest do
   use Raxol.Broker.Test.ExecutorCase, async: true
 
   alias Raxol.Agent.{AIBackend, BenchmarkProfile}
-  alias Raxol.Agent.Backend.Mock
+  alias Raxol.Agent.Backend.{HTTP, Mock}
   alias Raxol.Broker.{AgentTurn, Executor, Intent, Journal}
   alias Raxol.Broker.AgentTurn.Meter
   alias Raxol.Broker.Journal.Codec
@@ -30,7 +30,11 @@ defmodule Raxol.Broker.AgentTurnTest do
     @impl true
     def complete(messages, opts) do
       send(Keyword.fetch!(opts, :test), {:definitions, Keyword.fetch!(opts, :tools)})
-      Mock.complete(messages, opts)
+
+      case opts[:complete] do
+        fun when is_function(fun, 1) -> fun.(messages)
+        _ -> Mock.complete(messages, opts)
+      end
     end
 
     @impl true
@@ -211,11 +215,11 @@ defmodule Raxol.Broker.AgentTurnTest do
   test "an expired hosted turn cannot use either tool capability", ctx do
     calls = Fake.calls(ctx.fake)
 
-    assert [
-             %{result: {:error, {:tool_denied, @quote, :turn_deadline}}},
-             %{result: {:error, {:tool_denied, @proposal, :turn_deadline}}}
-           ] =
-             turn(ctx, "expired", [[{@quote, @quote_args}, {@proposal, @order}]], timeout: 0)
+    assert [{:error, :timeout}] =
+             AgentTurn.run("Expired.", Map.put(ctx.binding, :intent_id, "expired"),
+               backend: Mock,
+               timeout: 0
+             )
 
     assert Fake.calls(ctx.fake) == calls
   end
@@ -246,6 +250,279 @@ defmodule Raxol.Broker.AgentTurnTest do
 
     assert %{calls: 1, input_tokens: nil, output_tokens: nil, cost_usd: nil} =
              Meter.snapshot(meter)
+  end
+
+  test "mixed batches defer the proposal in either order until the result is in context", ctx do
+    filing = {"get_sec_filing", %{"filing_id" => "offline"}}
+    propose = {@proposal, @order}
+    put_read(ctx.fake, "get_sec_filing", %{"text" => "Example exhibit."})
+
+    for {batch, id} <- [{[filing, propose], "read-first"}, {[propose, filing], "proposal-first"}] do
+      assert [first, second, %{result: %{status: "broker_review_required"}}] =
+               turn(ctx, id, [batch, [propose]])
+
+      assert Enum.map([first, second], & &1.name) == Enum.map(batch, &elem(&1, 0))
+
+      assert Enum.any?([first, second], fn result ->
+               result.result == {:error, {:tool_denied, @proposal, :retry_after_read_results}}
+             end)
+
+      {_group, intent} = recorded(ctx, id)
+      assert intent["provenance"]["sources"] == ["get_sec_filing:1"]
+    end
+
+    assert Fake.calls(ctx.fake, "place_") == []
+  end
+
+  test "a failed read in a mixed batch adds no provenance to the subsequent proposal", ctx do
+    assert [
+             %{result: {:error, :broker_read_failed}},
+             %{result: {:error, {:tool_denied, @proposal, :retry_after_read_results}}},
+             %{result: %{status: "robinhood_approval_pending"}}
+           ] =
+             turn(ctx, "failed-batch", [
+               [{"get_sec_filing", %{}}, {@proposal, @order}],
+               [{@proposal, @order}]
+             ])
+
+    {_group, intent} = recorded(ctx, "failed-batch")
+    assert intent["provenance"]["sources"] == []
+  end
+
+  test "missing metadata excludes a read and a change after advertisement revokes dispatch",
+       ctx do
+    for initial <- [:missing, :allowed] do
+      metadata = Agent.start_link(fn -> initial end) |> elem(1)
+
+      client =
+        start_supervised!({Client, changing_metadata_opts(ctx.fake, metadata)}, id: initial)
+
+      binding = %{ctx.binding | client: client}
+
+      events =
+        AgentTurn.run("Check live metadata.", Map.put(binding, :intent_id, to_string(initial)),
+          backend: RecordedBackend,
+          backend_opts: [
+            test: self(),
+            tool_calls_fn: fn ->
+              unless Process.put(:requested_quote, true) do
+                Agent.update(metadata, fn _ -> :revoked end)
+                [call(@quote, @quote_args)]
+              end
+            end
+          ]
+        )
+
+      assert_receive {:definitions, definitions}
+
+      assert initial == :allowed ==
+               Enum.any?(definitions, &(get_in(&1, ["function", "name"]) == @quote))
+
+      assert [%{result: {:error, _}}] = tool_results(events)
+      refute Enum.any?(Fake.calls(ctx.fake), &match?({@quote, _}, &1))
+      flush_definitions()
+    end
+  end
+
+  test "a different MCP session cannot use the advertised read scope", ctx do
+    binding = Map.put(ctx.binding, :intent_id, "session-change")
+
+    events =
+      AgentTurn.run("Check session binding.", binding,
+        backend: RecordedBackend,
+        backend_opts: [
+          test: self(),
+          tool_calls_fn: fn ->
+            unless Process.put(:requested_quote, true) do
+              %{inner: client} = :sys.get_state(binding.client)
+              :sys.replace_state(client, &put_in(&1.handle.session_id, "replacement-session"))
+              [call(@quote, @quote_args)]
+            end
+          end
+        ]
+      )
+
+    assert [%{result: {:error, :broker_read_failed}}] = tool_results(events)
+    refute Enum.any?(Fake.requests(ctx.fake), &match?({"tools/call", @quote, _}, &1))
+  end
+
+  test "backend sentinel errors count once and a real framework cap adds no completion", ctx do
+    ambiguous = start_supervised!({Meter, []}, id: :ambiguous)
+    capped = start_supervised!({Meter, []}, id: :capped)
+    binding = Map.put(ctx.binding, :intent_id, "sentinels")
+
+    assert [{:error, :max_iterations_reached}] =
+             AgentTurn.run("Backend stop.", binding,
+               backend: Mock,
+               backend_opts: [error: :max_iterations_reached],
+               meter: ambiguous
+             )
+
+    assert %{calls: 1, input_tokens: nil, cost_usd: nil} = Meter.snapshot(ambiguous)
+
+    events =
+      AgentTurn.run("Framework cap.", binding,
+        backend: Mock,
+        backend_opts: [tool_calls: [call(@quote, @quote_args)]],
+        max_iterations: 1,
+        meter: capped
+      )
+
+    assert List.last(events) == {:error, :max_iterations_reached}
+    assert %{calls: 1, input_tokens: input, output_tokens: 0} = Meter.snapshot(capped)
+    assert is_integer(input)
+  end
+
+  test "reported separate cache categories count once and change the known pricing basis", ctx do
+    rates = %{"recorded" => %BenchmarkProfile{cost_per_mtok_in: 1.0, cost_per_mtok_out: 2.0}}
+    separate = start_supervised!({Meter, rates: rates}, id: :separate)
+    inclusive = start_supervised!({Meter, rates: rates}, id: :inclusive)
+
+    inputs = [
+      {separate,
+       %{
+         "input_tokens" => 10,
+         "cache_read_input_tokens" => 90,
+         "cache_creation_input_tokens" => 100,
+         "output_tokens" => 5
+       }},
+      {inclusive,
+       %{
+         "prompt_tokens" => 200,
+         "prompt_tokens_details" => %{"cached_tokens" => 90},
+         "completion_tokens" => 5
+       }}
+    ]
+
+    for {meter, usage} <- inputs do
+      AgentTurn.run("Recorded usage.", Map.put(ctx.binding, :intent_id, "usage"),
+        backend: RecordedBackend,
+        backend_opts: [
+          test: self(),
+          complete: fn _ ->
+            {:ok, %{content: "done", metadata: %{model: "recorded"}, usage: usage}}
+          end
+        ],
+        meter: meter
+      )
+
+      assert %{calls: 1, input_tokens: 200, output_tokens: 5, cost_usd: nil} =
+               Meter.snapshot(meter)
+    end
+  end
+
+  test "OpenAI-compatible HTTP sends the tools, dispatches a wire call and meters a billed length error",
+       ctx do
+    rates = %{"wire-billed" => %BenchmarkProfile{cost_per_mtok_in: 1.0, cost_per_mtok_out: 2.0}}
+    meter = start_supervised!({Meter, rates: rates})
+    test = self()
+
+    adapter = fn req ->
+      send(test, {:wire_request, req.body |> IO.iodata_to_binary() |> Jason.decode!()})
+      {index, _} = Process.get(:wire_round, {0, nil})
+      Process.put(:wire_round, {index + 1, nil})
+
+      choice =
+        if index == 0 do
+          %{
+            "message" => %{
+              "tool_calls" => [
+                %{
+                  "id" => "quote-wire",
+                  "function" => %{"name" => @quote, "arguments" => Jason.encode!(@quote_args)}
+                }
+              ]
+            }
+          }
+        else
+          %{"message" => %{"content" => ""}, "finish_reason" => "length"}
+        end
+
+      body = %{
+        "model" => "wire-billed",
+        "choices" => [choice],
+        "usage" => %{"prompt_tokens" => 20, "completion_tokens" => 5}
+      }
+
+      {req, Req.Response.new(status: 200, body: body)}
+    end
+
+    events =
+      AgentTurn.run("Recorded wire.", Map.put(ctx.binding, :intent_id, "wire"),
+        backend: HTTP,
+        backend_opts: [
+          base_url: "http://offline.invalid",
+          req_plugins: [&%{&1 | adapter: adapter}]
+        ],
+        meter: meter
+      )
+
+    assert_receive {:wire_request, %{"tools" => tools}}
+    assert Enum.any?(tools, &(get_in(&1, ["function", "name"]) == @quote))
+    assert_receive {:wire_request, %{"messages" => messages}}
+    assert Enum.any?(messages, &String.contains?(&1["content"], "get_equity_quotes:1"))
+    assert [%{result: %{source: "get_equity_quotes:1"}}] = tool_results(events)
+    assert {:error, reason} = List.last(events)
+    assert is_binary(reason)
+
+    assert %{calls: 2, input_tokens: 40, output_tokens: 10, cost_usd: cost} =
+             Meter.snapshot(meter)
+
+    assert_in_delta cost, 0.00006, 1.0e-12
+  end
+
+  test "unsupported HTTP providers are refused before the request", ctx do
+    plugin = fn _ -> flunk("unsupported provider attempted to build a request") end
+
+    for provider <- [:anthropic, :kimi, :ollama] do
+      assert [{:error, :unsupported_broker_backend}] =
+               AgentTurn.run("No request.", Map.put(ctx.binding, :intent_id, "unsupported"),
+                 backend: HTTP,
+                 backend_opts: [provider: provider, req_plugins: [plugin]]
+               )
+    end
+  end
+
+  defp changing_metadata_opts(fake, metadata) do
+    original = Fake.mcp_opts(fake)
+
+    exchange = fn target, request, bounds ->
+      result = original[:exchange].(target, request, bounds)
+
+      case {Jason.decode!(IO.iodata_to_binary(request.body)), result} do
+        {%{"method" => "tools/list", "id" => id}, {:ok, response}} ->
+          mode = Agent.get(metadata, & &1)
+          tools = Enum.map(Catalog.recorded_tools(), &amend_read(&1, mode))
+          body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => %{"tools" => tools}})
+
+          headers = [
+            {"content-type", "application/json"}
+            | List.keydelete(response.headers, "content-type", 0)
+          ]
+
+          {:ok, %{response | headers: headers, body: body}}
+
+        _ ->
+          result
+      end
+    end
+
+    Fake.client_opts(fake, mcp: Keyword.put(original, :exchange, exchange))
+  end
+
+  defp amend_read(%{"name" => @quote} = tool, :missing), do: Map.delete(tool, "annotations")
+
+  defp amend_read(%{"name" => @quote} = tool, :revoked),
+    do: put_in(tool, ["annotations", "readOnlyHint"], false)
+
+  defp amend_read(tool, _mode), do: tool
+
+  defp flush_definitions do
+    receive do
+      {:definitions, _} -> flush_definitions()
+    after
+      0 -> :ok
+    end
   end
 
   defp recorded(ctx, id) do

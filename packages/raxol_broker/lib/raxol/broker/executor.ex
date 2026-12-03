@@ -120,6 +120,7 @@ defmodule Raxol.Broker.Executor do
 
   alias Raxol.Agent.Secret
 
+  alias Raxol.Broker.AgentTurn.Lease
   alias Raxol.Broker.Executor.{Options, Parked, Place, Port, Read, Review, ReviewReceipt}
   alias Raxol.Broker.Executor.ProposalEvidence
 
@@ -193,7 +194,12 @@ defmodule Raxol.Broker.Executor do
   @spec propose_equity(GenServer.server(), String.t(), Intent.t()) ::
           result() | {:ok, {:proposal_resolved, String.t()}}
   def propose_equity(server, account, %Intent{} = intent) when is_binary(account) do
-    GenServer.call(server, {:propose_equity, account, intent}, :infinity)
+    propose_equity(server, account, intent, nil)
+  end
+
+  @doc false
+  def propose_equity(server, account, %Intent{} = intent, lease) when is_binary(account) do
+    GenServer.call(server, {:propose_equity, account, intent, lease}, :infinity)
   end
 
   @doc "Approve a parked ASK; `by` names who approved (non-empty string)."
@@ -813,21 +819,21 @@ defmodule Raxol.Broker.Executor do
 
   # -- Dispatch -----------------------------------------------------------------
 
-  defp dispatch({:propose_equity, account, intent}, from, %{account: account} = state) do
-    case Policy.normalize(intent, %Context{}) do
-      {:ok, %Intent{provenance: provenance} = intent, context}
-      when provenance == :llm or
-             (is_tuple(provenance) and elem(provenance, 0) == :model_turn) ->
-        if Review.equity?(intent) and Intent.agent_proposal_id?(intent.id),
-          do: awaiting(bind_proposal(state, intent, context), from),
-          else: {:reply, {:error, :invalid_proposal}, state}
-
-      _ ->
-        {:reply, {:error, :invalid_proposal}, state}
+  defp dispatch({:propose_equity, account, intent, lease}, from, %{account: account} = state) do
+    with :ok <- Lease.check(lease),
+         {:ok, %Intent{provenance: provenance} = intent, context}
+         when provenance == :llm or
+                (is_tuple(provenance) and elem(provenance, 0) == :model_turn) <-
+           Policy.normalize(intent, %Context{}),
+         true <- Review.equity?(intent) and Intent.agent_proposal_id?(intent.id) do
+      awaiting(bind_proposal(state, intent, context, lease), from)
+    else
+      {:error, :turn_deadline} = error -> {:reply, error, state}
+      _ -> {:reply, {:error, :invalid_proposal}, state}
     end
   end
 
-  defp dispatch({:propose_equity, _account, _intent}, _from, state),
+  defp dispatch({:propose_equity, _account, _intent, _lease}, _from, state),
     do: {:reply, {:error, :account_mismatch}, state}
 
   defp dispatch({:run, intent, context}, from, state) do
@@ -886,7 +892,8 @@ defmodule Raxol.Broker.Executor do
          %{stage: :context, intent: intent, authorization: authorization} = pending,
          {:ok, context, context_at}
        ) do
-    with :ok <- port_up(state),
+    with :ok <- Lease.check(pending[:lease]),
+         :ok <- port_up(state),
          {:ok, group_id} <- open(state, intent, context, authorization) do
       pre_review(
         state,
@@ -913,7 +920,8 @@ defmodule Raxol.Broker.Executor do
     do: incomplete_halt(state, previous, reason)
 
   defp complete_stage(state, %{stage: :place_clock} = pending, {:ok, finished}) do
-    with :ok <- placement_epoch(pending.context_at, finished),
+    with :ok <- Lease.check(pending[:lease]),
+         :ok <- placement_epoch(pending.context_at, finished),
          :ok <- port_up(state),
          :ok <- authorized_approval(state, pending),
          :ok <- reviewed_port(state, pending) do
@@ -932,7 +940,8 @@ defmodule Raxol.Broker.Executor do
   defp handoff_order(state, pending) do
     handoff =
       if pending[:proposal_only],
-        do: Map.take(pending, [:proposal_only, :deadline, :reviewed_port, :session_token]),
+        do:
+          Map.take(pending, [:proposal_only, :deadline, :reviewed_port, :session_token, :lease]),
         else: %{}
 
     send_order(
@@ -1044,30 +1053,30 @@ defmodule Raxol.Broker.Executor do
 
   defp request_kind(_request), do: :request
 
-  defp bind_proposal(state, intent, context) do
+  defp bind_proposal(state, intent, context, lease) do
     intent = ProposalEvidence.normalize_terms(intent)
     fingerprint = intent |> Review.order_args(state.account) |> ProposalEvidence.fingerprint()
 
     case safe(fn -> Journal.bind_proposal(intent.id, fingerprint, state.journal) end) do
-      :ok -> run_bound_proposal(state, intent, context)
+      :ok -> run_bound_proposal(state, intent, context, lease)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp run_bound_proposal(state, intent, context) do
+  defp run_bound_proposal(state, intent, context, lease) do
     case placed_before(state, intent) do
       {:ok, id} when is_binary(id) -> duplicate(state, id, true)
-      {:ok, nil} -> run_intent(state, intent, context, true)
+      {:ok, nil} -> run_intent(state, intent, context, true, lease)
       {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
-  defp run_intent(state, intent, context, proposal_only \\ false) do
+  defp run_intent(state, intent, context, proposal_only \\ false, lease \\ nil) do
     with :ok <- port_up(state),
          :ok <- Parked.check_intent(state.parked, intent),
          {:ok, nil} <- placed_before(state, intent),
          {:ok, _tool} <- Review.tool(intent) do
-      start_intent(state, intent, context, authorization(state, intent), proposal_only)
+      start_intent(state, intent, context, authorization(state, intent), proposal_only, lease)
     else
       {:ok, group_id} when is_binary(group_id) -> duplicate(state, group_id, proposal_only)
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1087,20 +1096,21 @@ defmodule Raxol.Broker.Executor do
 
   defp duplicate(state, _group_id, false), do: {:reply, {:ok, :duplicate}, state}
 
-  defp start_intent(state, intent, _context, :cleanup, false), do: cleanup_intent(state, intent)
+  defp start_intent(state, intent, _context, :cleanup, false, _lease),
+    do: cleanup_intent(state, intent)
 
-  defp start_intent(state, intent, context, generation, proposal_only)
+  defp start_intent(state, intent, context, generation, proposal_only, lease)
        when is_reference(generation) do
     context_stage(
       state,
       :context,
-      %{intent: intent, authorization: generation, proposal_only: proposal_only},
+      %{intent: intent, authorization: generation, proposal_only: proposal_only, lease: lease},
       %{context | review_warnings: []},
       intent
     )
   end
 
-  defp start_intent(state, intent, _context, nil, _proposal_only) do
+  defp start_intent(state, intent, _context, nil, _proposal_only, _lease) do
     case open(state, intent, %Context{policy: state.policy}, nil) do
       {:ok, group_id} -> not_armed(state, group_id)
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -1141,10 +1151,10 @@ defmodule Raxol.Broker.Executor do
   end
 
   defp pre_review(state, %{group_id: group_id} = pending) do
-    if current_attempt?(state, pending) do
-      evaluate_pre_review(state, pending)
-    else
-      not_armed(state, group_id)
+    cond do
+      Lease.check(pending[:lease]) != :ok -> refuse_place(state, group_id, :turn_deadline)
+      current_attempt?(state, pending) -> evaluate_pre_review(state, pending)
+      true -> not_armed(state, group_id)
     end
   end
 
@@ -1215,6 +1225,9 @@ defmodule Raxol.Broker.Executor do
   # including any parked ASK that a human answers later.
   defp finish_review(state, pending, response, warnings) do
     cond do
+      Lease.check(pending[:lease]) != :ok ->
+        refuse_place(state, pending.group_id, :turn_deadline)
+
       not current_attempt?(state, pending) ->
         not_armed(state, pending.group_id)
 
@@ -1241,7 +1254,10 @@ defmodule Raxol.Broker.Executor do
         {:reply, {:deny, group_id, reason}, state}
 
       {:ok, {:ask, prompts}} ->
-        park(state, pending, receipt, prompts)
+        case Lease.check(pending[:lease]) do
+          :ok -> park(state, pending, receipt, prompts)
+          {:error, reason} -> refuse_place(state, group_id, reason)
+        end
 
       {:ok, {:allow, _intent}} ->
         place(state, Map.put(pending, :receipt, receipt))
@@ -1452,6 +1468,7 @@ defmodule Raxol.Broker.Executor do
             :reviewed_port,
             :session_token,
             :deadline,
+            :lease,
             :context_at
           ])
 
@@ -1515,6 +1532,7 @@ defmodule Raxol.Broker.Executor do
     }
 
     env = Map.merge(env, handoff)
+    ProposalSession.bind_lease(state.proposal_session, env[:session_token], env[:lease])
 
     reply =
       case Place.run(receipt, intent, group_id, env) do

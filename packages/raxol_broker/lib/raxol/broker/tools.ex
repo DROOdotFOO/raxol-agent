@@ -45,7 +45,8 @@ defmodule Raxol.Broker.Tools do
     end
   end
 
-  defp validate(tool, args) do
+  @doc false
+  def validate(tool, args) do
     with :ok <- Schema.validate(Catalog.schema(tool), args),
          :ok <- one_of(exactly_one(tool), args),
          :ok <- nonempty_selection(tool, args),

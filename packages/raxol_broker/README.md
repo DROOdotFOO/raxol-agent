@@ -587,7 +587,23 @@ events = Raxol.Broker.AgentTurn.run(
 ```
 
 The hosted turn offers live, catalogued quote, filing, alert and scanner
-reads and the guarded equity proposal below. The frozen Robinhood catalog
+reads and the guarded equity proposal below. The host checks a fresh list
+on the authenticated HTTP session when advertising and sending reads. A
+mixed read and proposal batch defers the proposal to the next model round
+so its provenance describes results already delivered to that model.
+
+Use an OpenAI-compatible configuration of `Raxol.Agent.Backend.HTTP` or
+a framework backend that accepts Agent function tool definitions and returns
+framework tool calls. The hosted entry point refuses built-in Anthropic,
+Kimi, Ollama and Lumo configurations before model invocation.
+
+The turn timeout bounds the initial proposal. A timed-out turn cannot
+initiate a delayed write. A request already handed to the provider may
+have an unknown outcome and remains subject to Broker reconciliation.
+An ASK that has already parked starts the existing, separate human
+approval window.
+
+The frozen Robinhood catalog
 has no dedicated news read. News returned inside a supported external
 result, such as a filing exhibit, inherits that read’s source. A proposal
 after an external read requires Broker review or is denied by policy.
@@ -600,8 +616,13 @@ supervision and supply the same process as `:meter` to the turn and the
 dashboard options. Optional `:rates` maps billed model names to Agent
 `BenchmarkProfile` input and output USD rates per million tokens. The
 dashboard shows in-memory model token totals and estimated cost separately
-from deterministic policy’s zero model cost. Missing token counts or
-prices appear as unknown.
+from deterministic policy’s zero model cost. Each call represents one
+framework backend completion attempt, including an unresolved in-progress
+completion, even when the backend retries transport requests. Missing
+token counts or prices appear as unknown. Inclusive prompt counts already
+include cache hits, and separate cache counters add to the input total.
+The two-rate profile leaves cost unknown when actual usage includes cached
+tokens that need different rates.
 
 ## Equity proposals from an Agent turn
 
