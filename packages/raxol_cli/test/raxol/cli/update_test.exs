@@ -7,7 +7,8 @@ defmodule Raxol.CLI.UpdateTest do
   provenance off; the provenance tests keep the default (required) and
   serve the real `raxol-cli-v0.2.10` attestation.
   """
-  use ExUnit.Case, async: true
+  # stderr capture shares the VM device with the other CLI tests.
+  use ExUnit.Case, async: false
 
   import ExUnit.CaptureIO
 
