@@ -124,6 +124,7 @@ defmodule Raxol.Broker.Executor do
   alias Raxol.Broker.Executor.ProposalEvidence
 
   alias Raxol.Broker.Executor.Port.MCP, as: PortMCP
+  alias Raxol.Broker.Executor.Port.ProposalSession
   alias Raxol.Agent.Auth.Credential
 
   alias Raxol.Broker.{
@@ -374,6 +375,7 @@ defmodule Raxol.Broker.Executor do
       restart_port: false,
       client_spec: client_spec,
       port: nil,
+      proposal_session: ProposalSession.new(),
       port_status: :connecting,
       connect: nil,
       catalog: %{},
@@ -580,7 +582,7 @@ defmodule Raxol.Broker.Executor do
   # from `:reconnect_ms`); a task waits for it, so this process keeps
   # answering meanwhile.
   defp connect(state) do
-    case PortMCP.start_client(state.client_spec) do
+    case PortMCP.start_client(ProposalSession.wrap(state.client_spec, state.proposal_session)) do
       {:ok, port} ->
         account = state.account
         task = Task.async(fn -> await_catalog(port, account) end)
@@ -911,7 +913,8 @@ defmodule Raxol.Broker.Executor do
   defp complete_stage(state, %{stage: :place_clock} = pending, {:ok, finished}) do
     with :ok <- placement_epoch(pending.context_at, finished),
          :ok <- port_up(state),
-         :ok <- authorized_approval(state, pending) do
+         :ok <- authorized_approval(state, pending),
+         :ok <- reviewed_port(state, pending) do
       handoff_order(state, pending)
     else
       {:error, reason} -> refuse_approval_place(state, pending, reason)
@@ -927,7 +930,7 @@ defmodule Raxol.Broker.Executor do
   defp handoff_order(state, pending) do
     handoff =
       if pending[:proposal_only],
-        do: Map.take(pending, [:proposal_only, :deadline]),
+        do: Map.take(pending, [:proposal_only, :deadline, :reviewed_port, :session_token]),
         else: %{}
 
     send_order(
@@ -1162,13 +1165,21 @@ defmodule Raxol.Broker.Executor do
     end
   end
 
-  defp review(state, %{intent: intent} = pending) do
-    %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
+  defp review(state, pending), do: start_review(state, :review, pending)
 
-    read_stage(state, :review, pending, fn ->
-      Review.run(port, catalog, intent, account, timeout)
+  defp start_review(state, stage, pending) do
+    %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
+    token = if pending.proposal_only, do: ProposalSession.token()
+    pending = Map.merge(pending, %{reviewed_port: port, session_token: token})
+
+    read_stage(state, stage, pending, fn ->
+      Review.run(port, catalog, pending.intent, account, timeout, token)
     end)
   end
+
+  defp reviewed_port(%{port: port}, %{proposal_only: true, reviewed_port: port}), do: :ok
+  defp reviewed_port(_state, %{proposal_only: true}), do: {:error, :proposal_session_changed}
+  defp reviewed_port(_state, _pending), do: :ok
 
   defp reviewed(state, %{group_id: group_id}, {:error, reason}) do
     _ = close_group(state, group_id, :review_failed)
@@ -1287,12 +1298,8 @@ defmodule Raxol.Broker.Executor do
 
     with :ok <- authorized_approval(state, approval),
          :ok <- port_up(state) do
-      %{port: port, catalog: catalog, account: account, review_timeout: timeout} = state
       attrs = Map.merge(approval, %{context: context, context_at: context_at, by: pending.by})
-
-      read_stage(state, :proposal_approval_review, attrs, fn ->
-        Review.run(port, catalog, group.intent, account, timeout)
-      end)
+      start_review(state, :proposal_approval_review, attrs)
     else
       {:error, reason} -> refuse_approval_place(state, approval, reason)
     end
@@ -1432,6 +1439,8 @@ defmodule Raxol.Broker.Executor do
             :customer_approval_required,
             :proposal_only,
             :parked_approval,
+            :reviewed_port,
+            :session_token,
             :deadline,
             :context_at
           ])
@@ -1486,7 +1495,7 @@ defmodule Raxol.Broker.Executor do
 
   defp send_order(state, intent, group_id, receipt, customer_approval_required, handoff) do
     env = %{
-      port: state.port,
+      port: Map.get(handoff, :reviewed_port, state.port),
       catalog: state.catalog,
       journal: state.journal,
       account: state.account,
@@ -1766,7 +1775,7 @@ defmodule Raxol.Broker.Executor do
   defp row_identity(row, key) when is_map(row), do: identity([row[key], row["id"]])
 
   defp approval_resolution(%{"proposal_only" => true} = entry, approval) do
-    case ProposalEvidence.reconcile(approval, entry["approval_id"], entry["account_number"]) do
+    case ProposalEvidence.reconcile(approval, entry["approval_id"], entry["proposal_args"]) do
       :pending -> []
       {:ok, resolution, detail} -> [{entry, resolution, detail}]
       {:error, reason} -> [resolution_failure(entry, reason)]

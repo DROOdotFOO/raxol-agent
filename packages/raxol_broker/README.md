@@ -619,7 +619,9 @@ The Broker requires an armed session, a policy decision and a Robinhood
 review confirming customer approval, matching terms and empty order checks.
 A human Broker ASK requires a fresh upstream review after the operator starts
 approval. The parked request, monotonic deadline and armed authorization are
-checked through the final handoff. The captured Robinhood interface exposes
+checked through the final handoff. The write also requires the same MCP
+transport and session that carried the qualifying review. The captured
+Robinhood interface exposes
 separate review and placement operations. An upstream setting may still
 change between them. The placement reply is checked for an unexpected direct
 order, which the operator can find in the journal as `unexpected_direct_order`.
@@ -635,13 +637,15 @@ tool-result events. The Action returns the following model-facing statuses.
 | `refused` | Broker or provider refused the attempt. |
 | `customer_approval_unconfirmed` | Review did not establish a matching, clean proposal-only path. |
 | `proposal_terms_conflict` | The ID already belongs to different terms. |
+| `proposal_identity_conflict` | The identity belongs to an ordinary Broker intent. |
 | `outcome_unknown` | Submission or its result could not be established. Inspect the journal and call `Executor.reconcile/2`. |
 | `duplicate` | The existing journal fence prevented another submission. |
 | `existing_order` | Evidence confirmed an order. |
 | `robinhood_declined` or `robinhood_approval_expired` | Reconciliation confirmed that the proposal ended without an order. |
 
 A matching replay of an unresolved attempt returns `duplicate`. A matching
-replay after reconciliation can return the recorded outcome without a write.
+replay of a confirmed order returns `existing_order`, including after
+restart. Reconciled declines and expiries also replay without another write.
 Missing approval identity can leave an unknown attempt fenced and unresolved.
 
 ## Reconciliation

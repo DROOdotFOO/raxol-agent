@@ -6,7 +6,7 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   @approval "customer_approval_required"
   @decimal_fields ~w(quantity dollar_amount limit_price stop_price)
   @term_fields ~w(symbol side type) ++ @decimal_fields
-  @binding_fields ~w(account_number time_in_force market_hours)
+  @binding_fields ~w(account_number time_in_force market_hours ref_id)
   @approved ~w(approved auto_approved auto-approved)
   @order_states ~w(new unconfirmed queued confirmed partially_filled filled cancelled canceled rejected failed expired voided)
 
@@ -42,9 +42,7 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   end
 
   defp consistent_review?(layer, args) do
-    Enum.all?(Map.take(layer, @term_fields ++ @binding_fields), fn {key, value} ->
-      matches_term?(key, value, args[key])
-    end) and
+    request_matches?(layer, args) and
       Enum.all?(Map.take(layer, [@approval | ~w(order_checks alerts warnings errors)]), fn
         {@approval, flag} -> flag == true
         {"order_checks", checks} -> checks in [[], %{}]
@@ -61,9 +59,9 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
 
   defp matches_term?(_key, value, expected), do: value == expected
 
-  def placement(response, account) do
+  def placement(response, args) do
     with {:ok, layers} <- layers(response),
-         true <- Enum.all?(layers, &account_matches?(&1, account)),
+         true <- Enum.all?(layers, &request_matches?(&1, args)),
          {:ok, detail} <- disposition(layers),
          true <- Enum.any?(layers, &(disposition([&1]) == {:ok, detail})) do
       case detail do
@@ -87,9 +85,9 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   end
 
   # A conflicting identity or state cannot be used to query a proposal.
-  def approval_id(response, account) do
+  def approval_id(response, args) do
     with {:ok, layers} <- layers(response),
-         true <- Enum.all?(layers, &account_matches?(&1, account)),
+         true <- Enum.all?(layers, &request_matches?(&1, args)),
          {:ok, detail} <- disposition(layers),
          false <- detail.order_id != nil and detail.state in ~w(pending declined expired) do
       detail.approval_id
@@ -98,11 +96,14 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
     end
   end
 
-  def reconcile(row, expected_id, account) do
+  def reconcile(row, expected_id, args) do
     row = Map.put(row, "approval_id", Map.get(row, "approval_id") || row["id"])
 
-    with true <- account_matches?(row, account),
-         {:ok, %{approval_id: ^expected_id} = detail} <- disposition([row]),
+    layers = envelope_layers(row)
+
+    with true <- Enum.all?(layers, &request_matches?(&1, args)),
+         {:ok, %{approval_id: ^expected_id} = detail} <- disposition(layers),
+         true <- Enum.any?(layers, &(disposition([&1]) == {:ok, detail})),
          true <- same_alias?(row["id"], expected_id) do
       reconcile_detail(detail)
     else
@@ -125,8 +126,22 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   defp same_alias?(nil, _expected), do: true
   defp same_alias?(id, expected), do: id == expected
 
-  defp account_matches?(layer, account),
-    do: same_alias?(layer["account_number"], account)
+  defp request_matches?(layer, %{"account_number" => account} = args) when is_binary(account) do
+    terms_match?(layer, args) and
+      case Map.fetch(layer, "args") do
+        :error -> true
+        {:ok, %{} = echoed} -> terms_match?(echoed, args)
+        _ -> false
+      end
+  end
+
+  defp request_matches?(_layer, _args), do: false
+
+  defp terms_match?(layer, args) do
+    Enum.all?(Map.take(layer, @term_fields ++ @binding_fields), fn {key, value} ->
+      matches_term?(key, value, args[key])
+    end)
+  end
 
   defp disposition(layers) do
     with {:ok, approval} <- value(layers, ["approval_id"]),
@@ -154,8 +169,7 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
     Enum.reduce_while(blocks, {:ok, []}, fn
       %{"type" => "text", "text" => text}, {:ok, acc} when is_binary(text) ->
         case Jason.decode(text) do
-          {:ok, %{"data" => %{} = data} = body} -> {:cont, {:ok, [body, data | acc]}}
-          {:ok, %{} = body} -> {:cont, {:ok, [body | acc]}}
+          {:ok, %{} = body} -> {:cont, {:ok, envelope_layers(body) ++ acc}}
           _ -> {:halt, :error}
         end
 
@@ -165,4 +179,7 @@ defmodule Raxol.Broker.Executor.ProposalEvidence do
   end
 
   defp layers(_response), do: :error
+
+  defp envelope_layers(%{"data" => %{} = data} = body), do: [body | envelope_layers(data)]
+  defp envelope_layers(body), do: [body]
 end

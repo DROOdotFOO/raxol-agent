@@ -142,6 +142,7 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
 
   defp status({:ok, %{status: :pending_approval}}), do: summary("robinhood_approval_pending")
   defp status({:error, :proposal_terms_conflict}), do: summary("proposal_terms_conflict")
+  defp status({:error, :proposal_identity_conflict}), do: summary("proposal_identity_conflict")
 
   defp status({:error, _reason}), do: summary("refused")
 

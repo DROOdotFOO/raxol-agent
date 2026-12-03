@@ -59,6 +59,19 @@ defmodule Raxol.Broker.Journal.Index do
     end
   end
 
+  @spec ordinary_owner?(table(), String.t()) :: boolean()
+  def ordinary_owner?(table, id), do: :ets.member(table, {:ordinary_owner, id})
+
+  @spec remember_ordinary(table(), String.t(), map()) :: :ok
+  def remember_ordinary(table, id, placing) do
+    unless placing["proposal_only"] == true, do: :ets.insert(table, {{:ordinary_owner, id}, true})
+    :ok
+  end
+
+  @spec confirmed_proposal(table(), String.t()) :: true
+  def confirmed_proposal(table, group_id),
+    do: :ets.insert(table, {{:proposal_resolution, group_id}, "placed"})
+
   @spec proposal_resolution(table(), String.t()) :: String.t() | nil
   def proposal_resolution(table, group_id) do
     case :ets.lookup(table, {:proposal_resolution, group_id}) do
@@ -97,6 +110,12 @@ defmodule Raxol.Broker.Journal.Index do
   # Events are indexed in journal order, so a later record wins. Each entry
   # carries a monotonic sequence number for ordered listings.
   @spec event(table(), map()) :: true
+  def event(table, %{"kind" => "broker", "type" => "intent", "intent" => %{"id" => id}})
+      when is_binary(id) do
+    if is_nil(proposal_binding(table, id)), do: remember_ordinary(table, id, %{})
+    true
+  end
+
   def event(table, %{"kind" => "broker", "type" => "emit"} = record) do
     case record do
       %{"intent" => %{"id" => id} = intent, "strategy_id" => strategy}
@@ -223,6 +242,7 @@ defmodule Raxol.Broker.Journal.Index do
   @doc "Count a `placing` record written live for group `id`."
   @spec placed(table(), String.t(), String.t(), map()) :: :ok | {:error, term()}
   def placed(table, intent_id, id, placing) do
+    remember_ordinary(table, intent_id, placing)
     :ets.insert(table, {{:intent_placing, intent_id}, id})
     count(table, id, placing)
   end
@@ -262,10 +282,17 @@ defmodule Raxol.Broker.Journal.Index do
   end
 
   defp index_intent(_table, %Groups{placing: nil}), do: :ok
-  defp index_intent(_table, %Groups{order: %{"status" => "failed"}}), do: :ok
 
-  defp index_intent(table, %Groups{intent: %{"id" => intent_id}, id: id})
+  defp index_intent(table, %Groups{
+         order: %{"status" => "failed"},
+         intent: %{"id" => id},
+         placing: placing
+       }),
+       do: remember_ordinary(table, id, placing)
+
+  defp index_intent(table, %Groups{intent: %{"id" => intent_id}, id: id, placing: placing})
        when is_binary(intent_id) do
+    remember_ordinary(table, intent_id, placing)
     :ets.insert(table, {{:intent_placing, intent_id}, id})
     :ok
   end

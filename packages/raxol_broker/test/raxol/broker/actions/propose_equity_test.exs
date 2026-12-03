@@ -258,12 +258,22 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
     assert {:ok, [%{resolution: "declined"}]} = Executor.reconcile(executor)
     assert {:ok, nil} = Journal.placing_for_intent(intent.id, ctx.journal)
 
+    assert status(executor, "ordinary", %{@order | "quantity" => "3"}) ==
+             "proposal_identity_conflict"
+
+    assert [_] = place_args(fake)
+
     GenServer.stop(executor)
     restart_journal!(ctx)
     assert {:ok, nil} = Journal.placing_for_intent(intent.id, ctx.journal)
     assert {:ok, notional} = Journal.today_notional(~U[2026-10-02 04:00:00Z], ctx.journal)
     assert Decimal.eq?(notional, d("0"))
     executor = start_executor!(%{ctx | server: fake})
+
+    assert status(executor, "ordinary", %{@order | "quantity" => "3"}) ==
+             "proposal_identity_conflict"
+
+    assert [_] = place_args(fake)
     :ok = Fake.trade_approvals(fake, false)
     assert {:ok, %{status: :placed}} = Executor.run(executor, intent, context())
   end
@@ -377,6 +387,7 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
 
     executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
     assert status(executor, "direct") == "existing_order"
+    assert status(executor, "direct") == "existing_order"
     assert {:ok, []} = Journal.unresolved(ctx.journal)
 
     assert Enum.any?(
@@ -395,7 +406,7 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
     restart_journal!(ctx)
     assert {:ok, []} = Journal.unresolved(ctx.journal)
     executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
-    assert status(executor, "direct") == "duplicate"
+    assert status(executor, "direct") == "existing_order"
     assert [_] = place_args(fake)
   end
 
@@ -558,6 +569,225 @@ defmodule Raxol.Broker.Actions.ProposeEquityTest do
 
     assert [_] = place_args(fake)
     assert Fake.orders(fake) == []
+  end
+
+  test "same-account reconnect cannot use an immediate proposal review", ctx do
+    assert_reconnect_refuses(ctx, :immediate)
+  end
+
+  test "same-account reconnect cannot use a fresh post-ASK review", ctx do
+    assert_reconnect_refuses(ctx, :ask)
+  end
+
+  test "the HTTP handoff refuses a replaced session ID inside the same MCP client", ctx do
+    assert_reconnect_refuses(ctx, :same_client)
+  end
+
+  test "strict reply contradictions keep the outcome unknown without indexing an approval", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+
+    for {id, change} <- [
+          {"account",
+           &[
+             %{
+               "account_number" => @account,
+               "data" => %{"args" => %{&1 | "account_number" => "wrong"}}
+             }
+           ]},
+          {"ref", &[%{"args" => %{&1 | "ref_id" => "wrong"}}]},
+          {"quantity", &[%{"args" => %{&1 | "quantity" => "3"}}]},
+          {"other-block", &[%{}, %{"args" => %{&1 | "ref_id" => "wrong"}}]}
+        ] do
+      Fake.on_call(fake, "place_equity_order", fn args ->
+        [first | rest] = change.(args)
+        reply([Map.merge(first, %{"approval_id" => id, "state" => "pending"}) | rest])
+      end)
+
+      assert status(executor, id) == "outcome_unknown"
+      assert status(executor, id) == "duplicate"
+    end
+
+    Fake.on_call(fake, "place_equity_order", fn _ -> :answer end)
+    assert status(executor, "matching") == "robinhood_approval_pending"
+    {:ok, entries} = Journal.unresolved(ctx.journal)
+    assert length(entries) == 5
+    assert 4 == Enum.count(entries, &match?(%{"status" => "unknown", "approval_id" => nil}, &1))
+
+    [matching] = Enum.filter(entries, &(&1["status"] == "pending_approval"))
+
+    Fake.on_call(fake, "get_trade_approvals", fn _ ->
+      reply([
+        %{
+          "approvals" => [
+            %{
+              "approval_id" => matching["approval_id"],
+              "state" => "approved",
+              "order_id" => "different",
+              "data" => %{"args" => %{"ref_id" => "wrong"}}
+            }
+          ]
+        }
+      ])
+    end)
+
+    assert {:error, %{resolved: [], failures: failures}} = Executor.reconcile(executor)
+    assert Enum.any?(failures, &(&1.reason == :unverified_approval_evidence))
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    assert {:ok, rebuilt} = Journal.unresolved(ctx.journal)
+    assert Enum.sort(rebuilt) == Enum.sort(entries)
+    assert length(place_args(fake)) == 5
+    assert Fake.orders(fake) == []
+  end
+
+  test "a coherent approved placement replays as an existing order before and after restart",
+       ctx do
+    fake = Fake.start(trade_approvals: true)
+
+    Fake.on_call(fake, "place_equity_order", fn args ->
+      reply([
+        %{
+          "approval_id" => "confirmed-approval",
+          "order_id" => "confirmed-order",
+          "state" => "approved",
+          "args" => %{args | "quantity" => "2.00"}
+        }
+      ])
+    end)
+
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "confirmed") == "existing_order"
+    assert status(executor, "confirmed") == "existing_order"
+    assert {:ok, []} = Journal.unresolved(ctx.journal)
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(%{ctx | server: fake}, policy: allowing_policy())
+    assert status(executor, "confirmed") == "existing_order"
+    assert [_] = place_args(fake)
+  end
+
+  test "definitive failure retains ordinary ID ownership across journal rebuild", ctx do
+    fake = Fake.start(trade_approvals: true)
+    Fake.on_call(fake, "place_equity_order", fn _ -> {:rpc_error, -32_602} end)
+    intent = limit(Intent.agent_proposal_id(@account, "ordinary-failed"))
+    executor = start_executor!(%{ctx | server: fake})
+    assert {:ok, %{status: :failed}} = Executor.run(executor, intent, context())
+    assert status(executor, "ordinary-failed") == "proposal_identity_conflict"
+    assert [_] = place_args(fake)
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(%{ctx | server: fake})
+    assert status(executor, "ordinary-failed") == "proposal_identity_conflict"
+    assert [_] = place_args(fake)
+    Fake.on_call(fake, "place_equity_order", fn _ -> :answer end)
+    assert {:ok, %{status: :pending_approval}} = Executor.run(executor, intent, context())
+    assert [first, second] = place_args(fake)
+    assert first == second
+  end
+
+  test "an ordinary intent recorded before placing retains its ID", ctx do
+    executor = start_executor!(ctx)
+    intent = limit(Intent.agent_proposal_id(@account, "ordinary-disarmed"))
+    assert :ok = Mode.disarm("test", journal: ctx.journal)
+    assert Executor.run(executor, intent, context()) == {:error, :not_armed}
+    assert status(executor, "ordinary-disarmed") == "proposal_identity_conflict"
+    assert place_requests(ctx.server) == []
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(ctx)
+    assert status(executor, "ordinary-disarmed") == "proposal_identity_conflict"
+    assert place_requests(ctx.server) == []
+  end
+
+  test "expiry releases an ordinary fence without transferring ID ownership", ctx do
+    fake = Fake.start(trade_approvals: true)
+    executor = start_executor!(%{ctx | server: fake})
+    intent = limit(Intent.agent_proposal_id(@account, "ordinary-expired"))
+    assert {:ok, %{status: :pending_approval}} = Executor.run(executor, intent, context())
+    assert [%{"approval_id" => approval}] = Fake.approvals(fake)
+    :ok = Fake.resolve_approval(fake, approval, "expired")
+    assert {:ok, [%{resolution: "expired"}]} = Executor.reconcile(executor)
+    assert {:ok, nil} = Journal.placing_for_intent(intent.id, ctx.journal)
+    assert status(executor, "ordinary-expired") == "proposal_identity_conflict"
+    assert [_] = place_args(fake)
+
+    GenServer.stop(executor)
+    restart_journal!(ctx)
+    executor = start_executor!(%{ctx | server: fake})
+    assert status(executor, "ordinary-expired") == "proposal_identity_conflict"
+    assert [_] = place_args(fake)
+    :ok = Fake.trade_approvals(fake, false)
+    assert {:ok, %{status: :placed}} = Executor.run(executor, intent, context())
+  end
+
+  defp assert_reconnect_refuses(ctx, mode) do
+    fake = Fake.start(trade_approvals: true)
+    test = self()
+    {:ok, gate} = Agent.start_link(fn -> false end)
+
+    clock = fn ->
+      if Agent.get_and_update(gate, &{&1, false}) do
+        send(test, {:clock, self()})
+        receive do: (:proceed -> :ok)
+      end
+
+      Broker.t0()
+    end
+
+    policy = if mode == :ask, do: policy(), else: allowing_policy()
+
+    executor =
+      start_executor!(%{ctx | server: fake}, clock: clock, policy: policy, reconnect_ms: 10)
+
+    final_call =
+      case mode do
+        :ask ->
+          assert status(executor, "session") == "broker_review_required"
+          assert [%{group_id: group}] = Executor.parked(executor)
+          fn -> Executor.approve(executor, group, "operator") end
+
+        _ ->
+          fn -> status(executor, "session") end
+      end
+
+    Fake.on_call(fake, "review_equity_order", fn _ ->
+      Agent.update(gate, fn _ -> true end)
+      :answer
+    end)
+
+    %{port: {_, %{pid: client}}} = :sys.get_state(executor)
+    caller = Task.async(final_call)
+    assert_receive {:clock, clock_task}, 1_000
+    assert %{busy: %{stage: :place_clock}} = :sys.get_state(executor)
+
+    :ok = Fake.trade_approvals(fake, false)
+    replace_session(executor, client, mode)
+    send(clock_task, :proceed)
+
+    expected = if mode == :ask, do: {:error, :proposal_session_changed}, else: "refused"
+    assert Task.await(caller) == expected
+    assert place_requests(fake) == []
+    assert Fake.orders(fake) == []
+  end
+
+  defp replace_session(executor, client, :same_client) do
+    :sys.replace_state(client, fn state ->
+      put_in(state.handle.session_id, "replacement-session")
+    end)
+
+    assert %{port: {_, %{pid: ^client}}} = :sys.get_state(executor)
+  end
+
+  defp replace_session(executor, client, _mode) do
+    stop_and_wait(client)
+    wait_for(fn -> :sys.get_state(executor).port_status == :ready end, 500)
+    assert %{port: {_, %{pid: replacement}}} = :sys.get_state(executor)
+    assert replacement != client
   end
 
   defp place_args(fake), do: for({"place_equity_order", args} <- Fake.calls(fake), do: args)
