@@ -22,11 +22,13 @@ defmodule Raxol.Payments.Ramp.Peer.OnrampReads do
   @signal_window_seconds 300
 
   def quote_terms(quote, method_hash, currency) do
-    amount = LiveReads.uint!(quote["signalIntentAmount"])
+    intent = quote["intent"]
+    amount = LiveReads.uint!(Map.get(quote, "signalIntentAmount", intent["amount"]))
     rate = LiveReads.uint!(quote["conversionRate"])
-    deposit = deposit_id!(get_in(quote, ["intent", "depositId"]))
+    deposit = deposit_id!(intent["depositId"])
 
-    if amount >= LiveReads.uint!(quote["tokenAmount"]) and amount > 0 and rate > 0 do
+    if amount >= LiveReads.uint!(quote["tokenAmount"]) and amount > 0 and rate > 0 and
+         LiveReads.uint!(Map.get(intent, "amount", Integer.to_string(amount))) == amount do
       %{
         signal_amount: amount,
         conversion_rate: rate,

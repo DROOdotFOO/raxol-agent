@@ -1,0 +1,69 @@
+{
+  "success": true,
+  "responseObject": {
+    "fiat": {
+      "currencyCode": "0xc4ae21aac0c6549d71dd96035b7e0bdb6c79ebdba8891b666115bc976d16a29e",
+      "currencyName": "US Dollar",
+      "currencySymbol": "$",
+      "countryCode": "us"
+    },
+    "token": {
+      "chainId": 8453,
+      "decimals": 6,
+      "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+      "name": "USD Coin",
+      "symbol": "USDC"
+    },
+    "quoteExpiresAt": "2026-11-16T12:01:00Z",
+    "orchestratorAddress": "0x74c55679268fafb493864915ad16a320ab8c40ba",
+    "platformQuotes": [
+      {
+        "platform": "revolut",
+        "supported": true,
+        "available": true,
+        "bestQuote": {
+          "fiatAmount": "100000000",
+          "tokenAmount": "99000000",
+          "totalFeeAmount": "1000000",
+          "paymentMethod": "0x617f88ab82b5c1b014c539f7e75121427f0bb50a4c58b187a238531e7d58605d",
+          "whitelistEnabled": false,
+          "disputeProtectionRequiresStake": false,
+          "intent": {
+            "processorName": "revolut",
+            "fiatCurrencyCode": "0xc4ae21aac0c6549d71dd96035b7e0bdb6c79ebdba8891b666115bc976d16a29e",
+            "chainId": "8453",
+            "toAddress": "0x0000000000000000000000000000000000000001",
+            "escrowAddress": "0x777777779d229cdf3110e9de47943791c26300ef",
+            "depositId": 17,
+            "amount": "100000000",
+            "payeeDetails": "synthetic-payee",
+            "processorIntentData": {}
+          },
+          "zkp2pFeeAmount": "1000000",
+          "serviceFeeBps": 100,
+          "fiatAmountFormatted": "100.00",
+          "tokenAmountFormatted": "99.00",
+          "payeeAddress": "synthetic-payee",
+          "conversionRate": "1000000000000000000",
+          "sellerAutomatedReleaseAvailable": false,
+          "depositSuccessRateBps": 10000,
+          "depositIntentStats": {
+            "totalIntents": 1,
+            "signaledIntents": 1,
+            "fulfilledIntents": 1,
+            "prunedIntents": 0
+          },
+          "allowedGroupIds": []
+        }
+      }
+    ],
+    "fees": {
+      "zkp2pFee": "10000000000000000",
+      "zkp2pFeeFormatted": "1%",
+      "swapFee": "0",
+      "swapFeeFormatted": "0"
+    }
+  },
+  "message": "Success",
+  "statusCode": 200
+}

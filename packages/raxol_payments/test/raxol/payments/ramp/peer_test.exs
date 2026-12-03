@@ -8,6 +8,10 @@ defmodule Raxol.Payments.Ramp.PeerTest do
   alias Raxol.Payments.TestSupport.PeerReadiness
   @fixture Path.expand("../../../fixtures/ramp/peer_quote.json", __DIR__)
   @body @fixture |> File.read!() |> Jason.decode!()
+  @v3_fixture Path.expand("../../../fixtures/ramp/peer_quote_v3.json", __DIR__)
+  @v3_body @v3_fixture |> File.read!() |> Jason.decode!()
+  @usd_hash "0xc4ae21aac0c6549d71dd96035b7e0bdb6c79ebdba8891b666115bc976d16a29e"
+  @revolut_hash "0x617f88ab82b5c1b014c539f7e75121427f0bb50a4c58b187a238531e7d58605d"
   @now ~U[2026-11-16 12:00:00Z]
 
   defmodule TimeoutAdapter do
@@ -58,7 +62,9 @@ defmodule Raxol.Payments.Ramp.PeerTest do
 
           assert sent["escrowAddresses"] == ["0x777777779d229cdf3110e9de47943791c26300ef"]
           assert sent["quotePreference"] == "EXCLUSIVE_BUYER_TEE"
-          assert not Map.has_key?(sent, "amount")
+          assert sent["fiatCurrency"] == "USD"
+          refute Map.has_key?(sent, "mode")
+          refute Map.has_key?(sent, "amount")
 
           conn =
             Plug.Conn.put_resp_header(
@@ -87,6 +93,126 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     assert preview.fees |> hd() |> get_in(["money", "atomic"]) == "1000000"
     assert preview.leg_order == ["peer"]
     assert {:ok, _} = Ramp.encode(preview)
+  end
+
+  test "documented v3 quote binds USD and Revolut through exact-fiat and exact-token previews" do
+    fiat = intent()
+
+    token =
+      put_in(fiat["exact"], %{
+        "side" => "crypto",
+        "money" => %{"asset" => fiat["crypto"], "atomic" => "99000000"}
+      })
+
+    for {request, exact_token?} <- [{fiat, false}, {token, true}] do
+      ctx = v3_context(@v3_body, exact_token: exact_token?)
+      assert {:ok, [offer]} = Ramps.discover(request, ctx)
+      assert offer.rail["id"] == "revolut"
+      assert offer.bounds["maximum"] == request["exact"]["money"]
+
+      assert {:ok, preview} =
+               Ramps.preview(request, offer.offer_id, offer.capability_revision, ctx)
+
+      assert preview.offer_id == offer.offer_id
+      assert preview.capability_revision == offer.capability_revision
+      assert preview.pay == %{"asset" => fiat["fiat"], "atomic" => "10000"}
+      assert preview.receive["atomic"] == "99000000"
+      assert [%{"money" => %{"atomic" => "1000000"}}] = preview.fees
+
+      assert {:ok,
+              %{
+                payment_method: @revolut_hash,
+                fiat_currency: @usd_hash,
+                signal_amount: 100_000_000
+              }} =
+               Checkpoint.fetch(ctx.checkpoint, "peer_onramp_quote:" <> preview.operation_id)
+    end
+  end
+
+  test "v3 fiat layers are independently bound and hex digits are case insensitive" do
+    envelope_path = ["responseObject", "fiat", "currencyCode"]
+    quote_path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+    quote_currency_path = quote_path ++ ["intent", "fiatCurrencyCode"]
+    assert {:ok, [offer]} = Ramps.discover(intent(), v3_context(@v3_body, []))
+
+    for path <- [envelope_path, quote_currency_path] do
+      for code <- ["USD", "0x" <> String.upcase(binary_part(@usd_hash, 2, 64))] do
+        assert {:ok, [^offer]} =
+                 Ramps.discover(intent(), v3_context(put_in(@v3_body, path, code), []))
+      end
+
+      for code <- ["EUR", Peer.ABI.hash("EUR"), "0x" <> String.duplicate("0", 64)] do
+        assert_v3_refused(put_in(@v3_body, path, code), offer)
+      end
+
+      {_, body} = pop_in(@v3_body, path)
+      assert_v3_refused(body, offer)
+    end
+  end
+
+  test "absent v3 mode does not admit missing or restricted quote policy" do
+    quote_path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote"]
+    assert {:ok, [offer]} = Ramps.discover(intent(), v3_context(@v3_body, []))
+
+    for {path, value} <- [
+          {["responseObject", "mode"], "all"},
+          {["responseObject", "mode"], nil},
+          {quote_path ++ ["whitelistEnabled"], true},
+          {quote_path ++ ["disputeProtectionRequiresStake"], true},
+          {quote_path ++ ["allowedGroupIds"], [Peer.ABI.hash("USD")]},
+          {quote_path ++ ["intent", "whitelistHookAddress"], Peer.ABI.address("stakeVaultV2")},
+          {quote_path ++ ["intent", "preIntentHookAddress"], Peer.ABI.address("stakeVaultV2")},
+          {quote_path ++ ["intent", "escrowAddress"], Peer.ABI.address("stakeVaultV2")},
+          {quote_path ++ ["intent", "toAddress"], Peer.ABI.address("escrowV2")},
+          {quote_path ++ ["fiatAmount"], "100000001"}
+        ] do
+      assert_v3_refused(put_in(@v3_body, path, value), offer)
+    end
+
+    for suffix <- [
+          ["whitelistEnabled"],
+          ["disputeProtectionRequiresStake"],
+          ["allowedGroupIds"],
+          ["intent", "escrowAddress"],
+          ["totalFeeAmount"]
+        ] do
+      {_, body} = pop_in(@v3_body, quote_path ++ suffix)
+      assert_v3_refused(body, offer)
+    end
+
+    ctx = %{v3_context(@v3_body, []) | ready_rails: []}
+    assert {:ok, []} = Ramps.discover(intent(), ctx)
+  end
+
+  test "v3 gross signal aliases must agree when both are supplied" do
+    path = ["responseObject", "platformQuotes", Access.at(0), "bestQuote", "signalIntentAmount"]
+    assert {:ok, [offer]} = Ramps.discover(intent(), v3_context(@v3_body, []))
+
+    matching = put_in(@v3_body, path, "100000000")
+    ctx = v3_context(matching, [])
+    assert {:ok, [^offer]} = Ramps.discover(intent(), ctx)
+
+    assert {:ok, _preview} =
+             Ramps.preview(intent(), offer.offer_id, offer.capability_revision, ctx)
+
+    assert_v3_refused(put_in(@v3_body, path, "100000001"), offer)
+  end
+
+  defp assert_v3_refused(body, offer) do
+    ctx = v3_context(body, [])
+    assert {:error, :invalid_provider_response} = Ramps.discover(intent(), ctx)
+
+    assert {:error, :invalid_provider_response} =
+             Ramps.preview(intent(), offer.offer_id, offer.capability_revision, ctx)
+  end
+
+  defp v3_context(body, opts) do
+    %{
+      context(body, opts)
+      | ready_rails: ["revolut"],
+        orchestrator: Peer.ABI.address("orchestratorV4")
+    }
+    |> Map.put(:checkpoint, Checkpoint.ETS.new())
   end
 
   test "readiness requires an available offer and a successful matching preview" do

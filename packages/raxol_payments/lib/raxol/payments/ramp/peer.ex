@@ -22,7 +22,7 @@ defmodule Raxol.Payments.Ramp.Peer do
   @behaviour Raxol.Payments.Ramp.Provider
   alias Raxol.Payments.{Checkpoint, Ramp}
   alias Raxol.Payments.Ramp.{Coherence, Onramp}
-  alias Raxol.Payments.Ramp.Peer.{ABI, Discovery, Maker, OnrampReads}
+  alias Raxol.Payments.Ramp.Peer.{ABI, Discovery, LiveReads, Maker, OnrampReads}
   @usdc "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
   @disclosures %{
     "public_state" => ["base_settlement"],
@@ -170,7 +170,6 @@ defmodule Raxol.Payments.Ramp.Peer do
       "destinationToken" => @usdc,
       "escrowAddresses" => [ABI.address("escrowV2")],
       amount_key => request_amount(intent),
-      "mode" => "eligible",
       "quotePreference" => "EXCLUSIVE_BUYER_TEE"
     }
 
@@ -261,12 +260,19 @@ defmodule Raxol.Payments.Ramp.Peer do
   end
 
   defp valid_corridor?(d, i, c) do
-    d["fiat"]["currencyCode"] == i.fiat["currency"] and
+    fiat_code?(d["fiat"]["currencyCode"], i.fiat["currency"]) and
       d["token"]["chainId"] == 8453 and d["token"]["decimals"] == 6 and
       String.downcase(d["token"]["token"]) == @usdc and
       String.downcase(d["orchestratorAddress"]) == String.downcase(c.orchestrator) and
-      d["mode"] == "eligible"
+      v3_quote_mode?(d)
   end
+
+  # Both v3 best-by-platform operations declare hashed fiat and no mode.
+  defp fiat_code?(code, iso) do
+    code == iso or LiveReads.same?(code, ABI.config()["currencyHash"])
+  end
+
+  defp v3_quote_mode?(data), do: Map.fetch(data, "mode") in [:error, {:ok, "eligible"}]
 
   defp normalize_platform(%{"supported" => false}, _, _, _, _), do: nil
   defp normalize_platform(%{"supported" => true, "available" => false}, _, _, _, _), do: nil
@@ -300,11 +306,19 @@ defmodule Raxol.Payments.Ramp.Peer do
          true <- valid_quote?(q, rail, method_hash, intent, data),
          {:ok, values} <- quote_values(q, intent),
          terms = OnrampReads.quote_terms(q, method_hash, intent.fiat["currency"]),
+         true <- usable_quote_terms?(terms, q, data),
          {:ok, offer} <- offer_message(rail, values, terms, data, intent, now) do
       {offer, values, terms}
     else
       _ -> :error
     end
+  end
+
+  defp usable_quote_terms?(terms, _, _) when is_map(terms), do: true
+
+  defp usable_quote_terms?(nil, quote, data) do
+    data["mode"] == "eligible" and
+      not (Map.has_key?(quote, "signalIntentAmount") and Map.has_key?(quote["intent"], "amount"))
   end
 
   # SDK 0.17.0 compares trimmed, lowercase names and the registered method hash.
@@ -319,11 +333,15 @@ defmodule Raxol.Payments.Ramp.Peer do
     q[exact_key] == request_amount(i) and
       canonical_method(q["intent"]["processorName"]) == rail and
       canonical_method(q["paymentMethod"]) in [rail, method_hash] and
-      q["intent"]["fiatCurrencyCode"] == i.fiat["currency"] and
+      fiat_code?(q["intent"]["fiatCurrencyCode"], i.fiat["currency"]) and
       q["intent"]["chainId"] == "8453" and
       String.downcase(q["intent"]["toAddress"]) == String.downcase(i.recipient) and
-      intent_orchestrator?(q["intent"], d["orchestratorAddress"]) and
-      eligible_quote?(q)
+      bound_deployment?(q["intent"], d) and
+      eligible_quote?(q, d)
+  end
+
+  defp bound_deployment?(intent, data) do
+    intent_orchestrator?(intent, data["orchestratorAddress"]) and intent_escrow?(intent, data)
   end
 
   # normalize/3 has already matched the required envelope to the trusted pin.
@@ -340,8 +358,20 @@ defmodule Raxol.Payments.Ramp.Peer do
     end
   end
 
-  defp eligible_quote?(q),
-    do: q["whitelistEnabled"] == false and q["disputeProtectionRequiresStake"] == false
+  defp intent_escrow?(intent, data) do
+    case Map.fetch(intent, "escrowAddress") do
+      {:ok, address} -> LiveReads.same?(address, ABI.address("escrowV2"))
+      :error -> data["mode"] == "eligible"
+    end
+  end
+
+  defp eligible_quote?(q, data) do
+    default_groups = if data["mode"] == "eligible", do: []
+
+    q["whitelistEnabled"] == false and q["disputeProtectionRequiresStake"] == false and
+      Map.get(q, "allowedGroupIds", default_groups) == [] and
+      is_nil(q["intent"]["whitelistHookAddress"]) and is_nil(q["intent"]["preIntentHookAddress"])
+  end
 
   defp quote_values(q, intent) do
     keys = ~w(fiatAmount tokenAmount totalFeeAmount)
