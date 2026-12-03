@@ -75,15 +75,18 @@ defmodule Raxol.Broker.MCP.HostedReads do
     with {:ok, %{status: 200} = response} <-
            dispatch.(%{request | body: Jason.encode_to_iodata!(rpc)}),
          true <- session_header(response.headers) in [[], [session]],
-         {:ok, tools} <- listed(response, id) do
-      names =
-        tools
-        |> Enum.filter(&match?(%{"name" => name} when is_binary(name), &1))
-        |> Enum.group_by(& &1["name"])
-        |> Enum.flat_map(fn {_name, entries} -> read_name(entries) end)
-
-      {:ok, names, response}
+         {:ok, tools} <- listed(response, id),
+         {:ok, entries} <- unique_tools(tools) do
+      {:ok, Enum.flat_map(entries, &read_name/1), response}
     end
+  end
+
+  defp unique_tools(tools) do
+    names = for %{"name" => name} <- tools, is_binary(name) and name != "", do: name
+
+    if length(names) == length(tools) and MapSet.size(MapSet.new(names)) == length(names),
+      do: {:ok, tools},
+      else: {:error, :unreadable_catalog}
   end
 
   defp listed(response, id) do
@@ -95,15 +98,50 @@ defmodule Raxol.Broker.MCP.HostedReads do
          do: SSE.complete_payloads(response.body),
          else: [response.body]
 
-    Enum.find_value(payloads, {:error, :unreadable_catalog}, fn payload ->
-      case Jason.decode(payload) do
-        {:ok, %{"id" => ^id, "result" => %{"tools" => tools}}} when is_list(tools) -> {:ok, tools}
-        _ -> nil
-      end
-    end)
+    with {:ok, envelope} <- Enum.reduce_while(payloads, {:ok, nil}, &collect(&1, &2, id)),
+         %{"result" => %{"tools" => tools} = result} <- envelope,
+         true <- is_list(tools) and is_nil(result["nextCursor"]) and is_nil(result["next_cursor"]) do
+      {:ok, tools}
+    else
+      _ -> {:error, :unreadable_catalog}
+    end
   end
 
-  defp read_name([%{"name" => name, "annotations" => %{"readOnlyHint" => true}}]) do
+  defp collect(payload, {:ok, previous}, id) do
+    case decode_unique(payload) do
+      {:ok, %{"jsonrpc" => "2.0", "id" => ^id, "result" => _} = envelope}
+      when is_nil(previous) and not is_map_key(envelope, "error") and
+             not is_map_key(envelope, "method") ->
+        {:cont, {:ok, envelope}}
+
+      {:ok, %{"jsonrpc" => "2.0", "method" => method} = notification}
+      when is_binary(method) and not is_map_key(notification, "id") and
+             not is_map_key(notification, "error") and not is_map_key(notification, "result") ->
+        {:cont, {:ok, previous}}
+
+      _ ->
+        {:halt, {:error, :unreadable_catalog}}
+    end
+  end
+
+  # Jason's ordinary map decoder keeps the last duplicate property.
+  defp decode_unique(payload) do
+    with {:ok, ordered} <- Jason.decode(payload, objects: :ordered_objects),
+         true <- unique_json?(ordered),
+         do: Jason.decode(payload)
+  end
+
+  defp unique_json?(%Jason.OrderedObject{values: fields}) do
+    keys = MapSet.new(fields, &elem(&1, 0))
+
+    MapSet.size(keys) == length(fields) and
+      Enum.all?(fields, fn {_key, value} -> unique_json?(value) end)
+  end
+
+  defp unique_json?(items) when is_list(items), do: Enum.all?(items, &unique_json?/1)
+  defp unique_json?(_scalar), do: true
+
+  defp read_name(%{"name" => name, "annotations" => %{"readOnlyHint" => true}}) do
     if Catalog.classify(name) == :read, do: [name], else: []
   end
 

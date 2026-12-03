@@ -521,9 +521,9 @@ defmodule Raxol.Agent.Stream do
         config,
         {:tool_use,
          %{
-           name: Map.get(tc, "name"),
-           arguments: Map.get(tc, "arguments", %{}),
-           id: Map.get(tc, "id")
+           name: ToolConverter.call_name(tc),
+           arguments: ToolConverter.call_args(tc),
+           id: ToolConverter.call_id(tc)
          }}
       )
     end)
@@ -567,9 +567,9 @@ defmodule Raxol.Agent.Stream do
 
   defp execute_tools(tool_calls, config) do
     Enum.map(tool_calls, fn tc ->
-      name = Map.get(tc, "name")
+      name = ToolConverter.call_name(tc)
       {result_map, msg} = dispatch_tool(name, tc, config)
-      emit(config, {:tool_result, Map.put(result_map, :id, Map.get(tc, "id"))})
+      emit(config, {:tool_result, Map.put(result_map, :id, ToolConverter.call_id(tc))})
       msg
     end)
   end
@@ -742,7 +742,7 @@ defmodule Raxol.Agent.Stream do
   defp format_tool_text(tool_calls) do
     names =
       Enum.map_join(tool_calls, ", ", fn tc ->
-        Map.get(tc, "name", "unknown")
+        ToolConverter.call_name(tc) || "unknown"
       end)
 
     "[Calling tools: #{names}]"

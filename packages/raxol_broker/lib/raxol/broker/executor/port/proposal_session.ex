@@ -2,6 +2,8 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   @moduledoc false
 
   alias Raxol.Broker.AgentTurn.Lease
+  alias Raxol.Broker.Executor.Port.LeasedExchange
+  alias Raxol.Broker.MCP.Fake
   alias Raxol.MCP.Client.Transport.Http.Exchange
 
   # Consumed inside the HTTP exchange wrapper, before serializing to the peer.
@@ -26,17 +28,22 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   end
 
   def wrap(spec, table) do
-    exchange = Keyword.get(spec, :exchange, &Exchange.run/3)
+    exchange = Keyword.get(spec, :exchange)
+    fake? = Fake.session?(spec[:url], spec)
     port = make_ref()
     :ets.insert(table, {:connection, port, make_ref()})
-    Keyword.put(spec, :exchange, &exchange_request(table, port, exchange, &1, &2, &3))
+    Keyword.put(spec, :exchange, &exchange_request(table, port, {exchange, fake?}, &1, &2, &3))
   end
 
   defp exchange_request(table, port, exchange, target, request, bounds) do
+    send_request = fn lease, request, check_session ->
+      dispatch(exchange, target, request, bounds, lease, check_session)
+    end
+
     case Jason.decode(IO.iodata_to_binary(request.body)) do
       {:ok, %{"method" => method}} when method in ["initialize", "server/discover"] ->
         rotate(table, port)
-        exchange.(target, request, bounds)
+        send_request.(nil, request, nil)
 
       {:ok,
        %{
@@ -48,15 +55,17 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
         clean = put_in(rpc, ["params", "arguments"], args)
         request = %{request | body: Jason.encode_to_iodata!(clean)}
 
-        forward(table, binding(table, port, request), phase, token, deadline, fn ->
-          exchange.(target, request, bounds)
-        end)
+        bound = binding(table, port, request)
+
+        check_session = fn -> checked_session(table, port, request, bound) end
+
+        forward(table, bound, phase, token, deadline, &send_request.(&1, request, check_session))
 
       {:ok, %{"method" => "tools/call", "params" => %{"arguments" => %{@marker => _}}}} ->
         {:error, :proposal_session_changed}
 
       _ ->
-        exchange.(target, request, bounds)
+        send_request.(nil, request, nil)
     end
   end
 
@@ -64,7 +73,7 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   # PID. Compare the actual outgoing session header at the HTTP boundary.
   defp forward(table, binding, "review", token, _deadline, dispatch) do
     :ets.insert(table, {:review, token, nil, nil})
-    result = dispatch.()
+    result = dispatch.(nil)
 
     with {_, _, {:ok, session}} <- binding,
          {:ok, %{status: status, headers: headers}} when status in 200..299 <- result,
@@ -81,7 +90,7 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   defp forward(table, binding, "place", token, deadline, dispatch) do
     case {:ets.take(table, :review), binding} do
       {[{:review, ^token, binding, lease}], {_, _, {:ok, _}} = binding} ->
-        with :ok <- ask_live(deadline), :ok <- Lease.check(lease), do: dispatch.()
+        with :ok <- ask_live(deadline), :ok <- Lease.check(lease), do: dispatch.(lease)
 
       _ ->
         {:error, :proposal_session_changed}
@@ -89,6 +98,24 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   end
 
   defp forward(_table, _binding, _tool, _token, _deadline, _dispatch),
+    do: {:error, :proposal_session_changed}
+
+  defp dispatch({nil, _fake}, target, request, bounds, nil, _check),
+    do: Exchange.run(target, request, bounds)
+
+  defp dispatch({nil, _fake}, target, request, bounds, lease, check),
+    do: LeasedExchange.run(target, request, bounds, lease, check)
+
+  defp dispatch({exchange, _fake}, target, request, bounds, nil, _check),
+    do: exchange.(target, request, bounds)
+
+  # The verified in-process Fake is itself the send boundary. A custom
+  # exchange with a private dial cannot honor a hosted pre-send check.
+  defp dispatch({exchange, true}, target, request, bounds, lease, check) do
+    with :ok <- check.(), :ok <- Lease.check(lease), do: exchange.(target, request, bounds)
+  end
+
+  defp dispatch(_custom, _target, _request, _bounds, _lease, _check),
     do: {:error, :proposal_session_changed}
 
   defp ask_live(deadline) when is_integer(deadline) do
@@ -100,6 +127,12 @@ defmodule Raxol.Broker.Executor.Port.ProposalSession do
   defp rotate(table, port) do
     replacement = {:connection, port, make_ref()}
     :ets.select_replace(table, [{{:connection, port, :_}, [], [{:const, replacement}]}])
+  end
+
+  defp checked_session(table, port, request, expected) do
+    if binding(table, port, request) == expected,
+      do: :ok,
+      else: {:error, :proposal_session_changed}
   end
 
   defp binding(table, port, request) do

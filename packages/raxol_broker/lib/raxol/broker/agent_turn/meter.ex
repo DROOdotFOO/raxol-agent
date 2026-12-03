@@ -6,7 +6,7 @@ defmodule Raxol.Broker.AgentTurn.Meter do
   and missing rates propagate as unknown.
   """
 
-  use Agent
+  use GenServer
 
   import Raxol.Agent.BenchmarkProfile, only: [is_count: 1]
 
@@ -18,54 +18,131 @@ defmodule Raxol.Broker.AgentTurn.Meter do
 
   @doc "Start a meter with optional `:name` and `:rates`."
   def start_link(opts \\ []) do
-    rates = Keyword.get(opts, :rates, %{})
-    Agent.start_link(fn -> {rates, @empty, %{}} end, Keyword.take(opts, [:name]))
+    GenServer.start_link(__MODULE__, Keyword.get(opts, :rates, %{}), Keyword.take(opts, [:name]))
   end
+
+  @impl true
+  def init(rates), do: {:ok, %{rates: rates, totals: @empty, turns: %{}, monitors: %{}}}
 
   @doc false
-  def open(server, turn),
-    do: update(server, fn {r, t, active} -> {r, t, Map.put(active, turn, false)} end)
+  def open(server, turn), do: update(server, {:open, turn})
 
   @doc false
-  def observe(server, turn, :started) do
-    update(server, fn {rates, totals, active} ->
-      {rates, totals, Map.replace(active, turn, true)}
-    end)
-  end
-
-  def observe(server, turn, {:finished, info}) do
-    update(server, fn {rates, totals, active} ->
-      if active[turn] do
-        {rates, accumulate(totals, rates, info), Map.replace!(active, turn, false)}
-      else
-        {rates, totals, active}
-      end
-    end)
-  end
+  def observe(server, turn, event), do: update(server, {:observe, turn, event})
 
   @doc false
-  def close(server, turn) do
-    update(server, fn {rates, totals, active} ->
-      {pending, active} = Map.pop(active, turn)
-      totals = if pending, do: accumulate(totals, rates, %{}), else: totals
-      {rates, totals, active}
-    end)
-  end
+  def close(server, turn), do: update(server, {:close, turn})
 
   @doc false
-  def record(server, info) do
-    update(server, fn {rates, totals, active} ->
-      {rates, accumulate(totals, rates, info), active}
-    end)
-  end
+  def record(server, info), do: update(server, {:record, info})
 
-  defp update(nil, _fun), do: :ok
+  defp update(nil, _request), do: :ok
 
-  defp update(server, fun) do
-    Agent.update(server, fun)
+  defp update(server, request) do
+    GenServer.call(server, request)
   catch
     :exit, _reason -> :ok
   end
+
+  @impl true
+  def handle_call({:open, turn}, {owner, _}, state) do
+    state =
+      if Map.has_key?(state.turns, turn) do
+        state
+      else
+        ref = Process.monitor(owner)
+
+        state
+        |> put_in([:turns, turn], %{owner_ref: ref, worker_ref: nil, worker: nil, pending: false})
+        |> put_in([:monitors, ref], {turn, :owner})
+      end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:observe, turn, :started}, {worker, _}, state) do
+    state =
+      case state.turns[turn] do
+        %{worker: ^worker} = entry -> put_in(state.turns[turn], %{entry | pending: true})
+        %{worker: nil} = entry -> monitor_worker(state, turn, entry, worker)
+        _ -> state
+      end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:observe, turn, {:finished, info}}, {worker, _}, state) do
+    state =
+      case state.turns[turn] do
+        %{worker: ^worker, pending: true} = entry ->
+          state |> put_in([:turns, turn], %{entry | pending: false}) |> add_attempt(info)
+
+        _ ->
+          state
+      end
+
+    {:reply, :ok, state}
+  end
+
+  def handle_call({:close, turn}, _from, state), do: {:reply, :ok, settle(state, turn)}
+  def handle_call({:record, info}, _from, state), do: {:reply, :ok, add_attempt(state, info)}
+  def handle_call(:snapshot, _from, state), do: {:reply, state.totals, state}
+
+  @impl true
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    state =
+      case Map.fetch(state.monitors, ref) do
+        {:ok, {turn, :owner}} -> owner_down(state, turn)
+        {:ok, {turn, :worker}} -> settle(state, turn)
+        :error -> state
+      end
+
+    {:noreply, state}
+  end
+
+  defp monitor_worker(state, turn, entry, worker) do
+    ref = Process.monitor(worker)
+
+    state
+    |> put_in([:turns, turn], %{entry | worker: worker, worker_ref: ref, pending: true})
+    |> put_in([:monitors, ref], {turn, :worker})
+  end
+
+  defp owner_down(state, turn) do
+    case state.turns[turn] do
+      %{worker: nil} ->
+        settle(state, turn)
+
+      %{worker: worker, owner_ref: ref} ->
+        # A custom backend can trap its host's exit. Stop it, then settle on
+        # worker DOWN so receipts already sent by it are processed in order.
+        Process.exit(worker, :kill)
+        unmonitor(state, ref)
+    end
+  end
+
+  defp unmonitor(state, nil), do: state
+
+  defp unmonitor(state, ref) do
+    Process.demonitor(ref, [:flush])
+    %{state | monitors: Map.delete(state.monitors, ref)}
+  end
+
+  defp settle(state, turn) do
+    case Map.pop(state.turns, turn) do
+      {nil, _turns} ->
+        state
+
+      {entry, turns} ->
+        state =
+          %{state | turns: turns} |> unmonitor(entry.owner_ref) |> unmonitor(entry.worker_ref)
+
+        if entry.pending, do: add_attempt(state, %{}), else: state
+    end
+  end
+
+  defp add_attempt(state, info),
+    do: %{state | totals: accumulate(state.totals, state.rates, info)}
 
   defp accumulate(totals, rates, info) do
     usage = Map.get(info, :usage)
@@ -116,7 +193,7 @@ defmodule Raxol.Broker.AgentTurn.Meter do
   defp cache_count(_usage, _key), do: 0
 
   @doc "Read model call count, token totals and estimated USD."
-  def snapshot(server), do: Agent.get(server, fn {_rates, totals, _active} -> totals end)
+  def snapshot(server), do: GenServer.call(server, :snapshot)
 
   @doc false
   def lines(nil), do: []

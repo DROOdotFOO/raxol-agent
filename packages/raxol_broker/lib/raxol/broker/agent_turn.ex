@@ -5,6 +5,7 @@ defmodule Raxol.Broker.AgentTurn do
   executor, account and logical order ID. Pass a new prompt for each turn.
   """
 
+  alias Raxol.Agent.Action.ToolConverter
   alias Raxol.Agent.Backend.{HTTP, Lumo}
   alias Raxol.Agent.{Stream, ToolPolicy}
   alias Raxol.Broker.Actions.ProposeEquity
@@ -82,7 +83,11 @@ defmodule Raxol.Broker.AgentTurn do
       broker_turn_deadline: deadline,
       tool_authorizer: authorize(proposal, names),
       tool_batch_context: fn context, calls ->
-        Map.put(context, :broker_read_batch, Enum.any?(calls, &(&1["name"] in names)))
+        Map.put(
+          context,
+          :broker_read_batch,
+          Enum.any?(calls, &(ToolConverter.call_name(&1) in names))
+        )
       end,
       completion_observer: &Meter.observe(meter, turn, &1)
     }

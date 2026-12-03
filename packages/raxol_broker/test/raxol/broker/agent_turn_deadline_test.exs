@@ -24,6 +24,7 @@ defmodule Raxol.Broker.AgentTurnDeadlineTest do
 
     @impl true
     def complete(_messages, opts) do
+      if opts[:trap_exit], do: Process.flag(:trap_exit, true)
       send(opts[:test], {:backend_started, self()})
       receive do: (:proceed -> {:ok, %{content: "done"}})
     end
@@ -131,6 +132,106 @@ defmodule Raxol.Broker.AgentTurnDeadlineTest do
              Meter.snapshot(meter)
 
     assert Fake.calls(ctx.server, "place_") == []
+  end
+
+  test "killing a host during backend work settles and removes exactly one pending receipt",
+       ctx do
+    executor = start_executor!(ctx, policy: allowing_policy())
+    meter = meter!()
+    test = self()
+
+    {host, monitor} =
+      spawn_monitor(fn ->
+        AgentTurn.run("Cancellation fixture.", binding(ctx, executor, "dead-backend"),
+          backend: GateBackend,
+          backend_opts: [test: test, trap_exit: true],
+          meter: meter
+        )
+      end)
+
+    assert_receive {:backend_started, worker}, 1_000
+    worker_monitor = Process.monitor(worker)
+    Process.exit(host, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^host, :killed}
+    assert_receive {:DOWN, ^worker_monitor, :process, ^worker, :killed}
+
+    assert_meter_settled(meter)
+
+    assert %{calls: 1, input_tokens: nil, output_tokens: nil, cost_usd: nil} =
+             Meter.snapshot(meter)
+  end
+
+  test "killing a host during a tool wait retains its completed response and removes the receipt",
+       ctx do
+    gate_tool(ctx.server, "review_equity_order", :review_held)
+    executor = start_executor!(ctx, policy: allowing_policy())
+    meter = meter!()
+
+    {host, monitor} = spawn_monitor(fn -> hosted(ctx, executor, "dead-tool", meter: meter) end)
+    assert_receive {:review_held, reviewer}, 1_000
+    Process.exit(host, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^host, :killed}
+    send(reviewer, :proceed)
+
+    assert_meter_settled(meter)
+
+    assert %{calls: 1, input_tokens: input, output_tokens: 0, cost_usd: cost} =
+             Meter.snapshot(meter)
+
+    assert input > 0 and cost > 0
+    wait_for(fn -> :sys.get_state(executor).busy == nil end)
+    assert Fake.calls(ctx.server, "place_") == []
+  end
+
+  test "explicit close and process DOWN settle only once and leave other turns usable" do
+    for first <- [:close, :down] do
+      meter = start_supervised!({Meter, []}, id: first)
+      owner = self()
+      turn = make_ref()
+
+      {worker, monitor} =
+        spawn_monitor(fn ->
+          Meter.open(meter, turn)
+          Meter.observe(meter, turn, :started)
+          send(owner, :pending)
+          receive do: (:stop -> :ok)
+        end)
+
+      assert_receive :pending
+      if first == :close, do: Meter.close(meter, turn)
+      send(worker, :stop)
+      assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}
+      assert_meter_settled(meter)
+      Meter.close(meter, turn)
+      assert %{calls: 1, cost_usd: nil} = Meter.snapshot(meter)
+
+      other = make_ref()
+      Meter.open(meter, other)
+      Meter.observe(meter, other, :started)
+      Meter.observe(meter, other, {:finished, %{usage: %{input_tokens: 0, output_tokens: 0}}})
+      Meter.close(meter, other)
+      assert %{calls: 2} = Meter.snapshot(meter)
+      assert_meter_settled(meter)
+    end
+  end
+
+  test "an owner that goes down before any model attempt leaves no registration or usage" do
+    meter = meter!()
+    {owner, ref} = spawn_monitor(fn -> Meter.open(meter, make_ref()) end)
+    assert_receive {:DOWN, ^ref, :process, ^owner, :normal}
+    assert_meter_settled(meter)
+    assert %{calls: 0, input_tokens: 0, output_tokens: 0, cost_usd: 0.0} = Meter.snapshot(meter)
+  end
+
+  defp assert_meter_settled(meter) do
+    wait_for(fn ->
+      case :sys.get_state(meter) do
+        %{turns: turns, monitors: monitors} -> map_size(turns) == 0 and map_size(monitors) == 0
+        _old_state -> false
+      end
+    end)
+
+    assert {:monitors, []} = Process.info(meter, :monitors)
   end
 
   defp gate_tool(fake, tool, tag) do

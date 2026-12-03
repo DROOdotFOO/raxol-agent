@@ -274,6 +274,72 @@ defmodule Raxol.Broker.AgentTurnTest do
     assert Fake.calls(ctx.fake, "place_") == []
   end
 
+  test "atom-keyed calls and string-key precedence defer either mixed order", ctx do
+    filing = %{name: "get_sec_filing", arguments: %{"filing_id" => "offline"}, id: "atom-read"}
+    propose = %{"name" => @proposal, :name => "ignored", :arguments => @order, :id => "mixed"}
+    put_read(ctx.fake, "get_sec_filing", %{"text" => "Example exhibit."})
+
+    for {batch, id} <- [{[filing, propose], "atom-first"}, {[propose, filing], "atom-last"}] do
+      test = self()
+      key = make_ref()
+
+      complete = fn messages ->
+        case Process.get(key, 0) do
+          0 ->
+            Process.put(key, 1)
+            {:ok, %{tool_calls: batch}}
+
+          1 ->
+            Process.put(key, 2)
+            send(test, {:model_context, messages})
+            {:ok, %{tool_calls: [propose]}}
+
+          2 ->
+            {:ok, %{content: "done"}}
+        end
+      end
+
+      events =
+        AgentTurn.run("Recorded metadata.", Map.put(ctx.binding, :intent_id, id),
+          backend: RecordedBackend,
+          backend_opts: [test: test, complete: complete]
+        )
+
+      assert_receive {:model_context, messages}
+
+      assert Enum.any?(
+               messages,
+               &String.contains?(&1.content, "[Tool result for get_sec_filing]:")
+             )
+
+      results = tool_results(events)
+      assert %{result: %{status: "broker_review_required"}} = List.last(results)
+
+      assert Enum.any?(
+               results,
+               &match?(
+                 %{
+                   name: "get_sec_filing",
+                   id: "atom-read",
+                   result: %{source: "get_sec_filing:1"}
+                 },
+                 &1
+               )
+             )
+
+      assert %{
+               name: @proposal,
+               id: "mixed",
+               result: {:error, {:tool_denied, @proposal, :retry_after_read_results}}
+             } in results
+
+      {_group, intent} = recorded(ctx, id)
+      assert intent["provenance"]["sources"] == ["get_sec_filing:1"]
+    end
+
+    assert Fake.calls(ctx.fake, "place_") == []
+  end
+
   test "a failed read in a mixed batch adds no provenance to the subsequent proposal", ctx do
     assert [
              %{result: {:error, :broker_read_failed}},
