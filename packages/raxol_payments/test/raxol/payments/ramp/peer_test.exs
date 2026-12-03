@@ -240,6 +240,38 @@ defmodule Raxol.Payments.Ramp.PeerTest do
     end
   end
 
+  test "ready discovery and preview ignore quote requirements on an unready rail" do
+    [wise] = @body["responseObject"]["platformQuotes"]
+
+    revolut =
+      wise
+      |> Map.put("platform", "revolut")
+      |> put_in(["bestQuote", "intent", "processorName"], "revolut")
+      |> put_in(["bestQuote", "paymentMethod"], "revolut")
+
+    for quote <- [
+          Map.put(revolut["bestQuote"], "whitelistEnabled", true),
+          Map.put(revolut["bestQuote"], "disputeProtectionRequiresStake", true),
+          Map.delete(revolut["bestQuote"], "totalFeeAmount")
+        ] do
+      body =
+        put_in(@body, ["responseObject", "platformQuotes"], [
+          wise,
+          Map.put(revolut, "bestQuote", quote)
+        ])
+
+      assert %Ramp.Preview{} = PeerReadiness.verify(intent(), context(body))
+
+      assert {:error, :invalid_provider_response} =
+               Ramps.discover(intent(), %{context(body) | ready_rails: ["wise", "revolut"]})
+    end
+
+    for malformed <- [Map.delete(revolut, "platform"), Map.put(revolut, "bestQuote", nil)] do
+      body = put_in(@body, ["responseObject", "platformQuotes"], [wise, malformed])
+      assert {:error, :invalid_provider_response} = Ramps.discover(intent(), context(body))
+    end
+  end
+
   test "unavailable liquidity does not produce an offer" do
     body = put_in(@body, ["responseObject", "platformQuotes", Access.at(0), "available"], false)
     assert {:ok, []} = Ramps.discover(intent(), context(body))

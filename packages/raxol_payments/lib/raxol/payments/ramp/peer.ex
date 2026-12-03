@@ -269,18 +269,25 @@ defmodule Raxol.Payments.Ramp.Peer do
          intent,
          now,
          context
-       ) do
+       )
+       when is_binary(rail) and rail != "" and is_map(q) do
+    if rail in Map.get(context, :ready_rails, []),
+      do: normalize_ready_quote(q, rail, data, intent, now),
+      else: nil
+  end
+
+  defp normalize_platform(_, _, _, _, _), do: :error
+
+  defp normalize_ready_quote(q, rail, data, intent, now) do
     with true <- valid_quote?(q, rail, intent, data),
          {:ok, values} <- quote_values(q, intent),
          terms = OnrampReads.quote_terms(q, rail, intent.fiat["currency"]),
          {:ok, offer} <- offer_message(rail, values, terms, data, intent, now) do
-      if rail in Map.get(context, :ready_rails, []), do: {offer, values, terms}, else: nil
+      {offer, values, terms}
     else
       _ -> :error
     end
   end
-
-  defp normalize_platform(_, _, _, _, _), do: :error
 
   defp valid_quote?(q, rail, i, d) do
     method_hash = "0x" <> Base.encode16(ExKeccak.hash_256(rail), case: :lower)
