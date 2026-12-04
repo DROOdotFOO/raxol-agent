@@ -50,25 +50,50 @@ Call `Raxol.Payments.preview_wallet_funding/3` with `:trustware` for the
 optional Trustware REST estimate or `:xochi` for the public Xochi comparison
 preview. Both take a `Raxol.Payments.FundingPreview.Request` with the exact
 source and destination chain IDs, token identifiers, wallet addresses and
-source amount in atomic units. The Xochi comparison currently accepts
-integer chain IDs and EVM-form addresses.
+source amount in atomic units. The Xochi comparison takes integer chain IDs,
+EVM-form addresses, a positive canonical uint256 amount string, and 1–500 bps
+slippage (100 by default). The Worker ingress accepts up to 5000 bps. This
+comparison uses the pinned Riddler solver's 500 bps ceiling. Trustware
+receives slippage as a percentage with a provider-dependent ceiling and a
+documented default of 1% when omitted.
 
-The transport receives Req options for one POST. For Trustware, use a plain Req
-client with base URL `https://api.trustware.io` and the server-held
-`X-API-Key` header. Trustware screens both addresses during estimation.
-Keep signing and auto-payment plugins out of the preview transport.
+The trusted transport receives Req options for one POST. It owns HTTPS, base
+URL, credentials, exception and logging policy, and must honor the supplied
+path and retry and redirect flags. Use a provider-scoped plain Req client.
+Trustware uses `https://api.trustware.io` with a server-held `X-API-Key`
+and screens both addresses. Xochi's public preview uses `https://api.xochi.fi`.
 
-```elixir
-transport = fn opts -> Req.request(req, opts) end
-{:ok, estimate} = Raxol.Payments.preview_wallet_funding(:trustware, request, transport)
-```
-
-The result carries expected and minimum output in atomic units, provider fee
-fields with their wire denominations where supplied, and term evidence.
+The result carries expected and minimum output in atomic units and term evidence.
 `:response_echo` means the provider returned a matching term. `:request_only`
-means the term comes from the request alone. The preview rejects an
-absent or unusable minimum and distinguishes an explicit no-route response,
-HTTP errors, transport errors and mismatched terms.
+means the term comes from the request alone. The minimum is provider-reported
+and indicative. Slippage is a request control.
+Xochi expiry must be after the observation time. Supplying `observed_at:`
+labels the result as a replay of a historical observation. Trustware has
+unknown freshness and supplies no documented expiry. Xochi can report a
+structured decline, including a provider-reported minimum input in USD.
+Trustware rejections preserve the HTTP status.
+
+Trustware itemized fees retain their own chain and token metadata. Xochi's
+`fee_denomination` applies only to its itemized breakdown and reflects the
+Worker's assertion. `advisory_fees` holds standalone Xochi fee fields and
+any breakdown with unknown denomination. Keep reported output, aggregate
+fees, line items and cost indicators separate for comparison. Their inclusion
+can overlap, so adding them can double-count costs.
+
+The [focused tests](test/raxol/payments/funding_preview_test.exs) show the typed
+request and in-process Req transport for both providers. They replay the
+[synthetic corridor fixture](test/fixtures/funding_preview/synthetic.json)
+and a separate
+[published documentation example](test/fixtures/funding_preview/published_trustware.json).
+The pinned Xochi origin-registry check found no collectible Arbitrum ARB origin.
+The Xochi ARB refusal in the test is a separate mock.
+
+```sh
+cd packages/raxol_payments
+mkdir -p _build/funding-preview-tmp
+unshare -Urn env TMPDIR="$PWD/_build/funding-preview-tmp" ERL_FLAGS="+S 6" HEX_OFFLINE=1 \
+  mix test test/raxol/payments/funding_preview_test.exs
+```
 
 Riddler must supply independent evidence of an admitted route, liquidity at the
 requested size, a safe pool and a supported Xochi ramp pair before the caller

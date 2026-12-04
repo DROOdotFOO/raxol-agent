@@ -63,10 +63,19 @@ defmodule Raxol.Payments do
   @doc """
   Request an indicative wallet-funding estimate from Trustware or a narrow
   public Xochi comparison preview using an injected POST transport.
+
+  Pass `observed_at: %DateTime{}` to replay a captured response at its
+  original observation time. By default the preview uses the clock after
+  the transport returns.
   """
-  @spec preview_wallet_funding(FundingPreview.provider(), Request.t(), FundingPreview.transport()) ::
+  @spec preview_wallet_funding(
+          FundingPreview.provider(),
+          Request.t(),
+          FundingPreview.transport(),
+          FundingPreview.options()
+        ) ::
           FundingPreview.result()
-  defdelegate preview_wallet_funding(provider, request, transport),
+  defdelegate preview_wallet_funding(provider, request, transport, options \\ []),
     to: FundingPreview,
     as: :preview
 end

@@ -3,9 +3,10 @@ defmodule Raxol.Payments.FundingPreview do
   Quote-only wallet funding estimates and public Xochi comparisons.
 
   The caller supplies a transport with the Req request options shown below.
-  Supply a plain Req client without signing or auto-payment plugins and
-  select the base URL for the provider. Trustware requires a server-held
-  `X-API-Key` and screens both submitted wallet addresses.
+  Supply a provider-scoped plain Req client without signing or auto-payment
+  plugins. The transport is trusted to honor the request options and owns
+  the base URL, HTTPS, credentials, exception and logging policy. Trustware
+  requires a server-held `X-API-Key` and screens both wallet addresses.
 
       transport = fn options -> Req.request(req, options) end
       Raxol.Payments.preview_wallet_funding(:trustware, request, transport)
@@ -16,11 +17,18 @@ defmodule Raxol.Payments.FundingPreview do
   echo chain IDs in its route and the recipient at the top level. These are
   provider assertions about indicative terms.
 
-  Fee fields retain their original wire names and units. Trustware fee items
-  carry their own token metadata. Xochi's `fee_denomination`, when present,
-  applies to `fee_breakdown`. Omitted amounts or denominations are unknown.
-  A successful estimate requires a positive wire minimum no greater than the
-  expected output. The estimate's minimum is indicative.
+  A successful estimate requires a positive wire minimum no greater than
+  the expected output. The indicative minimum does not verify honored
+  slippage. Xochi expiry is checked against the clock after transport, or
+  against the supplied `observed_at` on replay. Freshness describes that
+  observation. The documented Trustware estimate has unknown freshness.
+
+  Validated fees retain wire names and units. Trustware fee items carry their
+  own token metadata. Xochi's `fee_denomination` applies to `fee_breakdown`
+  and reflects the Worker's assertion. Standalone Xochi fee fields and
+  breakdowns without a recognized denomination are advisory. Omitted
+  amounts are unknown. Treat totals, line items and output as distinct
+  observations with potentially overlapping costs.
 
   Riddler owns route admission, liquidity at the requested size, independent
   pool safety evidence, and compatibility with Xochi-supported ramp pairs.
@@ -29,19 +37,33 @@ defmodule Raxol.Payments.FundingPreview do
   authorization.
   """
 
+  alias Raxol.Payments.FundingPreview.Economics
   alias Raxol.Payments.FundingPreview.Request
   alias Raxol.Payments.Xochi.Schemas
   alias Raxol.Payments.Xochi.Schemas.QuoteRequest
 
   @type provider :: :trustware | :xochi
   @type transport :: (keyword() -> {:ok, Req.Response.t()} | {:error, term()})
+  @type options :: [observed_at: DateTime.t()]
+  @type observation_source :: :clock | :replay
+  @type decline :: %{
+          required(:category) => String.t() | :unknown,
+          required(:observed_at) => DateTime.t(),
+          required(:observation_source) => observation_source(),
+          optional(:minimum_amount_usd) => number(),
+          optional(:min_fillable_usd) => number(),
+          optional(:max_order_usd) => number()
+        }
   @type evidence :: %{atom() => :request_only | :response_echo}
   @type error ::
           :invalid_request
           | :invalid_response
           | :missing_preview_marker
           | :execution_material
-          | :no_route
+          | {:declined, :xochi, decline()}
+          | :missing_expiry
+          | :invalid_expiry
+          | :expired_preview
           | :missing_minimum
           | :nonpositive_minimum
           | :invalid_minimum
@@ -49,7 +71,18 @@ defmodule Raxol.Payments.FundingPreview do
           | {:unmatched_term, atom()}
           | {:http, integer()}
 
-  @enforce_keys [:provider, :request, :term_evidence, :expected_atoms, :minimum_atoms, :fees]
+  @enforce_keys [
+    :provider,
+    :request,
+    :term_evidence,
+    :expected_atoms,
+    :minimum_atoms,
+    :fees,
+    :advisory_fees,
+    :observed_at,
+    :observation_source,
+    :freshness
+  ]
   defstruct @enforce_keys ++ [:expiry, :expected_usd]
 
   @type t :: %__MODULE__{
@@ -58,8 +91,12 @@ defmodule Raxol.Payments.FundingPreview do
           term_evidence: evidence(),
           expected_atoms: String.t(),
           minimum_atoms: String.t(),
-          fees: %{String.t() => term()},
-          expiry: String.t() | integer() | nil,
+          fees: Economics.fields(),
+          advisory_fees: Economics.fields(),
+          observed_at: DateTime.t(),
+          observation_source: observation_source(),
+          freshness: :unknown | :valid_at_observation,
+          expiry: String.t() | nil,
           expected_usd: String.t() | nil
         }
 
@@ -89,15 +126,31 @@ defmodule Raxol.Payments.FundingPreview do
     pull_signature signature signature_request signed_transaction deposit_address deposit_attestation deposit_deadline
     stream_topic read_token claim_info escrow refundable_at)
 
+  @max_uint256 Integer.pow(2, 256) - 1
+  @decline_categories ~w(amount_too_small amount_too_large malformed_to_amount
+    origin_pull_amount_mismatch served_payout_mismatch settlement_type_unavailable
+    stealth_factory_untrusted refund_address_invalid gas_floor_unpriced conversion_unavailable
+    inventory_unverified quote_holds_exhausted idempotency_key_in_flight idempotency_unavailable
+    no_liquidity route_unsupported invalid_request auth unsupported_payment_method)
+
   @doc "Send a single estimate request with redirects and retries disabled."
-  @spec preview(provider(), Request.t(), transport()) :: result()
-  def preview(provider, %Request{} = request, transport) when is_function(transport, 1) do
+  @spec preview(provider(), Request.t(), transport(), options()) :: result()
+  def preview(provider, %Request{} = request, transport, options \\ [])
+      when is_function(transport, 1) do
     with :ok <- Request.validate(request),
+         {:ok, observation} <- observation_option(options),
          {:ok, path, body} <- encode(provider, request),
          {:ok, response} <- post(transport, path, body) do
-      decode(provider, request, response)
+      decode(provider, request, response, observe(observation))
     end
   end
+
+  defp observation_option([]), do: {:ok, :clock}
+  defp observation_option(observed_at: %DateTime{} = time), do: {:ok, {:replay, time}}
+  defp observation_option(_), do: {:error, :invalid_request}
+
+  defp observe(:clock), do: {:clock, DateTime.utc_now()}
+  defp observe({:replay, time}), do: {:replay, time}
 
   defp encode(:trustware, request) do
     body = %{
@@ -118,6 +171,8 @@ defmodule Raxol.Payments.FundingPreview do
       end
 
     {:ok, "/api/v1/routes/quote", body}
+  rescue
+    ArithmeticError -> {:error, :invalid_request}
   end
 
   defp encode(:xochi, request) do
@@ -133,7 +188,11 @@ defmodule Raxol.Payments.FundingPreview do
       slippage_bps: request.slippage_bps || 100
     }
 
-    with true <- is_integer(request.from_chain_id) and is_integer(request.to_chain_id),
+    # Worker ingress accepts up to 5000. The pinned Riddler schema for the
+    # comparison path accepts up to 500.
+    with true <- quote_request.slippage_bps in 1..500,
+         true <- canonical_xochi_amount?(request.from_amount),
+         true <- is_integer(request.from_chain_id) and is_integer(request.to_chain_id),
          :ok <- Schemas.validate_eth_address(request.to_address),
          :ok <- QuoteRequest.validate(quote_request) do
       {:ok, "/api/intent/quote", Map.put(QuoteRequest.to_json(quote_request), "preview", true)}
@@ -144,6 +203,11 @@ defmodule Raxol.Payments.FundingPreview do
 
   defp encode(_, _), do: {:error, :invalid_request}
 
+  defp canonical_xochi_amount?(<<first, _::binary>> = amount) when first in ?1..?9,
+    do: String.to_integer(amount) <= @max_uint256
+
+  defp canonical_xochi_amount?(_), do: false
+
   defp post(transport, path, body) do
     case transport.(method: :post, url: path, json: body, redirect: false, retry: false) do
       {:ok, %Req.Response{}} = response -> response
@@ -152,26 +216,26 @@ defmodule Raxol.Payments.FundingPreview do
     end
   end
 
-  defp decode(:trustware, _, %Req.Response{status: 404, body: %{"code" => "no_route_available"}}),
-    do: {:error, :no_route}
+  defp decode(_, _, %Req.Response{status: status}, _)
+       when is_integer(status) and status not in 200..299,
+       do: {:error, {:http, status}}
 
-  defp decode(_, _, %Req.Response{status: status}) when status not in 200..299,
-    do: {:error, {:http, status}}
-
-  defp decode(provider, request, %Req.Response{body: body}) when is_map(body) do
+  defp decode(provider, request, %Req.Response{status: status, body: body}, observation)
+       when status in 200..299 and is_map(body) do
     if execution_material?(body) do
       {:error, :execution_material}
     else
-      decode_body(provider, request, body)
+      decode_body(provider, request, body, observation)
     end
   end
 
-  defp decode(_, _, _), do: {:error, :invalid_response}
+  defp decode(_, _, _, _), do: {:error, :invalid_response}
 
   defp decode_body(
          :trustware,
          request,
-         %{"data" => %{"estimate" => %{"fromAmount" => from_amount} = estimate} = data} = body
+         %{"data" => %{"estimate" => %{"fromAmount" => from_amount} = estimate} = data} = body,
+         {source, time}
        ) do
     with {:ok, evidence} <- bind_terms(request, @trustware_terms, [body, data, estimate]),
          true <- Request.positive_atoms?(from_amount) do
@@ -181,8 +245,12 @@ defmodule Raxol.Payments.FundingPreview do
         term_evidence: evidence,
         expected_atoms: estimate["toAmount"],
         minimum_atoms: estimate["toAmountMin"],
-        expected_usd: estimate["toAmountUsd"],
-        fees: Map.take(estimate, ~w(fees totalFeesUsd))
+        expected_usd: Economics.usd(estimate["toAmountUsd"]),
+        fees: Economics.trustware_fees(estimate),
+        advisory_fees: %{},
+        observed_at: time,
+        observation_source: source,
+        freshness: :unknown
       })
     else
       false -> {:error, :invalid_response}
@@ -190,32 +258,109 @@ defmodule Raxol.Payments.FundingPreview do
     end
   end
 
-  defp decode_body(:xochi, _, %{"preview" => true, "can_solve" => false, "success" => true}),
-    do: {:error, :no_route}
+  defp decode_body(
+         :xochi,
+         _,
+         %{"preview" => true, "can_solve" => false, "success" => true} = body,
+         {source, time}
+       ) do
+    with :ok <- validate_expiry(body["expiry"], time) do
+      {:error, {:declined, :xochi, decline(body, source, time)}}
+    end
+  end
 
   defp decode_body(
          :xochi,
          request,
-         %{"preview" => true, "can_solve" => true, "success" => true} = body
+         %{"preview" => true, "can_solve" => true, "success" => true} = body,
+         {source, time}
        ) do
-    with {:ok, route} <- response_route(body),
+    with :ok <- validate_expiry(body["expiry"], time),
+         {:ok, route} <- response_route(body),
+         {:ok, settlement_evidence} <- bind_settlement(body, route),
          {:ok, evidence} <- bind_terms(request, @xochi_terms, [body, route]) do
+      {fees, advisory_fees} = Economics.xochi_fees(body)
+
       validate_estimate(%__MODULE__{
         provider: :xochi,
         request: request,
-        term_evidence: evidence,
+        term_evidence: Map.put(evidence, :settlement_type, settlement_evidence),
         expected_atoms: body["to_amount"],
         minimum_atoms: body["min_to_amount"],
-        fees: Map.take(body, ~w(xochi_fee xochi_fee_rate fee_breakdown fee_denomination
-                           estimated_gas_cost cost_bps gasless_fee)),
-        expiry: body["expiry"]
+        fees: fees,
+        advisory_fees: advisory_fees,
+        expiry: body["expiry"],
+        observed_at: time,
+        observation_source: source,
+        freshness: :valid_at_observation
       })
     end
   end
 
-  defp decode_body(:xochi, _, %{"preview" => true}), do: {:error, :invalid_response}
-  defp decode_body(:xochi, _, _), do: {:error, :missing_preview_marker}
-  defp decode_body(_, _, _), do: {:error, :invalid_response}
+  defp decode_body(:xochi, _, %{"preview" => true}, _), do: {:error, :invalid_response}
+  defp decode_body(:xochi, _, _, _), do: {:error, :missing_preview_marker}
+  defp decode_body(_, _, _, _), do: {:error, :invalid_response}
+
+  defp decline(body, source, time) do
+    category = body["error_category"]
+    metadata = %{category: :unknown, observation_source: source, observed_at: time}
+
+    case category do
+      "amount_too_small" ->
+        metadata
+        |> Map.put(:category, category)
+        |> put_positive_bound(body, "minimum_amount_usd", :minimum_amount_usd)
+        |> put_positive_bound(body, "min_fillable_usd", :min_fillable_usd)
+
+      "amount_too_large" ->
+        metadata
+        |> Map.put(:category, category)
+        |> put_positive_bound(body, "max_order_usd", :max_order_usd)
+        |> put_positive_bound(body, "min_fillable_usd", :min_fillable_usd)
+
+      category when category in @decline_categories ->
+        %{metadata | category: category}
+
+      _ ->
+        metadata
+    end
+  end
+
+  defp put_positive_bound(metadata, body, key, field) do
+    case body[key] do
+      value when is_number(value) and value > 0 -> Map.put(metadata, field, value)
+      _ -> metadata
+    end
+  end
+
+  defp validate_expiry(nil, _), do: {:error, :missing_expiry}
+
+  defp validate_expiry(expiry, observed_at) when is_binary(expiry) do
+    case DateTime.from_iso8601(expiry) do
+      {:ok, time, _offset} ->
+        if DateTime.compare(time, observed_at) == :gt, do: :ok, else: {:error, :expired_preview}
+
+      {:error, _} ->
+        {:error, :invalid_expiry}
+    end
+  end
+
+  defp validate_expiry(_, _), do: {:error, :invalid_expiry}
+
+  defp bind_settlement(body, route) do
+    keys = ~w(settlement_type settlementType settlement_preference settlementPreference)
+
+    echoes =
+      for source <- [body, route],
+          key <- keys,
+          {:ok, value} <- [Map.fetch(source, key)],
+          do: value
+
+    case term_evidence("public", echoes) do
+      :mismatch -> {:error, {:unmatched_term, :settlement_type}}
+      evidence -> {:ok, evidence}
+    end
+  end
 
   defp response_route(%{"route" => route}) when is_map(route), do: {:ok, route}
   defp response_route(%{"route" => _}), do: {:error, :invalid_response}
@@ -223,10 +368,7 @@ defmodule Raxol.Payments.FundingPreview do
 
   defp validate_estimate(%__MODULE__{expected_atoms: output, minimum_atoms: floor} = estimate) do
     with true <- Request.positive_atoms?(output),
-         :ok <- validate_minimum(floor, output),
-         true <- is_nil(estimate.expected_usd) or is_binary(estimate.expected_usd),
-         true <-
-           is_nil(estimate.expiry) or is_binary(estimate.expiry) or is_integer(estimate.expiry) do
+         :ok <- validate_minimum(floor, output) do
       {:ok, estimate}
     else
       false -> {:error, :invalid_response}
