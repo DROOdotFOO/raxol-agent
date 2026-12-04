@@ -93,3 +93,5 @@ f3b67184a107f3ff6262e1c1252fa46c883220b9:packages/raxol_agent/test/raxol/agent/t
 3a2c6ec2db46e141342209260ef9678dc82bb2aa:packages/raxol_payments/test/raxol/payments/settlement_recorder_test.exs:generic-api-key:30
 bc3984c8fd98ab301d907326cd7737bf6d486573:packages/raxol_earn/test/mix/tasks/raxol_earn.order_test.exs:generic-api-key:20
 bc3984c8fd98ab301d907326cd7737bf6d486573:packages/raxol_earn/test/raxol/earn/order_spend_plan_test.exs:generic-api-key:30
+15fdedb83b9003e28171a5ba3dd50eeb41f90673:packages/raxol_payments/test/raxol/payments/funding_preview_test.exs:generic-api-key:140
+7b6c9054fcaebb57b697efe28ffd7d6ac3c52c7f:packages/raxol_payments/test/fixtures/funding_preview/published_trustware.json:generic-api-key:7
