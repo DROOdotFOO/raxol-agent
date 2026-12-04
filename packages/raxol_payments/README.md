@@ -44,6 +44,37 @@ plugin = AgentPlugin.auto_pay(
 - `Pxe.Client`: Aztec PXE JSON-RPC client.
 - `Checkpoint.{ETS, ContextStore}`: crash recovery for cross-chain dispatch.
 
+## Wallet funding previews
+
+Call `Raxol.Payments.preview_wallet_funding/3` with `:trustware` for the
+optional Trustware REST estimate or `:xochi` for the public Xochi comparison
+preview. Both take a `Raxol.Payments.FundingPreview.Request` with the exact
+source and destination chain IDs, token identifiers, wallet addresses and
+source amount in atomic units. The Xochi comparison currently accepts
+integer chain IDs and EVM-form addresses.
+
+The transport receives Req options for one POST. For Trustware, use a plain Req
+client with base URL `https://api.trustware.io` and the server-held
+`X-API-Key` header. Trustware screens both addresses during estimation.
+Keep signing and auto-payment plugins out of the preview transport.
+
+```elixir
+transport = fn opts -> Req.request(req, opts) end
+{:ok, estimate} = Raxol.Payments.preview_wallet_funding(:trustware, request, transport)
+```
+
+The result carries expected and minimum output in atomic units, provider fee
+fields with their wire denominations where supplied, and term evidence.
+`:response_echo` means the provider returned a matching term. `:request_only`
+means the term comes from the request alone. The preview rejects an
+absent or unusable minimum and distinguishes an explicit no-route response,
+HTTP errors, transport errors and mismatched terms.
+
+Riddler must supply independent evidence of an admitted route, liquidity at the
+requested size, a safe pool and a supported Xochi ramp pair before the caller
+can rely on the corridor. Verified wallet delivery is a separate step. Any
+later trade needs a fresh Xochi quote and authorization.
+
 ## Relay (Tron) funding
 
 `Actions.Payments.ExecuteRelayTransfer` funds an EVM-to-Tron transfer in one of three ways:
