@@ -521,14 +521,119 @@ defmodule Raxol.Payments.FundingPreviewTest do
 
     assert {:ok,
             %{
-              fees: %{"fee_breakdown" => breakdown, "fee_denomination" => "origin"},
-              advisory_fees: %{"xochi_fee" => "700000"} = advisory
+              fees: %{} = fees,
+              advisory_fees: %{
+                "xochi_fee" => "700000",
+                "fee_breakdown" => breakdown,
+                "fee_denomination" => "origin"
+              }
             }} =
              replay_xochi(request(), transport(response))
 
+    assert fees == %{}
     assert breakdown["total_fee"] == "123456"
-    refute Map.has_key?(advisory, "fee_denomination")
-    refute Map.has_key?(advisory, "fee_breakdown")
+    refute Map.has_key?(breakdown, "solver_fee")
+  end
+
+  test "Xochi validates complete known-unit breakdowns and reconciles large atomic totals" do
+    layer_sum = 10_000_000_000_000_000_005
+
+    cases = [
+      {complete_breakdown(layer_sum), "origin"},
+      {Map.delete(complete_breakdown(layer_sum + 1), "discount"), "destination"}
+    ]
+
+    for {breakdown, unit} <- cases do
+      assert {:ok, estimate} = replay_xochi(request(), transport(fee_response(breakdown, unit)))
+      assert estimate.fees == %{"fee_breakdown" => breakdown, "fee_denomination" => unit}
+      refute Map.has_key?(estimate.advisory_fees, "fee_breakdown")
+      assert estimate.advisory_fees["xochi_fee"] == "700000"
+    end
+  end
+
+  test "Xochi demotes missing, malformed, or unscoped breakdowns without losing payout" do
+    complete = complete_breakdown(10_000_000_000_000_000_005)
+
+    cases = [
+      {Map.delete(complete, "routing_fee_bps"), "origin"},
+      {update_in(complete["gas_floor"], &Map.delete(&1, "usd")), "origin"},
+      {put_in(complete["gas_floor"]["amount"], "0.5"), "origin"},
+      {Map.put(complete, "total_bps", "70"), "origin"},
+      {Map.put(complete, "discount", nil), "origin"},
+      {put_in(complete["discount"]["extra"], true), "origin"},
+      {complete, "unknown"}
+    ]
+
+    for {breakdown, unit} <- cases do
+      assert {:ok, estimate} = replay_xochi(request(), transport(fee_response(breakdown, unit)))
+      assert estimate.expected_atoms == "99300000"
+      assert estimate.fees == %{}
+      assert estimate.advisory_fees["fee_breakdown"]["total_fee"] == complete["total_fee"]
+      expected_unit = if unit == "origin", do: unit
+      assert estimate.advisory_fees["fee_denomination"] == expected_unit
+    end
+  end
+
+  test "Xochi suppresses a breakdown whose components exceed its total by one atom" do
+    response = fee_response(complete_breakdown(10_000_000_000_000_000_004), "destination")
+
+    assert {:ok, estimate} = replay_xochi(request(), transport(response))
+    assert estimate.minimum_atoms == "98307000"
+    assert estimate.fees == %{}
+    assert estimate.advisory_fees == %{"xochi_fee" => "700000", "xochi_fee_rate" => "0.70%"}
+  end
+
+  test "Xochi preserves only the observed maximum for a known inventory decline" do
+    fields = %{
+      "error_category" => "no_liquidity",
+      "error" => "opaque",
+      "detail" => "opaque",
+      "minimum_amount_usd" => 1,
+      "min_fillable_usd" => 2
+    }
+
+    expected = %{category: "no_liquidity", observation_source: :replay, observed_at: @observed_at}
+
+    for {body, bounds} <- [
+          {Map.put(fields, "max_order_usd", 73.25), %{max_order_usd: 73.25}},
+          {fields, %{}},
+          {Map.put(fields, "max_order_usd", "73.25"), %{}},
+          {Map.put(fields, "max_order_usd", 0), %{}}
+        ] do
+      assert {:error, {:declined, :xochi, details}} =
+               replay_xochi(request(), transport(decline(body)))
+
+      assert details == Map.merge(expected, bounds)
+      assert_received {:post, "/api/intent/quote", %{"from_amount" => "100000000"}}
+      refute_received {:post, _, _}
+    end
+  end
+
+  defp fee_response(breakdown, unit) do
+    fixture("xochiUsdc")
+    |> change_estimate("fee_breakdown", breakdown)
+    |> change_estimate("fee_denomination", unit)
+  end
+
+  defp complete_breakdown(total) do
+    %{
+      "tier" => "standard",
+      "asset_class" => "stable",
+      "gas_floor" => %{"amount" => "0", "usd" => "0.00"},
+      "solver_fee_bps" => 12,
+      "solver_fee" => "10000000000000000000",
+      "price_impact_bps" => 7,
+      "price_impact" => "2",
+      "venue_fee_bps" => 10,
+      "venue_fee" => "2",
+      "routing_fee_bps" => 3,
+      "routing_fee" => "1",
+      "total_bps" => 32,
+      "total_fee" => Integer.to_string(total),
+      "total_usd" => "1.25",
+      "surplus_share_pct" => 0,
+      "discount" => %{"source" => "promo", "bps" => 1, "amount" => "1"}
+    }
   end
 
   defp replay_xochi(request, transport),

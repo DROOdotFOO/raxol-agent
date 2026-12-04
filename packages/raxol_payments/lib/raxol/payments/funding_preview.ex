@@ -25,8 +25,10 @@ defmodule Raxol.Payments.FundingPreview do
 
   Validated fees retain wire names and units. Trustware fee items carry their
   own token metadata. Xochi's `fee_denomination` applies to `fee_breakdown`
-  and reflects the Worker's assertion. Standalone Xochi fee fields and
-  breakdowns without a recognized denomination are advisory. Omitted
+  and reflects the Worker's assertion. The validated fee projection requires
+  a complete breakdown and known denomination. Standalone Xochi fee fields
+  and partial or unknown-unit breakdowns are advisory. A breakdown whose
+  components exceed the reported total is dropped. Omitted
   amounts are unknown. Treat totals, line items and output as distinct
   observations with potentially overlapping costs.
 
@@ -131,7 +133,7 @@ defmodule Raxol.Payments.FundingPreview do
     origin_pull_amount_mismatch served_payout_mismatch settlement_type_unavailable
     stealth_factory_untrusted refund_address_invalid gas_floor_unpriced conversion_unavailable
     inventory_unverified quote_holds_exhausted idempotency_key_in_flight idempotency_unavailable
-    no_liquidity route_unsupported invalid_request auth unsupported_payment_method)
+    route_unsupported invalid_request auth unsupported_payment_method)
 
   @doc "Send a single estimate request with redirects and retries disabled."
   @spec preview(provider(), Request.t(), transport(), options()) :: result()
@@ -317,6 +319,10 @@ defmodule Raxol.Payments.FundingPreview do
         |> Map.put(:category, category)
         |> put_positive_bound(body, "max_order_usd", :max_order_usd)
         |> put_positive_bound(body, "min_fillable_usd", :min_fillable_usd)
+
+      "no_liquidity" ->
+        %{metadata | category: category}
+        |> put_positive_bound(body, "max_order_usd", :max_order_usd)
 
       category when category in @decline_categories ->
         %{metadata | category: category}

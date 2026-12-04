@@ -67,16 +67,23 @@ The result carries expected and minimum output in atomic units and term evidence
 `:response_echo` means the provider returned a matching term. `:request_only`
 means the term comes from the request alone. The minimum is provider-reported
 and indicative. Slippage is a request control.
-Xochi expiry must be after the observation time. Supplying `observed_at:`
-labels the result as a replay of a historical observation. Trustware has
+Xochi expiry must be after the observation time. In `preview_wallet_funding/4`,
+`observed_at:` overrides the observation time and labels the result as a replay.
+The supplied transport still runs. Trustware has
 unknown freshness and supplies no documented expiry. Xochi can report a
-structured decline, including a provider-reported minimum input in USD.
+structured decline, including a provider-reported minimum input in USD or an
+observed maximum order size on a `no_liquidity` decline. These size hints
+describe that observation. The adapter sends one request with the original amount.
 Trustware rejections preserve the HTTP status.
 
 Trustware itemized fees retain their own chain and token metadata. Xochi's
 `fee_denomination` applies only to its itemized breakdown and reflects the
-Worker's assertion. `advisory_fees` holds standalone Xochi fee fields and
-any breakdown with unknown denomination. Keep reported output, aggregate
+Worker's assertion. The validated `fees` projection requires complete
+itemization, a known denomination and a total at least as large as the four
+token components combined. The provider minimum can account for the difference.
+`advisory_fees` holds standalone Xochi fee fields and valid observations from
+partial or unknown-unit breakdowns. A total below the component sum drops the
+breakdown while the payout preview remains usable. Keep reported output, aggregate
 fees, line items and cost indicators separate for comparison. Their inclusion
 can overlap, so adding them can double-count costs.
 
@@ -87,6 +94,8 @@ and a separate
 [published documentation example](test/fixtures/funding_preview/published_trustware.json).
 The pinned Xochi origin-registry check found no collectible Arbitrum ARB origin.
 The Xochi ARB refusal in the test is a separate mock.
+The command assumes cached locked dependencies and Linux user/network
+namespace support.
 
 ```sh
 cd packages/raxol_payments
