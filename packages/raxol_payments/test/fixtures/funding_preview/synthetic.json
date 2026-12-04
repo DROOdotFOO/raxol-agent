@@ -1,0 +1,77 @@
+{
+  "provenance": "All response economics synthetic; wire field names adapted from cached Trustware quote.md and pinned Xochi serializer. Simulated HTTP 422 is a harness choice; exact Trustware no-route contract unverified.",
+  "xochiUsdc": {
+    "status": 200,
+    "body": {
+      "success": true,
+      "preview": true,
+      "can_solve": true,
+      "to_amount": "99300000",
+      "min_to_amount": "98307000",
+      "xochi_fee": "700000",
+      "xochi_fee_rate": "0.70%",
+      "expiry": "2026-12-04T00:00:30Z",
+      "recipient_address": "0x2222222222222222222222222222222222222222"
+    }
+  },
+  "trustwareUsdc": {
+    "status": 200,
+    "body": {
+      "data": {
+        "estimate": {
+          "fromAmount": "100000000",
+          "toAmount": "99100000",
+          "toAmountMin": "98109000",
+          "toAmountUsd": "99.10",
+          "totalFeesUsd": "0.90",
+          "fees": [
+            {
+              "type": "Service fee",
+              "amount": "900000",
+              "amountUsd": "0.90",
+              "token": {
+                "chainId": "8453",
+                "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "symbol": "USDC",
+                "decimals": 6
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "trustwareArb": {
+    "status": 200,
+    "body": {
+      "data": {
+        "estimate": {
+          "fromAmount": "100000000000000000000",
+          "toAmount": "36500000",
+          "toAmountMin": "36135000",
+          "toAmountUsd": "36.50",
+          "totalFeesUsd": "0.51",
+          "fees": [
+            {
+              "type": "Service fee",
+              "amount": "510000",
+              "amountUsd": "0.51",
+              "token": {
+                "chainId": "8453",
+                "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+                "symbol": "USDC",
+                "decimals": 6
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "trustwareNoRoute": {
+    "status": 422,
+    "body": {
+      "error": "synthetic no-route control"
+    }
+  }
+}

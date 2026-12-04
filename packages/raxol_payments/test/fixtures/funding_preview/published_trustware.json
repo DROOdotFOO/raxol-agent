@@ -1,0 +1,48 @@
+{
+  "provenance": "Static published Trustware quote reference example, not a corridor recording",
+  "request": {
+    "fromChain": "43114",
+    "toChain": "137",
+    "fromToken": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "toToken": "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",
+    "fromAmount": "215124226346059100",
+    "fromAddress": "0xeb212fe20f26243ec4d4df2dd49c8aa9fa75a201",
+    "toAddress": "0xeb212fe20f26243ec4d4df2dd49c8aa9fa75a201",
+    "slippage": 1
+  },
+  "body": {
+    "data": {
+      "estimate": {
+        "fromAmount": "215124226346059100",
+        "toAmount": "1994795",
+        "toAmountMin": "1974049",
+        "toAmountUsd": "1.99",
+        "totalFeesUsd": "0.050017",
+        "fees": [
+          {
+            "type": "Gas receiver fee",
+            "amount": "3795341166702376",
+            "amountUsd": "0.04",
+            "token": {
+              "chainId": "43114",
+              "address": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "symbol": "AVAX",
+              "decimals": 18
+            }
+          },
+          {
+            "type": "Service fee",
+            "amount": "10020",
+            "amountUsd": "0.010017",
+            "token": {
+              "chainId": "137",
+              "address": "0x750e4c4984a9e0f12978ea6742bc1c5d248f40ed",
+              "symbol": "USDC.axl",
+              "decimals": 6
+            }
+          }
+        ]
+      }
+    }
+  }
+}
