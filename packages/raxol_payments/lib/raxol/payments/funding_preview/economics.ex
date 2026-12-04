@@ -1,8 +1,7 @@
 defmodule Raxol.Payments.FundingPreview.Economics do
   @moduledoc false
 
-  @type value :: String.t() | number() | %{String.t() => value()} | [value()]
-  @type fields :: %{String.t() => value()}
+  alias Raxol.Payments.FundingPreview
 
   @components ~w(solver_fee price_impact venue_fee routing_fee)
   @amount_fields @components ++ ["total_fee"]
@@ -15,7 +14,7 @@ defmodule Raxol.Payments.FundingPreview.Economics do
   def usd(value), do: decimal(value, ~r/\A[0-9]{1,78}(?:\.[0-9]{1,78})?\z/)
 
   @doc false
-  @spec trustware_fees(map()) :: fields()
+  @spec trustware_fees(map()) :: FundingPreview.fee_fields()
   def trustware_fees(estimate) do
     %{}
     |> put("totalFeesUsd", usd(estimate["totalFeesUsd"]))
@@ -23,7 +22,7 @@ defmodule Raxol.Payments.FundingPreview.Economics do
   end
 
   @doc false
-  @spec xochi_fees(map()) :: {fields(), fields()}
+  @spec xochi_fees(map()) :: {FundingPreview.fee_fields(), FundingPreview.fee_fields()}
   def xochi_fees(body) do
     advisory =
       project(body, ~w(xochi_fee gasless_fee), &atoms/1)

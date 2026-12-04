@@ -87,14 +87,20 @@ defmodule Raxol.Payments.FundingPreview do
   ]
   defstruct @enforce_keys ++ [:expiry, :expected_usd]
 
+  @typedoc "A fee observation or nested collection of observations in provider wire units."
+  @type fee_value :: String.t() | number() | %{String.t() => fee_value()} | [fee_value()]
+
+  @typedoc "Projected fee observations keyed by their provider wire names."
+  @type fee_fields :: %{String.t() => fee_value()}
+
   @type t :: %__MODULE__{
           provider: provider(),
           request: Request.t(),
           term_evidence: evidence(),
           expected_atoms: String.t(),
           minimum_atoms: String.t(),
-          fees: Economics.fields(),
-          advisory_fees: Economics.fields(),
+          fees: fee_fields(),
+          advisory_fees: fee_fields(),
           observed_at: DateTime.t(),
           observation_source: observation_source(),
           freshness: :unknown | :valid_at_observation,
