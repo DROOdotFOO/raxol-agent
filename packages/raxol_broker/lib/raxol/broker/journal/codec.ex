@@ -20,6 +20,7 @@ defmodule Raxol.Broker.Journal.Codec do
       same decision when their encodings are equal.
   """
 
+  alias Raxol.Broker.AgentTurn.Provenance
   alias Raxol.Broker.Intent
   alias Raxol.Broker.Policy.Context
 
@@ -168,6 +169,16 @@ defmodule Raxol.Broker.Journal.Codec do
 
   defp provenance(value) when value in @provenances, do: Atom.to_string(value)
   defp provenance({:untrusted, source}), do: %{"untrusted" => named(source)}
+
+  defp provenance({:model_turn, turn, sources}),
+    do: %{"turn_id" => turn, "sources" => sources}
+
+  defp decode_provenance(%{"turn_id" => turn, "sources" => sources}) do
+    case Provenance.validate({:model_turn, turn, sources}) do
+      {:ok, _turn} = valid -> valid
+      :error -> {:error, {:bad_intent, :provenance}}
+    end
+  end
 
   defp decode_provenance(%{"untrusted" => source}) do
     case decode_named(source, :provenance) do

@@ -40,27 +40,34 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
       output: [status: [type: :string, required: true]]
     ]
 
+  alias Raxol.Broker.AgentTurn.Provenance
   alias Raxol.Broker.{Executor, Intent}
 
   @decimal_fields [:quantity, :dollar_amount, :limit_price, :stop_price]
   @input_fields [:symbol, :side, :type | @decimal_fields]
 
   @impl true
-  def run(params, %{
-        broker_proposal: %{executor: executor, account_number: account, intent_id: id}
-      })
+  def run(
+        params,
+        %{
+          broker_proposal: %{executor: executor, account_number: account, intent_id: id}
+        } = context
+      )
       when is_binary(account) and account != "" and is_binary(id) and id != "" do
-    opts = [provenance: :llm, id: Intent.agent_proposal_id(account, id)]
+    opts = [provenance: provenance(context), id: Intent.agent_proposal_id(account, id)]
 
     with true <- Map.keys(params) -- @input_fields == [],
          {:ok, intent} <- build_intent(params, opts) do
-      submit(executor, account, intent)
+      submit(executor, account, intent, lease(context))
     else
       _ -> {:error, :invalid_equity_terms}
     end
   end
 
   def run(_params, _context), do: {:error, :proposal_binding_required}
+
+  defp provenance(%{broker_turn: turn}), do: Provenance.snapshot(turn)
+  defp provenance(_context), do: :llm
 
   defp build_intent(%{symbol: symbol, side: side, type: type} = params, opts)
        when side in ["buy", "sell"] do
@@ -119,8 +126,13 @@ defmodule Raxol.Broker.Actions.ProposeEquity do
 
   defp order_intent(_type, _side, _symbol, _terms, _opts), do: {:error, :invalid_equity_terms}
 
-  defp submit(executor, account, intent) do
-    executor |> Executor.propose_equity(account, intent) |> status()
+  defp lease(%{broker_turn_owner: owner, broker_turn_deadline: deadline}),
+    do: {owner, self(), deadline}
+
+  defp lease(_context), do: nil
+
+  defp submit(executor, account, intent, lease) do
+    executor |> Executor.propose_equity(account, intent, lease) |> status()
   catch
     :exit, _reason -> {:ok, %{status: "outcome_unknown"}}
   end
