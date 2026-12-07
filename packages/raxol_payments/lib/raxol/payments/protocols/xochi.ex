@@ -381,7 +381,8 @@ defmodule Raxol.Payments.Protocols.Xochi do
           {:ok, Raxol.Payments.Xochi.Schemas.ExecuteResponse.t()}
           | {:error, term()}
   def execute(config, %QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
-    with {:ok, bundle} <- sign_intent(quote_resp, wallet, request) do
+    with :ok <- Client.validate_route_transport(config, :execute),
+         {:ok, bundle} <- sign_intent(quote_resp, wallet, request) do
       execute_signed(config, bundle)
     end
   end

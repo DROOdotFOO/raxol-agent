@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "domain": {
+    "name": "Xochi Mandate",
+    "version": "2",
+    "chainId": 1,
+    "verifyingContract": "0x0000000000000000000000000000000000000000"
+  },
+  "encodeType": "RouteMandate(address human_wallet,address agent_wallet,string[] scopes,uint256 max_amount_usd,uint256 max_calls,uint256 expires_at,bytes32 nonce,uint256 origin_chain_id,address origin_token,uint256 origin_amount,string dest_network,string dest_asset,uint8 recipient_mode,bytes recipient,uint256 min_net_out,uint16 max_slippage_bps)",
+  "envelope": {
+    "version": 2,
+    "message": {
+      "human_wallet": "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+      "agent_wallet": "0x2222222222222222222222222222222222222222",
+      "scopes": [
+        "quote",
+        "execute"
+      ],
+      "max_amount_usd": "100000",
+      "max_calls": "5",
+      "expires_at": "1900000000",
+      "nonce": "0xabababababababababababababababababababababababababababababababab",
+      "origin_chain_id": "42161",
+      "origin_token": "0x3333333333333333333333333333333333333333",
+      "origin_amount": "1000000000000000000",
+      "dest_network": "eip155:8453",
+      "dest_asset": "native",
+      "recipient_mode": "0",
+      "recipient": "0x4444444444444444444444444444444444444444",
+      "min_net_out": "995000000000000",
+      "max_slippage_bps": "50"
+    },
+    "signature": "0x878e5b5701f4e81830a7b113bc468b2b9465044670ed2e87a84ce768c1f87f357d2edd4211b0d74760d2e35f36614efa36b0168b43bbeb9a52b285d546503da21c"
+  },
+  "domainSeparator": "0xe2ab10a81c2664a92a564bcbd1dea44c7b2981bc4ecc9a37235c077dd33633d4",
+  "structHash": "0x9cd944f3c38adea808e8351b7c2677ad8257d33aa5d3414ffc1c74dfcd456c77",
+  "signingBytes": "0x1901e2ab10a81c2664a92a564bcbd1dea44c7b2981bc4ecc9a37235c077dd33633d49cd944f3c38adea808e8351b7c2677ad8257d33aa5d3414ffc1c74dfcd456c77",
+  "digest": "0xc4b13af07133785ecc97e3ed1f85baf851b292333cbdcdbf964b308bb8d2bfd3",
+  "recovered": "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
+}

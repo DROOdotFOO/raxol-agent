@@ -61,6 +61,8 @@ defmodule Raxol.Payments.Xochi.Client do
   """
 
   alias Raxol.Agent.Secret
+  alias Raxol.Payments.Mandate, as: Delegation
+  alias Raxol.Payments.Mandate.Route
   alias Raxol.Payments.Req.AutoPay
   alias Raxol.Payments.Req.Mandate
 
@@ -78,6 +80,7 @@ defmodule Raxol.Payments.Xochi.Client do
           {:member, String.t() | Secret.t()}
           | {:mandate, String.t()}
           | {:mandate, String.t(), keyword()}
+          | {:route_mandate, map()}
           | {:x402, keyword()}
           | :none
 
@@ -99,7 +102,8 @@ defmodule Raxol.Payments.Xochi.Client do
   @doc "Request an intent quote."
   @spec get_quote(config(), QuoteRequest.t()) :: {:ok, QuoteResponse.t()} | error()
   def get_quote(config, %QuoteRequest{} = request) do
-    with :ok <- QuoteRequest.validate(request) do
+    with :ok <- validate_route_transport(config, :quote),
+         :ok <- QuoteRequest.validate(request) do
       config
       |> build_req()
       |> Req.post(url: "/api/intent/quote", json: QuoteRequest.to_json(request))
@@ -117,7 +121,8 @@ defmodule Raxol.Payments.Xochi.Client do
   @spec get_deposit_route_quote(config(), DepositRouteRequest.t()) ::
           {:ok, QuoteResponse.t()} | error()
   def get_deposit_route_quote(config, %DepositRouteRequest{} = request) do
-    with :ok <- DepositRouteRequest.validate(request) do
+    with :ok <- validate_route_transport(config, :quote),
+         :ok <- DepositRouteRequest.validate(request) do
       config
       |> build_req()
       |> Req.post(url: "/api/intent/quote", json: DepositRouteRequest.to_json(request))
@@ -137,7 +142,8 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, ExecuteResponse.t()} | error()
   def execute(config, %ExecuteRequest{} = request) do
-    with {:ok, req, json} <- prepare_execute(config, request) do
+    with :ok <- validate_route_transport(config, :execute),
+         {:ok, req, json} <- prepare_execute(config, request) do
       try do
         req
         |> Req.post(url: "/api/intent/execute", json: json, retry: false)
@@ -232,10 +238,12 @@ defmodule Raxol.Payments.Xochi.Client do
       }
       |> maybe_put("view_tag", Map.get(params, :view_tag))
 
-    config
-    |> build_req()
-    |> Req.post(url: "/api/stealth/claim", json: json)
-    |> handle_response(& &1)
+    with :ok <- validate_route_transport(config, :claim) do
+      config
+      |> build_req()
+      |> Req.post(url: "/api/stealth/claim", json: json)
+      |> handle_response(& &1)
+    end
   end
 
   @doc "Validate the endpoint before callers persist a dispatched checkpoint."
@@ -249,6 +257,33 @@ defmodule Raxol.Payments.Xochi.Client do
   end
 
   def validate_config(_config), do: {:error, :invalid_base_url}
+
+  @doc """
+  Validate route mandate transport before requesting a quote or signing a spend.
+
+  Route mandate auth is a local request for a v2 corridor. The public API must
+  publish a verifier and operation-specific route bindings before it can dispatch.
+  """
+  @spec validate_route_transport(config(), :quote | :execute | :claim) :: :ok | {:error, term()}
+  def validate_route_transport(%{auth: {:route_mandate, route}}, operation)
+      when operation in [:quote, :execute, :claim] do
+    with :ok <- Route.check_recipient_policy(route) do
+      {:error, {:route_mandate_transport_unavailable, operation}}
+    end
+  end
+
+  def validate_route_transport(%{req_options: options}, operation) do
+    headers = Keyword.get(options, :headers, [])
+
+    versioned? =
+      Req.new(headers: headers)
+      |> Req.Request.get_header("x-xochi-delegation")
+      |> Enum.any?(&Delegation.versioned_envelope?/1)
+
+    if versioned?, do: {:error, {:route_mandate_transport_unavailable, operation}}, else: :ok
+  end
+
+  def validate_route_transport(_config, _operation), do: :ok
 
   defp prepare_execute(config, request) do
     with :ok <- validate_config(config) do
@@ -292,6 +327,17 @@ defmodule Raxol.Payments.Xochi.Client do
     |> Keyword.merge(Map.get(config, :req_options, []))
     |> Req.new()
     |> apply_auth(auth_mode(config))
+    |> guard_explicit_delegation(auth_mode(config))
+  end
+
+  defp guard_explicit_delegation(req, {:mandate, _wallet}), do: req
+  defp guard_explicit_delegation(req, {:mandate, _wallet, _opts}), do: req
+
+  defp guard_explicit_delegation(req, _auth) do
+    case Req.Request.get_header(req, "x-xochi-delegation") do
+      [] -> req
+      _headers -> Mandate.protect_header(req)
+    end
   end
 
   # Explicit `:auth` wins; a bare legacy `:auth_token` maps to Member Bearer;
@@ -323,6 +369,7 @@ defmodule Raxol.Payments.Xochi.Client do
   end
 
   defp apply_auth(req, :none), do: req
+  defp apply_auth(req, {:route_mandate, _route}), do: req
 
   # The read capability rides a header only: a URL lands in proxy and access
   # logs. It is set here, not by the Mandate plugin, which maps no read path.

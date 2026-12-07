@@ -43,6 +43,7 @@ defmodule Raxol.Payments.Req.Mandate do
   alias Raxol.Payments.Mandate.{Check, Store}
   alias Raxol.Payments.Req.CrossOrigin
 
+  @header "x-xochi-delegation"
   @default_hosts ["xochi.fi", "api.xochi.fi"]
   @default_path_scopes %{
     "/api/intent/quote" => "quote",
@@ -62,8 +63,18 @@ defmodule Raxol.Payments.Req.Mandate do
     |> Req.Request.append_request_steps(mandate: &maybe_attach_header(&1, opts))
     # Req drops only `authorization` on a cross-origin redirect. The request
     # step runs again for the redirect and re-attaches only on a Xochi host.
-    |> CrossOrigin.attach(:mandate_cross_origin, ["x-xochi-delegation"])
+    |> CrossOrigin.attach(:mandate_cross_origin, [@header])
     |> Req.Request.append_response_steps(mandate_revocation: &maybe_prune_revoked(&1, opts))
+  end
+
+  @doc false
+  @spec protect_header(Req.Request.t()) :: Req.Request.t()
+  def protect_header(req) do
+    req
+    |> Req.Request.append_request_steps(
+      strip_unsupported_delegation: &strip_unusable_header(&1, [])
+    )
+    |> CrossOrigin.attach(:explicit_mandate_cross_origin, [@header])
   end
 
   # A 410 Gone from a Xochi host means the presented mandate was revoked or its
@@ -94,7 +105,7 @@ defmodule Raxol.Payments.Req.Mandate do
   end
 
   defp prune_attached_mandate(req) do
-    with [envelope | _] <- Req.Request.get_header(req, "x-xochi-delegation"),
+    with [envelope | _] <- Req.Request.get_header(req, @header),
          {:ok, mandate} <- Mandate.from_envelope(envelope),
          hash when is_binary(hash) <- mandate.envelope_hash do
       safe_delete(hash)
@@ -115,13 +126,24 @@ defmodule Raxol.Payments.Req.Mandate do
 
   @spec maybe_attach_header(Req.Request.t(), keyword()) :: Req.Request.t()
   defp maybe_attach_header(%Req.Request{} = req, opts) do
+    req = strip_unusable_header(req, opts)
+
     case resolve_envelope(req, opts) do
       {:ok, envelope} ->
-        Req.Request.put_header(req, "x-xochi-delegation", envelope)
+        Req.Request.put_header(req, @header, envelope)
 
       :skip ->
         req
     end
+  end
+
+  defp strip_unusable_header(req, opts) do
+    allowed? =
+      not CrossOrigin.stripped?(req) and secure_origin?(req) and xochi_host_request?(req, opts)
+
+    versioned? = Enum.any?(Req.Request.get_header(req, @header), &Mandate.versioned_envelope?/1)
+
+    if allowed? and not versioned?, do: req, else: Req.Request.delete_header(req, @header)
   end
 
   defp resolve_envelope(%Req.Request{} = req, opts) do
