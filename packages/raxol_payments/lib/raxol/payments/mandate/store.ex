@@ -63,6 +63,17 @@ defmodule Raxol.Payments.Mandate.Store do
 
   def put(%Mandate{envelope_hash: nil}, _server), do: {:error, :missing_envelope_hash}
 
+  def put(%Mandate{route: route} = m, server) when is_map(route) do
+    with :ok <- Mandate.verify(m),
+         {:ok, digest} <- Mandate.digest(m),
+         true <- digest == m.envelope_hash do
+      GenServer.call(server, {:put, m})
+    else
+      false -> {:error, :invalid_envelope_hash}
+      {:error, _} = error -> error
+    end
+  end
+
   def put(%Mandate{} = m, server), do: GenServer.call(server, {:put, m})
 
   @doc "Look up a Mandate by its envelope_hash. Direct ETS read."

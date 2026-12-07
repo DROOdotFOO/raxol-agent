@@ -13,6 +13,10 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
       "Issue a Xochi delegation envelope: sign an EIP-712 Mandate authorizing a specific agent wallet to call scoped Xochi endpoints within a budget. Returns the base64url envelope to present in X-Xochi-Delegation.",
     schema: [
       input: [
+        route: [
+          type: :map,
+          description: "Optional v2 route terms and recipient address for offline signing"
+        ],
         agent_wallet: [
           type: :string,
           required: true,
@@ -48,7 +52,10 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
           type: :string,
           description: "Base64url-encoded envelope for X-Xochi-Delegation"
         ],
-        envelope_hash: [type: :string, description: "0x-prefixed keccak256(envelope)"],
+        envelope_hash: [
+          type: :string,
+          description: "0x-prefixed v1 envelope hash or v2 typed digest"
+        ],
         human_wallet: [type: :string],
         agent_wallet: [type: :string],
         expires_at: [type: :integer]
@@ -56,7 +63,7 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
     ]
 
   alias Raxol.Payments.Mandate
-  alias Raxol.Payments.Mandate.Store
+  alias Raxol.Payments.Mandate.{Route, RouteRecipient, Store}
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, term()}
   @impl true
@@ -69,12 +76,47 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
   end
 
   defp issue_mandate(params, context) do
-    with {:ok, wallet} <- fetch_wallet(context),
+    with :ok <- allow_issuance(Map.get(params, :route)),
+         {:ok, wallet} <- fetch_wallet(context),
          attrs <- build_attrs(params, wallet),
-         {:ok, mandate} <- Mandate.build(attrs) do
+         {:ok, mandate} <- build_mandate(attrs, Map.get(params, :route)) do
       Mandate.sign(mandate, wallet)
     end
   end
+
+  defp allow_issuance(nil), do: :ok
+
+  defp allow_issuance(%{} = route) do
+    with :ok <- Route.check_recipient_policy(route) do
+      if Application.get_env(:raxol_payments, :route_mandate_issuance, false) == true,
+        do: :ok,
+        else: {:error, :route_mandate_issuance_disabled}
+    end
+  end
+
+  defp allow_issuance(_), do: {:error, :invalid_route}
+
+  defp build_mandate(attrs, nil), do: Mandate.build(attrs)
+
+  defp build_mandate(attrs, route) do
+    with {:ok, route} <- encode_recipient(route),
+         {:ok, base} <- Mandate.build(attrs),
+         {_domain, _types, message} <- Mandate.typed_data(base),
+         {:ok, mandate} <- Mandate.build_route(Map.merge(route, Route.wire_message(message))) do
+      if Mandate.expired?(mandate), do: {:error, :route_mandate_expired}, else: {:ok, mandate}
+    end
+  end
+
+  defp encode_recipient(%{"dest_network" => network, "recipient_mode" => mode} = route)
+       when mode in ["0", "1", "2"] and not is_map_key(route, "recipient") do
+    {address, route} = Map.pop(route, "recipient_address")
+
+    with {:ok, recipient} <- RouteRecipient.encode(network, String.to_integer(mode), address) do
+      {:ok, Map.put_new(route, "recipient", recipient)}
+    end
+  end
+
+  defp encode_recipient(_route), do: {:error, :invalid_route}
 
   defp summary(signed, envelope) do
     %{

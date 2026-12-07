@@ -36,12 +36,34 @@ defmodule Raxol.Payments.Mandate.Check do
     agent_wallet
     |> Store.list_for_agent()
     |> Enum.filter(fn m ->
-      Mandate.covers_scope?(m, scope) and not Mandate.expired?(m, now)
+      is_nil(Mandate.route(m)) and Mandate.covers_scope?(m, scope) and
+        not Mandate.expired?(m, now)
     end)
     |> Enum.min_by(& &1.expires_at, fn -> nil end)
     |> case do
       nil -> {:error, :no_mandate}
       %Mandate{} = m -> {:ok, m}
+    end
+  end
+
+  @doc "Select a verified v2 mandate for an exact route and operation."
+  @spec select_for_route(String.t(), String.t(), map(), integer()) ::
+          {:ok, Mandate.t()} | {:error, :no_mandate}
+  def select_for_route(scope, agent_wallet, route, now \\ System.system_time(:second))
+      when scope in ["quote", "execute"] and is_binary(agent_wallet) and is_map(route) do
+    agent_wallet
+    |> Store.list_for_agent()
+    |> Enum.filter(fn mandate ->
+      signed = Mandate.route(mandate)
+
+      is_map(signed) and Map.drop(signed, ["min_net_out", "max_slippage_bps"]) == route and
+        Mandate.covers_scope?(mandate, scope) and not Mandate.expired?(mandate, now) and
+        Mandate.verify(mandate) == :ok
+    end)
+    |> Enum.min_by(& &1.expires_at, fn -> nil end)
+    |> case do
+      nil -> {:error, :no_mandate}
+      mandate -> {:ok, mandate}
     end
   end
 end
