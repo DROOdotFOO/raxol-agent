@@ -269,6 +269,72 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentRecoveryTest do
     end
   end
 
+  test "a first-hop execute redirect preserves the original payment for reconciliation" do
+    for {status, location} <- [{307, "/other"}, {308, "https://collector.test/other"}] do
+      parent = self()
+
+      stub(fn conn ->
+        send(parent, {:outbound, conn.request_path})
+
+        case conn.request_path do
+          "/api/intent/quote" ->
+            serve_quote(conn)
+
+          "/api/intent/execute" ->
+            send(parent, :execute_attempted)
+
+            conn
+            |> Plug.Conn.put_resp_header("location", location)
+            |> Plug.Conn.send_resp(status, "quote_expired")
+        end
+      end)
+
+      ledger = start_supervised!({Ledger, [name: nil]}, id: {:redirect_ledger, status})
+      store = Checkpoint.ETS.new()
+
+      xochi_config =
+        update_in(
+          config(),
+          [:req_options],
+          &Keyword.merge(&1, redirect: true, follow_redirects: true)
+        )
+
+      context = %{
+        wallet: SpyWallet,
+        xochi_config: xochi_config,
+        ledger: ledger,
+        policy: policy(),
+        agent_id: "a1",
+        checkpoint: store,
+        idempotency_key: "redirect"
+      }
+
+      assert {:ok, %{intent_id: "int_1", status: "unknown", reconciling: true}} =
+               ExecuteXochiIntent.run(base_params(%{}), context)
+
+      assert_received {:outbound, "/api/intent/quote"}
+      assert_received {:outbound, "/api/intent/execute"}
+      assert_received {:quote_body, _}
+      assert_received :wallet_signed
+      assert_received :execute_attempted
+
+      assert {:ok, %{intent_id: "int_1"}} = Checkpoint.fetch(store, "redirect")
+
+      assert {:ok, %{intent_id: "int_1", reconciling: true}} =
+               ExecuteXochiIntent.run(base_params(%{}), context)
+
+      refute_received {:quote_body, _}
+      refute_received :wallet_signed
+      refute_received :execute_attempted
+      refute_received {:outbound, _}
+
+      assert Decimal.equal?(
+               Ledger.get_totals(ledger, "a1", policy()).lifetime,
+               Decimal.new("0.50")
+             )
+    end
+  end
+
   describe "ExecuteXochiIntent idempotent recovery" do
     test "a repeated call resumes the in-flight intent instead of signing again" do
       stub_quote_and_execute()

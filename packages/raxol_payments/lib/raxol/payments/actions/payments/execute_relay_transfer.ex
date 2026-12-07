@@ -431,6 +431,19 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
 
   # The endpoint refused the request (4xx), or the connection never opened.
   defp clean_rejection?({:http, status, _body}) when status in 400..499, do: true
+  defp clean_rejection?({:route_mandate_transport_unavailable, _operation}), do: true
+
+  defp clean_rejection?(reason)
+       when reason in [
+              :invalid_explicit_delegation,
+              :invalid_request_origin,
+              :invalid_base_url,
+              :unverifiable_request_steps,
+              :request_preparation_failed
+            ],
+       do: true
+
+  defp clean_rejection?(%Raxol.Payments.Req.Mandate.Refusal{after_response?: false}), do: true
   defp clean_rejection?(reason), do: XochiClient.definite_connect_failure?(reason)
 
   # B (broadcast): if not gasless, an injected broadcaster sends the deposit on an

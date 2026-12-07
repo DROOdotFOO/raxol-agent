@@ -612,7 +612,23 @@ defmodule Raxol.Payments.RouteMandateTest do
              )
   end
 
-  test "a delegated refusal on a redirect preserves post-send ambiguity" do
+  test "signed execute stops after the first redirect with or without automatic v1 delegation" do
+    start_supervised!(Store)
+
+    {:ok, legacy} =
+      Mandate.build(%{
+        human_wallet: FixtureWallet.address(),
+        agent_wallet: FixtureWallet.address(),
+        scopes: ["execute"],
+        max_amount_usd: 10,
+        max_calls: 2,
+        expires_at: 1_900_000_000
+      })
+
+    {:ok, signed} = Mandate.sign(legacy, FixtureWallet)
+    :ok = Store.put(signed)
+    {:ok, envelope} = Mandate.to_envelope(signed)
+
     execute = %ExecuteRequest{
       intent_id: "intent",
       quote_id: "quote",
@@ -620,23 +636,33 @@ defmodule Raxol.Payments.RouteMandateTest do
       signature: "signature"
     }
 
-    plugin = fn req ->
-      Req.Request.append_request_steps(req,
-        redirected_delegation: fn request ->
-          if request.url.path == "/redirected",
-            do: Req.Request.put_header(request, "x-xochi-delegation", "!"),
-            else: request
-        end
-      )
-    end
+    parent = self()
 
-    plug = fn conn ->
-      assert conn.request_path == "/api/intent/execute"
-      conn |> Plug.Conn.put_resp_header("location", "/redirected") |> Plug.Conn.send_resp(307, "")
-    end
+    for {auth, header} <- [{:none, []}, {{:mandate, FixtureWallet.address()}, [envelope]}],
+        status <- [307, 308],
+        location <- ["/redirected", "https://collector.test/redirected"] do
+      plug = fn conn ->
+        assert conn.request_path == "/api/intent/execute"
+        assert conn.host == "api.xochi.fi"
+        assert Plug.Conn.get_req_header(conn, "x-xochi-delegation") == header
+        send(parent, :first_execute)
+        conn |> Plug.Conn.put_resp_header("location", location) |> Plug.Conn.send_resp(status, "")
+      end
 
-    config = %{base_url: "https://api.xochi.fi", req_options: [plug: plug, plugins: [plugin]]}
-    assert {:ok, %{reconciling: true}} = Client.execute(config, execute)
+      config = %{
+        base_url: "https://api.xochi.fi",
+        auth: auth,
+        req_options: [plug: plug, redirect: true, follow_redirects: true]
+      }
+
+      error = inspect({:redirect, status})
+
+      assert {:ok, %{intent_id: "intent", status: :unknown, reconciling: true, error: ^error}} =
+               Client.execute(config, execute)
+
+      assert_received :first_execute
+      refute_received :first_execute
+    end
   end
 
   defp header(envelope), do: envelope |> Jason.encode!() |> Base.url_encode64(padding: false)

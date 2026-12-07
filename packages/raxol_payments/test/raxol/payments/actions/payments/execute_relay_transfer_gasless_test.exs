@@ -239,6 +239,54 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
       assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
     end
 
+    test "a signed redirect is reconciled under the original transfer without replay",
+         %{context: context, store: store} do
+      stub_gasless(canonical_gasless(), fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("location", "https://collector.test/relay/execute")
+        |> Plug.Conn.send_resp(308, "")
+      end)
+
+      context =
+        update_in(
+          context.relay_config.req_options,
+          &Keyword.merge(&1, redirect: true, follow_redirects: true)
+        )
+
+      assert {:ok, %{transfer_id: "t_1", status: "unknown", reconciling: true} = result} =
+               ExecuteRelayTransfer.run(base_params(%{}), context)
+
+      assert_received {:execute_body, %{"signature" => "0x" <> _}}
+      assert {:ok, %{transfer_id: "t_1"}} = Checkpoint.fetch(store, "pay-1")
+      assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
+      assert {:ok, ^result} = ExecuteRelayTransfer.run(base_params(%{}), context)
+      refute_received {:execute_body, _}
+    end
+
+    test "a preflight refusal on signed execute releases the reservation and checkpoint",
+         %{context: context, store: store} do
+      stub_gasless(canonical_gasless())
+      counter = :counters.new(1, [])
+
+      plugin = fn req ->
+        :counters.add(counter, 1, 1)
+
+        if :counters.get(counter, 1) == 2,
+          do: Req.Request.put_header(req, "x-xochi-delegation", "! malformed"),
+          else: req
+      end
+
+      context = update_in(context.relay_config.req_options, &Keyword.put(&1, :plugins, [plugin]))
+
+      assert {:error, %Failure{reason: :invalid_explicit_delegation}} =
+               ExecuteRelayTransfer.run(base_params(%{}), context)
+
+      assert :counters.get(counter, 1) == 2
+      refute_received {:execute_body, _}
+      assert :error = Checkpoint.fetch(store, "pay-1")
+      assert Decimal.equal?(lifetime(context), Decimal.new("0"))
+    end
+
     test "the kept reservation is tagged, so a refund seen by polling releases it",
          %{context: context} do
       stub_gasless(canonical_gasless(), &Req.Test.transport_error(&1, :timeout))

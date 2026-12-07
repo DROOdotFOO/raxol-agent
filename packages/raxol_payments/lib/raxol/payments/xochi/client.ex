@@ -62,7 +62,7 @@ defmodule Raxol.Payments.Xochi.Client do
 
   alias Raxol.Agent.Secret
   alias Raxol.Payments.Mandate.Route
-  alias Raxol.Payments.Req.AutoPay
+  alias Raxol.Payments.Req.{AutoPay, CrossOrigin}
   alias Raxol.Payments.Req.Mandate
 
   alias Raxol.Payments.Xochi.Schemas.{
@@ -130,8 +130,8 @@ defmodule Raxol.Payments.Xochi.Client do
   @doc """
   Execute a quoted intent with a signed payload.
 
-  Once the POST starts it is never retried by the transport. A reset, 5xx, or
-  malformed response has an unknown outcome: the worker may have accepted the
+  Once the POST starts, the transport does not retry or follow redirects. A
+  redirect, reset, 5xx, or malformed response has an unknown outcome: the worker may have accepted the
   intent. Failures proven to occur before a connection was established are
   returned as definite errors. A refusal because another writer claimed the
   intent is also definite for this request. Error bodies always redact read
@@ -165,6 +165,7 @@ defmodule Raxol.Payments.Xochi.Client do
       ) do
     try do
       req
+      |> CrossOrigin.stop_redirects()
       |> Req.post(json: ExecuteRequest.to_json(request), retry: false)
       |> handle_execute_response(request.intent_id)
     rescue
@@ -319,15 +320,15 @@ defmodule Raxol.Payments.Xochi.Client do
   end
 
   @doc false
-  @spec prepare_initial(Req.Request.t(), String.t() | nil, atom(), boolean()) ::
+  @spec prepare_initial(Req.Request.t(), String.t() | nil, atom(), boolean() | :omit_delegation) ::
           {:ok, Req.Request.t()} | error()
-  def prepare_initial(req, base_url, operation, first_party_only?) do
+  def prepare_initial(req, base_url, operation, policy) do
     req = Req.Steps.put_base_url(req)
 
-    with :ok <- Mandate.validate_initial(req),
+    with :ok <- validate_initial_delegation(req, policy),
          :ok <- validate_config(%{base_url: base_url}),
          true <- Mandate.origin(req.url) == Mandate.origin(URI.parse(base_url)) do
-      {:ok, Mandate.guard_initial_origin(req, first_party_only?)}
+      {:ok, Mandate.guard_initial_origin(req, policy != false)}
     else
       {:error, :route_mandate_transport_unavailable} ->
         {:error, {:route_mandate_transport_unavailable, operation}}
@@ -341,6 +342,9 @@ defmodule Raxol.Payments.Xochi.Client do
   rescue
     _exception -> {:error, :request_preparation_failed}
   end
+
+  defp validate_initial_delegation(req, :omit_delegation), do: Mandate.validate_headers(req)
+  defp validate_initial_delegation(req, _policy), do: Mandate.validate_initial(req)
 
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
@@ -479,6 +483,10 @@ defmodule Raxol.Payments.Xochi.Client do
         {:ok, in_doubt(intent_id, {:invalid_rejection, status})}
     end
   end
+
+  defp handle_execute_response({:ok, %Req.Response{status: status}}, intent_id)
+       when status in [301, 302, 303, 307, 308],
+       do: {:ok, in_doubt(intent_id, {:redirect, status})}
 
   defp handle_execute_response({:ok, %Req.Response{status: status}}, intent_id),
     do: {:ok, in_doubt(intent_id, {:invalid_response, status})}
