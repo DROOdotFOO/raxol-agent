@@ -522,7 +522,7 @@ defmodule Raxol.Payments.Mandate do
 
   defp decode_signature(_), do: {:error, :invalid_signature_format}
 
-  defp derive_address(<<0x04, rest::binary>>), do: derive_address(rest)
+  defp derive_address(<<0x04, rest::binary-size(64)>>), do: derive_address(rest)
 
   defp derive_address(pubkey_bytes) do
     hash = ExKeccak.hash_256(pubkey_bytes)
