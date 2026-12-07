@@ -301,7 +301,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         caps
 
       {:ok, caps, false} ->
-        :ets.delete(@table, key)
+        evict(key)
         caps
 
       {:error, %Raxol.Payments.Req.Mandate.Refusal{}} ->
@@ -525,6 +525,13 @@ defmodule Raxol.Payments.Xochi.Capabilities do
       [{^key, state, caps, timestamp}] -> {state, caps, timestamp}
       [] -> :miss
     end
+  end
+
+  defp evict(key) do
+    :ets.delete(@table, key)
+  rescue
+    # The lazy table's owner can exit while the request is in flight.
+    ArgumentError -> :ok
   end
 
   defp store(key, state, caps) do

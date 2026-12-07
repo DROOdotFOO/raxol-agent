@@ -39,12 +39,13 @@ defmodule Raxol.Payments.Xochi.Capabilities.Routes do
   @spec parse(map(), boolean()) :: [t()]
   def parse(%{"spec_version" => "0.15.0", "routes" => rows} = doc, true)
       when is_list(rows) do
-    parse_rows(rows, catalog(doc), explicit_conflicts(rows), &explicit/2)
+    keyed = parse_rows(rows, &explicit/2)
+    resolve_rows(keyed, catalog(doc), explicit_conflicts(keyed))
   end
 
   def parse(%{"spec_version" => "0.14.0", "routes" => rows} = doc, _negotiated?)
       when is_list(rows) do
-    parse_rows(rows, catalog(doc), MapSet.new(), &legacy/2)
+    rows |> parse_rows(&legacy/2) |> resolve_rows(catalog(doc), MapSet.new())
   end
 
   def parse(_doc, _negotiated?), do: []
@@ -79,22 +80,24 @@ defmodule Raxol.Payments.Xochi.Capabilities.Routes do
   defp outcome(%{quote: "preview"}), do: :preview_only
   defp outcome(%{quote: "none"}), do: :listed_unquotable
 
-  defp parse_rows(rows, catalog, conflicts, eligibility) do
+  defp parse_rows(rows, eligibility) do
     rows
     |> Enum.with_index()
     |> Enum.flat_map(fn {row, index} ->
       with {:ok, base} <- base_route(row),
-           {:ok, verdict} <- eligibility.(row, base),
-           {:ok, origin} <- resolve(base.origin, catalog, conflicts, verdict.basis),
-           {:ok, destination} <- resolve(base.destination, catalog, conflicts, verdict.basis) do
-        [
-          Map.merge(verdict, %{
-            index: index,
-            origin: origin,
-            destination: destination,
-            privacy_modes: base.privacy_modes
-          })
-        ]
+           {:ok, verdict} <- eligibility.(row, base) do
+        [base |> Map.merge(verdict) |> Map.put(:index, index)]
+      else
+        :error -> []
+      end
+    end)
+  end
+
+  defp resolve_rows(rows, catalog, conflicts) do
+    Enum.flat_map(rows, fn row ->
+      with {:ok, origin} <- resolve(row.origin, catalog, conflicts, row.basis),
+           {:ok, destination} <- resolve(row.destination, catalog, conflicts, row.basis) do
+        [%{row | origin: origin, destination: destination}]
       else
         :error -> []
       end
@@ -201,10 +204,9 @@ defmodule Raxol.Payments.Xochi.Capabilities.Routes do
 
   defp explicit_conflicts(rows) do
     ids =
-      for %{"origin" => origin, "destination" => destination} <- rows,
-          wire <- [origin, destination],
-          {:ok, endpoint} <- [chain_endpoint(wire)],
-          asset?(endpoint.asset_id),
+      for row <- rows,
+          endpoint <- [row.origin, row.destination],
+          not is_nil(endpoint.chain_id),
           reduce: %{} do
         acc ->
           key = {endpoint.chain_id, endpoint.token}

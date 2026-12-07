@@ -47,52 +47,62 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     end
   end
 
-  test "H6 consumer negotiates both forms and caches each variant independently" do
-    forms = Map.new(@h6["forms"], &{&1["name"], &1})
+  for cache_control <- ["public, max-age=300", "private, no-store"] do
+    @tag cache_control: cache_control
+    test "H6 mixed negotiation orders with #{cache_control}", %{cache_control: cache_control} do
+      forms = Map.new(@h6["forms"], &{&1["name"], &1})
 
-    config =
-      config(fn conn ->
-        query = Plug.Conn.fetch_query_params(conn).query_params["spec_version"]
-        header = conn |> Plug.Conn.get_req_header("x-xochi-spec") |> List.first()
+      config =
+        config(fn conn ->
+          query = Plug.Conn.fetch_query_params(conn).query_params["spec_version"]
+          header = conn |> Plug.Conn.get_req_header("x-xochi-spec") |> List.first()
 
-        form =
-          Enum.find_value(forms, fn {name, form} ->
-            if form["query"] == query and form["header"] == header, do: name
-          end)
+          form =
+            Enum.find_value(forms, fn {name, form} ->
+              if form["query"] == query and form["header"] == header, do: name
+            end)
 
-        assert form
-        assert conn.request_path == "/api/capabilities"
-        assert Plug.Conn.get_req_header(conn, "x-xochi-delegation") == []
-        send(self(), {:request, form})
+          assert form
+          assert conn.request_path == "/api/capabilities"
+          assert Plug.Conn.get_req_header(conn, "x-xochi-delegation") == []
+          send(self(), {:request, form})
 
-        document = if form == "default", do: @legacy, else: @expanded
-        conn |> Plug.Conn.put_resp_header("vary", "X-Xochi-Spec") |> respond(document)
-      end)
+          document = if form == "default", do: @legacy, else: @expanded
+          worker_response(conn, document, cache_control)
+        end)
 
-    for order <- @h6["orders"] do
-      Capabilities.reset()
+      for order <- @h6["orders"] do
+        Capabilities.reset()
 
-      for name <- order do
-        caps = Capabilities.get(config, options(name))
-        assert caps.spec_version == forms[name]["spec_version"]
+        for name <- order do
+          caps = Capabilities.get(config, options(name))
+          assert caps.spec_version == forms[name]["spec_version"]
 
-        if name == "default" do
-          assert length(caps.routes) == 24
-          assert Enum.all?(caps.routes, &(&1.basis == :legacy_implied))
-          refute 8_253_038 in Capabilities.chain_ids(caps)
-        else
-          assert length(caps.routes) == 31
-          assert Enum.all?(caps.routes, &(&1.basis == :explicit))
-          assert lookup(caps, btc_query()) == :firm_executable
+          if name == "default" do
+            assert length(caps.routes) == 24
+            assert Enum.all?(caps.routes, &(&1.basis == :legacy_implied))
+            refute 8_253_038 in Capabilities.chain_ids(caps)
+          else
+            assert length(caps.routes) == 31
+            assert Enum.all?(caps.routes, &(&1.basis == :explicit))
+            assert lookup(caps, btc_query()) == :firm_executable
+          end
         end
-      end
 
-      for name <- Enum.uniq(order), do: assert_received({:request, ^name})
-      refute_received {:request, _}
+        expected_fetches =
+          if cache_control == "private, no-store", do: order, else: Enum.uniq(order)
+
+        for name <- expected_fetches do
+          assert_received {:request, actual}
+          assert actual == name
+        end
+
+        refute_received {:request, _}
+      end
     end
   end
 
-  test "negotiation dropped by the first-party proxy only yields legacy evidence" do
+  test "a Worker-proxied downgrade only yields legacy evidence" do
     config =
       config(fn conn ->
         assert Plug.Conn.fetch_query_params(conn).query_params["spec_version"] == "0.15"
@@ -167,6 +177,53 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
              updated
   end
 
+  test "a private refresh succeeds when the cache owner exits before eviction" do
+    assert %{spec_version: "0.15.0"} =
+             Capabilities.get(config(&respond(&1, @expanded)), @negotiated)
+
+    {owner, monitor} =
+      spawn_monitor(fn ->
+        receive do
+          {:"ETS-TRANSFER", _table, _from, :handoff} ->
+            receive do
+              :exit -> :ok
+            end
+        end
+      end)
+
+    assert :ets.give_away(Capabilities, owner, :handoff)
+    test = self()
+
+    private =
+      config(fn conn ->
+        send(test, {:refresh_started, self()})
+
+        receive do
+          :respond -> worker_response(conn, @legacy, "private, no-store")
+        end
+      end)
+
+    task = Task.async(fn -> Capabilities.get(private, @negotiated ++ [ttl_ms: 0]) end)
+    assert_receive {:refresh_started, adapter}, 2_000
+    send(owner, :exit)
+    assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 2_000
+    assert :ets.whereis(Capabilities) == :undefined
+
+    send(adapter, :respond)
+    assert %{spec_version: "0.14.0"} = Task.await(task)
+
+    public =
+      config(fn conn ->
+        send(test, :public_fetch)
+        respond(conn, @expanded)
+      end)
+
+    assert %{spec_version: "0.15.0"} = Capabilities.get(public, @negotiated)
+    assert %{spec_version: "0.15.0"} = Capabilities.get(public, @negotiated)
+    assert_received :public_fetch
+    refute_received :public_fetch
+  end
+
   test "credentialed and private results bypass shared caching" do
     credentialed =
       config(fn conn ->
@@ -214,6 +271,27 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     assert lookup(caps, query) == :unavailable
   end
 
+  test "a malformed sibling cannot poison a valid BTC route" do
+    row = Enum.find(@expanded["routes"], &(&1["destination"]["chain_id"] == 8_253_038))
+
+    conflicting =
+      put_in(row, ["origin", "asset_id"], "0x000000000000000000000000000000000000dead")
+
+    malformed = Map.delete(conflicting, "quote")
+
+    for {rows, index} <- [{[row, malformed], 0}, {[malformed, row], 1}] do
+      assert {:ok, caps} = Capabilities.parse(%{@expanded | "routes" => rows}, @negotiated)
+      assert [%{index: ^index}] = caps.routes
+      assert lookup(caps, btc_query()) == :firm_executable
+    end
+
+    for rows <- [[row, conflicting], [conflicting, row]] do
+      assert {:ok, caps} = Capabilities.parse(%{@expanded | "routes" => rows}, @negotiated)
+      assert caps.routes == []
+      assert lookup(caps, btc_query()) == :unavailable
+    end
+  end
+
   defp compose("document_0_14"), do: @legacy
   defp compose("document_0_15"), do: @expanded
 
@@ -251,6 +329,24 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     conn
     |> Plug.Conn.put_resp_header("cache-control", "public, max-age=300")
     |> json(wrap(document))
+  end
+
+  # Live envelope from Xochi Worker 533551b4 with demo unlock disabled.
+  defp worker_response(conn, document, cache_control) do
+    body =
+      Map.put(wrap(document), "features", %{
+        "verification_beta_live" => false,
+        "trust_economics_live" => false,
+        "erc8262_enforcement_live" => false
+      })
+
+    etag = :crypto.hash(:sha256, Jason.encode!(body)) |> Base.encode16(case: :lower)
+
+    conn
+    |> Plug.Conn.put_resp_header("vary", "X-Xochi-Spec")
+    |> Plug.Conn.put_resp_header("etag", <<"\"", etag::binary, "\"">>)
+    |> Plug.Conn.put_resp_header("cache-control", cache_control)
+    |> json(body)
   end
 
   defp wrap(document, source \\ "live"),
