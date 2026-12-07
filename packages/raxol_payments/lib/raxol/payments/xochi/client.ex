@@ -130,8 +130,9 @@ defmodule Raxol.Payments.Xochi.Client do
   @doc """
   Execute a quoted intent with a signed payload.
 
-  Once the POST starts, the transport does not retry or follow redirects. A
-  redirect, reset, 5xx, or malformed response has an unknown outcome: the worker may have accepted the
+  The transport does not retry connection failures or follow redirects.
+  Guest x402 authentication can send one paid retry after a 402 challenge.
+  A redirect, reset, 5xx, or malformed response has an unknown outcome: the worker may have accepted the
   intent. Failures proven to occur before a connection was established are
   returned as definite errors. A refusal because another writer claimed the
   intent is also definite for this request. Error bodies always redact read
@@ -465,11 +466,14 @@ defmodule Raxol.Payments.Xochi.Client do
   end
 
   defp handle_execute_response(
-         {:ok, %Req.Response{status: status, body: body}},
+         {:ok, %Req.Response{status: status, body: body} = response},
          intent_id
        )
        when status in 400..499 and is_map(body) do
     cond do
+      Req.Response.get_private(response, :raxol_payment_retry_failed, false) ->
+        {:ok, in_doubt(intent_id, :payment_retry_failed)}
+
       past_quoted?(status, body) ->
         {:error, {:http, status, redact_read_token(body)}}
 
