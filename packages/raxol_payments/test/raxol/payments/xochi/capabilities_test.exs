@@ -56,6 +56,7 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
   defp json_plug(body, status \\ 200) do
     fn conn ->
       conn
+      |> Plug.Conn.put_resp_header("cache-control", "public, max-age=300")
       |> Plug.Conn.put_resp_content_type("application/json")
       |> Plug.Conn.send_resp(status, Jason.encode!(body))
     end
