@@ -18,7 +18,8 @@ defmodule Raxol.Payments.Relay.Client do
       config = %{base_url: "https://riddler.example.com", auth_token: "token"}
 
   `auth_token` may be a `Raxol.Agent.Secret`; it is revealed only when the
-  request header is set. A `nil` token sends no `authorization` header.
+  request header is set. Relay accepts explicit per-request Authorization
+  headers or the Req `:auth` option. Global Req credentials are ignored.
   """
 
   alias Raxol.Agent.Secret
@@ -54,13 +55,32 @@ defmodule Raxol.Payments.Relay.Client do
   """
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, StatusResponse.t()} | error()
   def execute(config, %ExecuteRequest{} = request) do
+    with {:ok, req} <- prepare_execution(config), do: execute_request(req, request)
+  end
+
+  @doc false
+  @spec prepare_execution(config()) :: {:ok, Req.Request.t()} | error()
+  def prepare_execution(config) do
     with {:ok, req} <- prepare_request(config, :execute, :post, "/relay/execute") do
-      req
-      |> protect_signed_execute(request.signature)
-      |> Req.request(json: ExecuteRequest.to_json(request))
-      |> handle_execute_response(request.signature)
+      {:ok, Req.Request.put_private(req, :raxol_prepared_relay_execute, true)}
     end
   end
+
+  @doc false
+  @spec execute_request(Req.Request.t(), ExecuteRequest.t()) ::
+          {:ok, StatusResponse.t()} | error()
+  def execute_request(
+        %Req.Request{private: %{raxol_prepared_relay_execute: true}} = req,
+        %ExecuteRequest{} = request
+      ) do
+    req
+    |> protect_signed_execute(request.signature)
+    |> Req.request(json: ExecuteRequest.to_json(request))
+    |> handle_execute_response(request.signature)
+  end
+
+  def execute_request(%Req.Request{}, %ExecuteRequest{}),
+    do: {:error, :request_preparation_failed}
 
   @doc "Get transfer status by id."
   @spec get_status(config(), String.t()) :: {:ok, StatusResponse.t()} | error()
@@ -93,13 +113,33 @@ defmodule Raxol.Payments.Relay.Client do
 
   defp build_req(config, method, path) do
     options = Map.get(config, :req_options, [])
-    token = if Keyword.has_key?(options, :headers), do: nil, else: Map.get(config, :auth_token)
 
     [base_url: config.base_url, receive_timeout: 30_000]
     |> Keyword.merge(options)
     |> Req.new()
     |> Req.merge(method: method, url: path)
-    |> put_bearer(token)
+    |> relay_authorization(options, Map.get(config, :auth_token))
+  end
+
+  defp relay_authorization(req, options, token) do
+    # Inspect the explicit headers without attaching plugins or consulting Req
+    # defaults again. Keep the assembled delegation header for policy checks.
+    explicit_headers =
+      Req.Request.new()
+      |> Req.merge(headers: Keyword.get(options, :headers, []))
+      |> Req.Request.get_header("authorization")
+
+    req =
+      if Keyword.has_key?(options, :auth),
+        do: req,
+        else: Req.Request.delete_option(req, :auth)
+
+    req = Req.Request.delete_header(req, "authorization")
+
+    case explicit_headers do
+      [] -> put_bearer(req, token)
+      values -> Req.merge(req, headers: [{"authorization", values}])
+    end
   end
 
   defp put_bearer(req, nil), do: req

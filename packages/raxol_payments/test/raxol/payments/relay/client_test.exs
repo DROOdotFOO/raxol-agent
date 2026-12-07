@@ -144,6 +144,45 @@ defmodule Raxol.Payments.Relay.ClientTest do
     end
   end
 
+  test "only Relay-specific Authorization survives global Req credentials" do
+    original = Req.default_options()
+    on_exit(fn -> Req.default_options(original) end)
+
+    Req.default_options(
+      headers: [{"authorization", "Bearer global-header"}],
+      auth: "Bearer global-option"
+    )
+
+    parent = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      send(parent, {:relay_auth, Plug.Conn.get_req_header(conn, "authorization")})
+      Req.Test.json(conn, %{"transfer_id" => "t_1", "status" => "pending"})
+    end)
+
+    anonymous = %{config() | auth_token: nil}
+    assert {:ok, _} = Client.get_status(anonymous, "t_1")
+    assert_received {:relay_auth, []}
+
+    explicit =
+      update_in(
+        anonymous.req_options,
+        &Keyword.put(&1, :headers, [{"Authorization", "Bearer explicit"}])
+      )
+
+    assert {:ok, _} = Client.get_status(explicit, "t_1")
+    assert_received {:relay_auth, ["Bearer explicit"]}
+
+    explicit_option =
+      update_in(anonymous.req_options, &Keyword.put(&1, :auth, "Bearer explicit-option"))
+
+    assert {:ok, _} = Client.get_status(explicit_option, "t_1")
+    assert_received {:relay_auth, ["Bearer explicit-option"]}
+
+    assert {:ok, _} = Client.get_status(config(), "t_1")
+    assert_received {:relay_auth, ["Bearer token"]}
+  end
+
   describe "get_quote/2" do
     test "posts to /relay/quote and parses the response" do
       Req.Test.stub(__MODULE__, fn conn ->
