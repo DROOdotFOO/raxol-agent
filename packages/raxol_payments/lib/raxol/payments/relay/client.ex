@@ -37,7 +37,8 @@ defmodule Raxol.Payments.Relay.Client do
   @doc "Request a Tron cross-chain quote with a deposit address."
   @spec get_quote(config(), QuoteRequest.t()) :: {:ok, QuoteResponse.t()} | error()
   def get_quote(config, %QuoteRequest{} = request) do
-    with :ok <- QuoteRequest.validate(request) do
+    with :ok <- XochiClient.validate_route_transport(config, :quote),
+         :ok <- QuoteRequest.validate(request) do
       config
       |> build_req()
       |> Req.post(url: "/relay/quote", json: QuoteRequest.to_json(request))
@@ -48,19 +49,23 @@ defmodule Raxol.Payments.Relay.Client do
   @doc "Start execution of a quoted transfer. Returns the initial status."
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, StatusResponse.t()} | error()
   def execute(config, %ExecuteRequest{} = request) do
-    config
-    |> build_req()
-    |> Req.post(url: "/relay/execute", json: ExecuteRequest.to_json(request))
-    |> handle_response(&StatusResponse.from_json/1)
+    with :ok <- XochiClient.validate_route_transport(config, :execute) do
+      config
+      |> build_req()
+      |> Req.post(url: "/relay/execute", json: ExecuteRequest.to_json(request))
+      |> handle_response(&StatusResponse.from_json/1)
+    end
   end
 
   @doc "Get transfer status by id."
   @spec get_status(config(), String.t()) :: {:ok, StatusResponse.t()} | error()
   def get_status(config, transfer_id) do
-    config
-    |> build_req()
-    |> Req.get(url: "/relay/status/#{transfer_id}")
-    |> handle_response(&StatusResponse.from_json/1)
+    with :ok <- XochiClient.validate_route_transport(config, :read) do
+      config
+      |> build_req()
+      |> Req.get(url: "/relay/status/#{transfer_id}")
+      |> handle_response(&StatusResponse.from_json/1)
+    end
   end
 
   defp build_req(config) do
@@ -73,6 +78,7 @@ defmodule Raxol.Payments.Relay.Client do
     ]
     |> Keyword.merge(Map.get(config, :req_options, []))
     |> Req.new()
+    |> Req.Request.delete_header("x-xochi-delegation")
   end
 
   defp auth_headers(nil), do: []

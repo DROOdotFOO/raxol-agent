@@ -126,13 +126,13 @@ defmodule Raxol.Payments.Xochi.AgentStream do
   """
   @spec announce_sync(config(), event()) :: {:ok, 202} | {:error, term()}
   def announce_sync(config, event) do
-    case build_body(config, event) do
-      {:ok, body} ->
-        config
-        |> build_req()
-        |> Req.post(url: @announce_path, json: body)
-        |> handle_response(config)
-
+    with :ok <- Raxol.Payments.Xochi.Client.validate_route_transport(config, :announce),
+         {:ok, body} <- build_body(config, event) do
+      config
+      |> build_req()
+      |> Req.post(url: @announce_path, json: body)
+      |> handle_response(config)
+    else
       {:error, reason} = err ->
         emit_dropped(config, reason)
         err
@@ -264,6 +264,7 @@ defmodule Raxol.Payments.Xochi.AgentStream do
     [base_url: config.xochi_api_url, receive_timeout: 10_000, retry: false]
     |> Keyword.merge(Map.get(config, :req_options, []))
     |> Req.new()
+    |> Req.Request.delete_header("x-xochi-delegation")
   end
 
   defp handle_response({:ok, %Req.Response{status: 202}}, config) do

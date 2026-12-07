@@ -211,11 +211,17 @@ defmodule Raxol.Payments.Mandate do
   """
   @spec digest(t()) :: {:ok, <<_::256>>} | {:error, term()}
   def digest(%__MODULE__{} = m) do
-    {domain, types, message} = typed_data(m)
-
-    with :ok <- validate_digest_message(m, message) do
+    with :ok <- validate_route_fields(route(m)),
+         {domain, types, message} <- typed_data(m),
+         :ok <- validate_digest_message(m, message) do
       EIP712.hash(domain, types, message)
     end
+  end
+
+  defp validate_route_fields(nil), do: :ok
+
+  defp validate_route_fields(route) do
+    if Route.valid_fields?(route), do: :ok, else: {:error, :invalid_route_message}
   end
 
   defp validate_digest_message(mandate, message) do
@@ -225,7 +231,16 @@ defmodule Raxol.Payments.Mandate do
         _ -> {:error, :invalid_route_message}
       end
     else
+      validate_legacy_claims(message)
+    end
+  end
+
+  defp validate_legacy_claims(message) do
+    with {:ok, mandate} <- build(message_to_attrs(message)),
+         {_domain, _types, ^message} <- typed_data(mandate) do
       :ok
+    else
+      _ -> {:error, :invalid_legacy_message_fields}
     end
   end
 
@@ -303,7 +318,7 @@ defmodule Raxol.Payments.Mandate do
   @spec to_envelope(t()) :: {:ok, String.t()} | {:error, term()}
   def to_envelope(%__MODULE__{signature: nil}), do: {:error, :unsigned}
 
-  def to_envelope(%__MODULE__{route: route} = m) when is_map(route) do
+  def to_envelope(%__MODULE__{route: route} = m) when not is_nil(route) do
     with :ok <- verify(m), do: {:ok, Base.url_encode64(envelope_json(m), padding: false)}
   end
 
@@ -320,6 +335,7 @@ defmodule Raxol.Payments.Mandate do
     with {:ok, json} <- Base.url_decode64(b64, padding: false),
          {:ok, decoded} <- Jason.decode(json, objects: :ordered_objects),
          {:ok, envelope} <- unique_object(decoded),
+         :ok <- validate_envelope_encoding(envelope, json, b64),
          {:ok, mandate, signature} <- decode_envelope(envelope) do
       signed = %{mandate | signature: signature}
       {:ok, %{signed | envelope_hash: compute_envelope_hash(signed)}}
@@ -329,16 +345,13 @@ defmodule Raxol.Payments.Mandate do
     end
   end
 
-  @doc false
-  @spec versioned_envelope?(String.t()) :: boolean()
-  def versioned_envelope?(value) when is_binary(value) do
-    with {:ok, json} <- Base.url_decode64(value, padding: false),
-         {:ok, %{"version" => _}} <- Jason.decode(json) do
-      true
-    else
-      _ -> false
-    end
+  defp validate_envelope_encoding(%{"version" => 2}, json, encoded) do
+    if Base.url_encode64(json, padding: false) === encoded,
+      do: :ok,
+      else: {:error, :noncanonical_base64url}
   end
+
+  defp validate_envelope_encoding(_envelope, _json, _encoded), do: :ok
 
   defp unique_object(%Jason.OrderedObject{values: pairs}) do
     object = Map.new(pairs)

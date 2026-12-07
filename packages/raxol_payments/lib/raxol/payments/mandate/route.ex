@@ -6,14 +6,16 @@ defmodule Raxol.Payments.Mandate.Route do
 
   alias Raxol.Payments.EIP712
 
-  @fields [
+  @common_fields [
     {"human_wallet", "address"},
     {"agent_wallet", "address"},
     {"scopes", "string[]"},
     {"max_amount_usd", "uint256"},
     {"max_calls", "uint256"},
     {"expires_at", "uint256"},
-    {"nonce", "bytes32"},
+    {"nonce", "bytes32"}
+  ]
+  @route_fields [
     {"origin_chain_id", "uint256"},
     {"origin_token", "address"},
     {"origin_amount", "uint256"},
@@ -24,8 +26,11 @@ defmodule Raxol.Payments.Mandate.Route do
     {"min_net_out", "uint256"},
     {"max_slippage_bps", "uint16"}
   ]
-  @route_keys @fields |> Enum.drop(7) |> Enum.map(&elem(&1, 0))
+  @fields @common_fields ++ @route_fields
+  @common_keys Enum.map(@common_fields, &elem(&1, 0))
+  @route_keys Enum.map(@route_fields, &elem(&1, 0))
   @keys Enum.map(@fields, &elem(&1, 0))
+  @identity_keys @route_keys -- ~w(min_net_out max_slippage_bps)
   @max_uint256 Integer.pow(2, 256) - 1
   @half_order 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
 
@@ -49,7 +54,21 @@ defmodule Raxol.Payments.Mandate.Route do
   @doc false
   @spec typed_data(map(), map(), map()) :: {map(), map(), map()}
   def typed_data(domain, legacy_message, route) do
-    {%{domain | version: "2"}, %{"RouteMandate" => @fields}, Map.merge(legacy_message, route)}
+    message = Map.merge(Map.take(legacy_message, @common_keys), Map.take(route, @route_keys))
+    {%{domain | version: "2"}, %{"RouteMandate" => @fields}, message}
+  end
+
+  @doc false
+  @spec valid_fields?(term()) :: boolean()
+  def valid_fields?(route) when is_map(route),
+    do: Enum.sort(Map.keys(route)) === Enum.sort(@route_keys)
+
+  def valid_fields?(_route), do: false
+
+  @doc false
+  @spec matches_identity?(map(), term()) :: boolean()
+  def matches_identity?(signed, identity) do
+    Map.take(signed, @identity_keys) === identity
   end
 
   @doc false

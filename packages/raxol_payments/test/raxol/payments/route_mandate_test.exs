@@ -1,9 +1,13 @@
 defmodule Raxol.Payments.RouteMandateTest do
   use ExUnit.Case, async: false
 
-  alias Raxol.Payments.Actions.Payments.CreateMandate
+  alias Raxol.Agent.Action.ToolConverter
+  alias Raxol.Agent.Strategy.ReAct
+  alias Raxol.Agent.ToolPolicy
+  alias Raxol.Payments.Actions.Payments
+  alias Raxol.Payments.Actions.Payments.{CreateMandate, ListMandates}
   alias Raxol.Payments.Mandate
-  alias Raxol.Payments.Mandate.{Check, Route, RoutePayout, RouteRecipient, Store}
+  alias Raxol.Payments.Mandate.{Check, Route, RouteIssuer, RoutePayout, RouteRecipient, Store}
   alias Raxol.Payments.Xochi.Client
   alias Raxol.Payments.Xochi.Schemas.{ExecuteRequest, QuoteRequest}
 
@@ -20,6 +24,15 @@ defmodule Raxol.Payments.RouteMandateTest do
       {:ok, signature} = ExSecp256k1.sign(digest, <<1::256>>)
       {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
     end
+  end
+
+  defmodule ListBackend do
+    def complete([_initial], _opts) do
+      {:ok,
+       %{tool_calls: [%{"name" => "payment_list_mandates", "arguments" => %{"role" => "member"}}]}}
+    end
+
+    def complete(_messages, _opts), do: {:ok, %{content: "Done"}}
   end
 
   test "recovers the shared vector and round-trips the v2 envelope" do
@@ -162,10 +175,16 @@ defmodule Raxol.Payments.RouteMandateTest do
     start_supervised!(Store)
     message = @vector["envelope"]["message"]
     {route, _common} = Route.split_message(message)
-    route = route |> Map.delete("recipient") |> Map.put("recipient_address", route["recipient"])
+    generator = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+    meta = "st:eth:0x" <> generator <> generator
+
+    route =
+      route
+      |> Map.delete("recipient")
+      |> Map.put("recipient_mode", "1")
+      |> Map.put("recipient_address", %{"chain_id" => 8453, "meta_address" => meta})
 
     params = %{
-      route: route,
       agent_wallet: message["agent_wallet"],
       scopes: ["quote"],
       max_amount_usd: 100_000,
@@ -174,11 +193,46 @@ defmodule Raxol.Payments.RouteMandateTest do
       nonce: message["nonce"]
     }
 
-    assert {:error, :route_mandate_issuance_disabled} = CreateMandate.run(params, %{})
+    assert {:error, :route_mandate_issuance_disabled} =
+             RouteIssuer.issue(params, route, FixtureWallet)
+
     Application.put_env(:raxol_payments, :route_mandate_issuance, true)
     on_exit(fn -> Application.delete_env(:raxol_payments, :route_mandate_issuance) end)
-    assert {:ok, %{envelope: envelope}} = CreateMandate.run(params, %{wallet: FixtureWallet})
-    assert {:ok, mandate} = Mandate.from_envelope(envelope)
+
+    assert {:ok, %{version: 2, status: :offline_only, envelope_hash: hash} = outcome} =
+             RouteIssuer.issue(params, route, FixtureWallet)
+
+    refute Map.has_key?(outcome, :envelope)
+    assert {:ok, mandate} = Store.get(hash)
+
+    assert CreateMandate in Payments.actions()
+    refute RouteIssuer in Payments.actions()
+    refute inspect(CreateMandate.to_tool_definition()) =~ "recipient"
+
+    assert {:error, :route_mandate_requires_local_issuer} =
+             ToolConverter.dispatch_tool_call(
+               %{
+                 "name" => "payment_create_mandate",
+                 "arguments" => params |> Map.put(:route, route) |> Jason.encode!()
+               },
+               Payments.actions(),
+               %{wallet: FixtureWallet, tool_authorizer: ToolPolicy.allow_all()}
+             )
+
+    assert {:ok, %{mandates: []}} =
+             ListMandates.call(%{role: "member"}, %{wallet: FixtureWallet})
+
+    assert {:ok, state} =
+             ReAct.execute({nil, %{prompt: "List mandates"}}, %{}, %{
+               actions: Payments.actions(),
+               backend: ListBackend,
+               wallet: FixtureWallet
+             })
+
+    assert state.tool_results == [~s([Tool result for payment_list_mandates]: {"mandates":[]})]
+    assert Store.list_all() == [mandate]
+    refute inspect(state) =~ meta
+
     assert :ok = Mandate.verify(mandate)
     route_identity = Map.drop(mandate.route, ["max_slippage_bps", "min_net_out"])
     assert {:error, :no_mandate} = Check.select_for_scope("quote", params.agent_wallet)
@@ -204,6 +258,73 @@ defmodule Raxol.Payments.RouteMandateTest do
                route_identity,
                mandate.expires_at
              )
+  end
+
+  test "direct structs cannot shadow signed claims in storage, selection or payout" do
+    start_supervised!(Store)
+    {:ok, mandate} = Mandate.from_envelope(header(@vector["envelope"]))
+    identity = Map.drop(mandate.route, ["max_slippage_bps", "min_net_out"])
+    assert :ok = Store.put(mandate)
+
+    different_wallet = "0x" <> String.duplicate("aa", 20)
+
+    forged = %{
+      mandate
+      | agent_wallet: different_wallet,
+        expires_at: mandate.expires_at + 1,
+        scopes: ["execute"],
+        route:
+          Map.merge(mandate.route, %{
+            "agent_wallet" => mandate.agent_wallet,
+            "expires_at" => mandate.expires_at,
+            "scopes" => mandate.scopes
+          })
+    }
+
+    assert {:error, _} = Mandate.verify(forged)
+    assert {:error, _} = Store.put(forged)
+    assert Store.get(mandate.envelope_hash) == {:ok, mandate}
+    assert Store.list_for_agent(different_wallet) == []
+
+    :ets.insert(Store.primary_table(Store), {forged.envelope_hash, forged})
+    :ets.insert(Store.by_agent_table(Store), {different_wallet, forged.envelope_hash})
+
+    assert {:error, :no_mandate} =
+             Check.select_for_route("execute", different_wallet, identity, @now)
+
+    terms = %{
+      quote_id: "quote",
+      expires_at: @now + 1,
+      route: identity,
+      expected_out: 1_000_000_000_000_000,
+      guaranteed_out: 995_000_000_000_000,
+      payout_fees: [],
+      enforced_min_net_out: 995_000_000_000_000
+    }
+
+    assert {:error, _} = RoutePayout.validate(forged, terms, "quote", @now)
+  end
+
+  test "float aliases cannot match signed integer route fields" do
+    start_supervised!(Store)
+    {:ok, mandate} = Mandate.from_envelope(header(@vector["envelope"]))
+    assert :ok = Store.put(mandate)
+    identity = Map.drop(mandate.route, ["max_slippage_bps", "min_net_out"])
+
+    for field <- ["origin_amount", "origin_chain_id", "recipient_mode"] do
+      wrong_type = Map.update!(identity, field, &(&1 * 1.0))
+
+      assert {:error, :no_mandate} =
+               Check.select_for_route("execute", mandate.agent_wallet, wrong_type, @now)
+
+      assert {:error, :quote_route_mismatch} =
+               RoutePayout.validate(
+                 mandate,
+                 %{quote_id: "quote", expires_at: @now + 1, route: wrong_type},
+                 "quote",
+                 @now
+               )
+    end
   end
 
   test "validates Bitcoin network and checksum and Solana key width before encoding" do
@@ -308,6 +429,76 @@ defmodule Raxol.Payments.RouteMandateTest do
 
     assert Client.get_quote(config, quote) ==
              {:error, {:route_mandate_transport_unavailable, :quote}}
+  end
+
+  test "padded, malformed, duplicate and unsupported delegations stop every transport path" do
+    alias Raxol.Payments.Req.Mandate, as: ReqMandate
+    alias Raxol.Payments.Xochi.Capabilities
+
+    json = Jason.encode!(@vector["envelope"])
+    json = if rem(byte_size(json), 3) == 0, do: json <> " ", else: json
+    padded = Base.url_encode64(json)
+    assert String.ends_with?(padded, "=")
+    assert {:error, _} = Mandate.from_envelope(padded)
+    unknown = header(Map.put(@vector["envelope"], "version", 99))
+    adapter = fn _request -> flunk("invalid explicit delegation was dispatched") end
+
+    for values <- [[padded], [unknown], ["!"], [unknown, padded]] do
+      options = [headers: [{"x-xochi-delegation", values}], adapter: adapter]
+      config = %{base_url: "https://api.xochi.fi", req_options: options}
+
+      assert {:error, :invalid_explicit_delegation} = Client.get_status(config, "intent")
+      assert {:error, :invalid_explicit_delegation} = Client.get_intent(config, "intent")
+      assert {:error, :invalid_explicit_delegation} = Client.get_history(config, "wallet")
+      assert {:error, :invalid_explicit_delegation} = Capabilities.fetch(config)
+
+      assert {:error, :invalid_explicit_delegation} =
+               Raxol.Payments.Relay.Client.get_status(config, "transfer")
+
+      assert {:error, :invalid_explicit_delegation} =
+               Raxol.Payments.Xochi.AgentStream.announce_sync(%{req_options: options}, %{})
+
+      req = Req.new(options ++ [url: "https://api.xochi.fi/api/intent/quote"])
+
+      assert {:error, %RuntimeError{message: "invalid_explicit_delegation"}} =
+               Req.post(ReqMandate.attach(req, agent_wallet: FixtureWallet.address()))
+    end
+  end
+
+  test "a valid explicit legacy delegation takes precedence over automatic selection" do
+    start_supervised!(Store)
+
+    {:ok, legacy} =
+      Mandate.build(%{
+        human_wallet: FixtureWallet.address(),
+        agent_wallet: FixtureWallet.address(),
+        scopes: ["quote"],
+        max_amount_usd: 10,
+        max_calls: 1,
+        expires_at: 1_900_000_000
+      })
+
+    {:ok, automatic} = Mandate.sign(legacy, FixtureWallet)
+    :ok = Store.put(automatic)
+    {:ok, explicit} = Mandate.sign(%{legacy | max_calls: 2}, FixtureWallet)
+    {:ok, envelope} = Mandate.to_envelope(explicit)
+
+    adapter = fn req ->
+      assert Req.Request.get_header(req, "x-xochi-delegation") == [envelope]
+      {req, Req.Response.new(status: 200)}
+    end
+
+    req =
+      Req.new(
+        url: "https://api.xochi.fi/api/intent/quote",
+        headers: [{"x-xochi-delegation", envelope}],
+        adapter: adapter
+      )
+
+    assert {:ok, %Req.Response{status: 200}} =
+             Req.post(
+               Raxol.Payments.Req.Mandate.attach(req, agent_wallet: FixtureWallet.address())
+             )
   end
 
   defp header(envelope), do: envelope |> Jason.encode!() |> Base.url_encode64(padding: false)

@@ -10,6 +10,7 @@ defmodule Raxol.Payments.Mandate.RoutePayout do
   """
 
   alias Raxol.Payments.Mandate
+  alias Raxol.Payments.Mandate.Route
 
   @doc "Recheck the executable payout for this mandate and quote ID."
   @spec validate(Mandate.t(), map(), String.t(), integer()) :: :ok | {:error, term()}
@@ -27,6 +28,8 @@ defmodule Raxol.Payments.Mandate.RoutePayout do
     end
   end
 
+  def validate(_mandate, _terms, _quote_id, _now), do: {:error, :invalid_executable_quote_binding}
+
   defp validate_binding(
          %{quote_id: quote_id, expires_at: expiry, route: route},
          quote_id,
@@ -34,7 +37,7 @@ defmodule Raxol.Payments.Mandate.RoutePayout do
          now
        )
        when is_binary(quote_id) and quote_id != "" and is_integer(expiry) and expiry > now do
-    if route == Map.drop(signed, ["min_net_out", "max_slippage_bps"]),
+    if Route.matches_identity?(signed, route),
       do: :ok,
       else: {:error, :quote_route_mismatch}
   end
@@ -67,7 +70,7 @@ defmodule Raxol.Payments.Mandate.RoutePayout do
 
   defp deduction(%{network: network, asset: asset, amount: amount, included: included}, route)
        when is_integer(amount) and amount >= 0 and is_boolean(included) do
-    if network == route["dest_network"] and asset == route["dest_asset"],
+    if network === route["dest_network"] and asset === route["dest_asset"],
       do: {:ok, if(included, do: 0, else: amount)},
       else: :error
   end
@@ -80,7 +83,7 @@ defmodule Raxol.Payments.Mandate.RoutePayout do
 
     if expected >= guaranteed and guaranteed > 0 and guaranteed >= floor and
          10_000 * guaranteed >= factor * expected and
-         enforced == guaranteed,
+         enforced === guaranteed,
        do: :ok,
        else: {:error, :insufficient_guaranteed_net_payout}
   end

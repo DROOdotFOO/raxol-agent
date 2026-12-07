@@ -56,6 +56,13 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   """
   @spec execute(t(), QuoteResponse.t()) :: result()
   def execute(payment, %QuoteResponse{} = quote) do
+    case Client.validate_route_transport(payment.config, :execute) do
+      :ok -> execute_allowed(payment, quote)
+      {:error, reason} -> refuse_before_dispatch(payment, reason)
+    end
+  end
+
+  defp execute_allowed(payment, quote) do
     case submit(payment, quote) do
       {:ok, _exec, _quote} = dispatched ->
         dispatched
@@ -68,6 +75,22 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
         if quote_expired?(reason), do: retry(payment), else: release_and_clear(payment, reason)
     end
   end
+
+  defp refuse_before_dispatch(payment, reason) do
+    if owns_reservation?(payment), do: release(payment, :dispatch_refused)
+    {:error, reason}
+  end
+
+  defp owns_reservation?(%{context: %{composition_attempt_ref: ref}} = payment)
+       when is_binary(ref) do
+    case Checkpoint.fetch(payment.store, payment.key) do
+      :error -> true
+      {:ok, %{composition: {owner, _, _}}} -> owner !== ref
+      {:ok, _record} -> false
+    end
+  end
+
+  defp owns_reservation?(_payment), do: true
 
   # The re-quote is held to the same method and floor checks. A refusal
   # releases the reservation and reports itself, not as an execute failure.

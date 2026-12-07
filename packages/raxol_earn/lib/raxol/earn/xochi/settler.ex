@@ -103,7 +103,8 @@ defmodule Raxol.Earn.Xochi.Settler do
   end
 
   defp do_settle(args, xochi_config, store, clock, poll_opts) do
-    with {:ok, bundle} <- extract_signed_intent(args),
+    with :ok <- Client.validate_route_transport(xochi_config, :execute),
+         {:ok, bundle} <- extract_signed_intent(args),
          {:ok, intent_id} <- bundle_intent_id(bundle),
          :ok <- Client.validate_config(xochi_config),
          {:ok, request} <- Xochi.prepare_signed_execute(bundle) do

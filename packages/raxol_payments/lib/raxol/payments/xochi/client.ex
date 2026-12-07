@@ -61,7 +61,6 @@ defmodule Raxol.Payments.Xochi.Client do
   """
 
   alias Raxol.Agent.Secret
-  alias Raxol.Payments.Mandate, as: Delegation
   alias Raxol.Payments.Mandate.Route
   alias Raxol.Payments.Req.AutoPay
   alias Raxol.Payments.Req.Mandate
@@ -169,7 +168,8 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec get_status(config(), String.t(), keyword()) :: {:ok, IntentStatus.t()} | error()
   def get_status(config, intent_id, opts \\ []) do
-    with {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
+    with :ok <- validate_route_transport(config, :read),
+         {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
       req
       |> Req.get(url: "/api/intent/#{intent_id}/status", redirect: false)
       |> handle_response(&IntentStatus.from_json/1)
@@ -187,7 +187,8 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec get_intent(config(), String.t(), keyword()) :: {:ok, Intent.t()} | error()
   def get_intent(config, intent_id, opts \\ []) do
-    with {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
+    with :ok <- validate_route_transport(config, :read),
+         {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
       req
       |> Req.get(url: "/api/intent/#{intent_id}", redirect: false)
       |> handle_response(&Intent.from_json/1)
@@ -199,12 +200,12 @@ defmodule Raxol.Payments.Xochi.Client do
   def get_history(config, wallet, opts \\ []) do
     params = [wallet: wallet] ++ opts
 
-    config
-    |> build_req()
-    |> Req.get(url: "/api/intent/history", params: params)
-    |> handle_response(fn body ->
-      Map.get(body, "intents", [])
-    end)
+    with :ok <- validate_route_transport(config, :read) do
+      config
+      |> build_req()
+      |> Req.get(url: "/api/intent/history", params: params)
+      |> handle_response(fn body -> Map.get(body, "intents", []) end)
+    end
   end
 
   @doc """
@@ -264,23 +265,23 @@ defmodule Raxol.Payments.Xochi.Client do
   Route mandate auth is a local request for a v2 corridor. The public API must
   publish a verifier and operation-specific route bindings before it can dispatch.
   """
-  @spec validate_route_transport(config(), :quote | :execute | :claim) :: :ok | {:error, term()}
+  @spec validate_route_transport(map(), :quote | :execute | :claim | :read | :announce) ::
+          :ok | {:error, term()}
   def validate_route_transport(%{auth: {:route_mandate, route}}, operation)
-      when operation in [:quote, :execute, :claim] do
+      when operation in [:quote, :execute, :claim, :read, :announce] do
     with :ok <- Route.check_recipient_policy(route) do
       {:error, {:route_mandate_transport_unavailable, operation}}
     end
   end
 
   def validate_route_transport(%{req_options: options}, operation) do
-    headers = Keyword.get(options, :headers, [])
+    case Mandate.validate_headers(Req.new(headers: Keyword.get(options, :headers, []))) do
+      {:error, :route_mandate_transport_unavailable} ->
+        {:error, {:route_mandate_transport_unavailable, operation}}
 
-    versioned? =
-      Req.new(headers: headers)
-      |> Req.Request.get_header("x-xochi-delegation")
-      |> Enum.any?(&Delegation.versioned_envelope?/1)
-
-    if versioned?, do: {:error, {:route_mandate_transport_unavailable, operation}}, else: :ok
+      result ->
+        result
+    end
   end
 
   def validate_route_transport(_config, _operation), do: :ok

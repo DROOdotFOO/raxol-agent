@@ -32,6 +32,9 @@ defmodule Raxol.Payments.Failure do
           | :over_budget
           | :requires_confirmation
           | :insufficient_balance
+          | :route_mandate_transport_unavailable
+          | :public_recipient_required
+          | :invalid_explicit_delegation
           | :route_unsupported
           | :slippage
           | :delivery_below_floor
@@ -88,6 +91,33 @@ defmodule Raxol.Payments.Failure do
   # Execution / funding wrappers: unwrap and classify the inner reason.
   def from({:execute_failed, reason}), do: from(reason)
   def from({:deposit_broadcast_failed, reason}), do: from(reason)
+
+  def from({:route_mandate_transport_unavailable, _operation} = detail),
+    do:
+      build(
+        :route_mandate_transport_unavailable,
+        "Route mandate transport is unavailable.",
+        false,
+        detail
+      )
+
+  def from({:http, 422, :public_recipient_required} = detail),
+    do:
+      build(
+        :public_recipient_required,
+        "This destination requires a public recipient.",
+        false,
+        detail
+      )
+
+  def from(:invalid_explicit_delegation),
+    do:
+      build(
+        :invalid_explicit_delegation,
+        "The supplied delegation is invalid.",
+        false,
+        :invalid_explicit_delegation
+      )
 
   # HTTP error from the Xochi/Relay client.
   def from({:http, status, body}), do: http_failure(status, body)

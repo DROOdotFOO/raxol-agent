@@ -17,7 +17,7 @@ defmodule Raxol.Payments.Mandate.Check do
   """
 
   alias Raxol.Payments.Mandate
-  alias Raxol.Payments.Mandate.Store
+  alias Raxol.Payments.Mandate.{Route, Store}
 
   @doc """
   Find the soonest-expiring active Mandate that covers `scope` and
@@ -50,20 +50,28 @@ defmodule Raxol.Payments.Mandate.Check do
   @spec select_for_route(String.t(), String.t(), map(), integer()) ::
           {:ok, Mandate.t()} | {:error, :no_mandate}
   def select_for_route(scope, agent_wallet, route, now \\ System.system_time(:second))
-      when scope in ["quote", "execute"] and is_binary(agent_wallet) and is_map(route) do
+
+  def select_for_route(scope, agent_wallet, route, now)
+      when scope in ["quote", "execute"] and is_binary(agent_wallet) and is_map(route) and
+             is_integer(now) do
     agent_wallet
     |> Store.list_for_agent()
-    |> Enum.filter(fn mandate ->
-      signed = Mandate.route(mandate)
-
-      is_map(signed) and Map.drop(signed, ["min_net_out", "max_slippage_bps"]) == route and
-        Mandate.covers_scope?(mandate, scope) and not Mandate.expired?(mandate, now) and
-        Mandate.verify(mandate) == :ok
-    end)
+    |> Enum.filter(&matches_route?(&1, scope, agent_wallet, route, now))
     |> Enum.min_by(& &1.expires_at, fn -> nil end)
     |> case do
       nil -> {:error, :no_mandate}
       mandate -> {:ok, mandate}
     end
+  end
+
+  def select_for_route(_scope, _agent_wallet, _route, _now), do: {:error, :no_mandate}
+
+  defp matches_route?(mandate, scope, agent_wallet, route, now) do
+    signed = Mandate.route(mandate)
+
+    is_map(signed) and Route.matches_identity?(signed, route) and
+      Mandate.verify(mandate) === :ok and
+      mandate.agent_wallet === String.downcase(agent_wallet) and
+      Mandate.covers_scope?(mandate, scope) and not Mandate.expired?(mandate, now)
   end
 end

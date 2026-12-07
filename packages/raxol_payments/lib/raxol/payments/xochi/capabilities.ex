@@ -95,8 +95,18 @@ defmodule Raxol.Payments.Xochi.Capabilities do
       [url: base_url <> "/api/capabilities", retry: false]
       |> Keyword.merge(req_options)
       |> Req.new()
-      |> Req.Request.delete_header("x-xochi-delegation")
 
+    with :ok <-
+           Raxol.Payments.Xochi.Client.validate_route_transport(
+             Map.delete(config, :req_options),
+             :read
+           ),
+         :ok <- Raxol.Payments.Req.Mandate.validate_headers(req) do
+      get_capabilities(Req.Request.delete_header(req, "x-xochi-delegation"))
+    end
+  end
+
+  defp get_capabilities(req) do
     case Req.get(req) do
       {:ok, %Req.Response{status: 200, body: body}} ->
         case parse(body) do
