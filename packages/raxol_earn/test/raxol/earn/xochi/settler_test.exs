@@ -100,6 +100,25 @@ defmodule Raxol.Earn.Xochi.SettlerTest do
       :ok = Checkpoint.put(store, key, existing)
       assert {:error, {:route_mandate_transport_unavailable, :execute}} = settle.(args())
       assert {:ok, ^existing} = Checkpoint.fetch(store, key)
+
+      add_invalid_delegation = fn req ->
+        Req.Request.put_header(req, "x-xochi-delegation", "!")
+      end
+
+      invalid =
+        config
+        |> Map.delete(:auth)
+        |> update_in([:req_options], &Keyword.put(&1, :plugins, [add_invalid_delegation]))
+
+      settle =
+        Settler.build(
+          xochi_config: invalid,
+          checkpoint: store,
+          clock: fn -> flunk("invalid delegation entered recovery") end
+        )
+
+      assert {:error, :invalid_explicit_delegation} = settle.(args())
+      assert {:ok, ^existing} = Checkpoint.fetch(store, key)
     end
 
     test "raises when :xochi_config is missing" do

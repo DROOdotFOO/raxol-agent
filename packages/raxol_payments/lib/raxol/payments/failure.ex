@@ -119,6 +119,14 @@ defmodule Raxol.Payments.Failure do
         :invalid_explicit_delegation
       )
 
+  def from(reason)
+      when reason in [
+             :invalid_explicit_delegation_origin,
+             :invalid_request_origin,
+             :unverifiable_request_steps
+           ],
+      do: build(:config_error, "The Xochi request policy could not be verified.", false, reason)
+
   # HTTP error from the Xochi/Relay client.
   def from({:http, status, body}), do: http_failure(status, body)
 

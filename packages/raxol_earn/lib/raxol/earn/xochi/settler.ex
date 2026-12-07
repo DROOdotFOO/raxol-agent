@@ -103,7 +103,7 @@ defmodule Raxol.Earn.Xochi.Settler do
   end
 
   defp do_settle(args, xochi_config, store, clock, poll_opts) do
-    with :ok <- Client.validate_route_transport(xochi_config, :execute),
+    with {:ok, transport} <- Client.prepare_execution(xochi_config),
          {:ok, bundle} <- extract_signed_intent(args),
          {:ok, intent_id} <- bundle_intent_id(bundle),
          :ok <- Client.validate_config(xochi_config),
@@ -116,7 +116,8 @@ defmodule Raxol.Earn.Xochi.Settler do
         poll_opts: poll_opts,
         principal: SettlementState.fingerprint(request),
         request: request,
-        store: store
+        store: store,
+        transport: transport
       })
     end
   end
@@ -125,7 +126,7 @@ defmodule Raxol.Earn.Xochi.Settler do
     result =
       dispatch(
         settlement.config,
-        settlement.request,
+        {settlement.request, settlement.transport},
         settlement.principal,
         settlement.store,
         settlement.key,
@@ -192,38 +193,45 @@ defmodule Raxol.Earn.Xochi.Settler do
     end
   end
 
-  defp dispatch(xochi_config, request, principal, store, key, now) do
+  defp dispatch(xochi_config, {request, _transport} = prepared, principal, store, key, now) do
     terminal =
       SettlementState.terminal(store, xochi_config.base_url, principal, request.intent_id, now)
 
     case terminal do
       {:ok, result} -> {:terminal, result}
-      :error -> acquire_dispatch(xochi_config, request, principal, store, key, now)
+      :error -> acquire_dispatch(xochi_config, prepared, principal, store, key, now)
     end
   end
 
-  defp acquire_dispatch(xochi_config, request, _principal, nil, _key, _now) do
+  defp acquire_dispatch(xochi_config, {request, transport}, _principal, nil, _key, _now) do
     with :ok <- Client.validate_config(xochi_config) do
-      safe_dispatch(xochi_config, request, request.intent_id)
+      safe_dispatch(transport, request, request.intent_id)
     end
   end
 
-  defp acquire_dispatch(xochi_config, request, principal, store, key, now) do
+  defp acquire_dispatch(
+         xochi_config,
+         {request, _transport} = prepared,
+         principal,
+         store,
+         key,
+         now
+       ) do
     with :ok <- Client.validate_config(xochi_config) do
       record = dispatched_record(request, principal, now)
 
       case Checkpoint.put_new(store, key, record) do
         :ok ->
-          dispatch_owned(xochi_config, request, principal, store, key, now)
+          dispatch_owned(xochi_config, prepared, principal, store, key, now)
 
         {:error, :exists} ->
-          resume_owned(xochi_config, request, principal, store, key, now)
+          resume_owned(xochi_config, prepared, principal, store, key, now)
       end
     end
   end
 
-  defp dispatch_owned(xochi_config, request, principal, store, key, now) do
-    case safe_dispatch(xochi_config, request, request.intent_id) do
+  defp dispatch_owned(xochi_config, {request, transport}, principal, store, key, now) do
+    case safe_dispatch(transport, request, request.intent_id) do
       {:ok, %ExecuteResponse{} = exec} ->
         resolved_id = exec.intent_id || request.intent_id
 
@@ -254,7 +262,7 @@ defmodule Raxol.Earn.Xochi.Settler do
     end
   end
 
-  defp resume_owned(xochi_config, request, principal, store, key, now) do
+  defp resume_owned(xochi_config, {request, _transport} = prepared, principal, store, key, now) do
     case Checkpoint.fetch(store, key) do
       {:ok, %{principal: ^principal, status: :dispatching, deadline: deadline}}
       when not is_integer(deadline) or now < deadline ->
@@ -267,7 +275,7 @@ defmodule Raxol.Earn.Xochi.Settler do
         {:error, {:intent_owned_by_another_writer, request.intent_id}}
 
       :error ->
-        acquire_dispatch(xochi_config, request, principal, store, key, now)
+        acquire_dispatch(xochi_config, prepared, principal, store, key, now)
     end
   end
 
@@ -295,8 +303,8 @@ defmodule Raxol.Earn.Xochi.Settler do
     }
   end
 
-  defp safe_dispatch(xochi_config, %ExecuteRequest{} = request, intent_id) do
-    Xochi.execute_prepared(xochi_config, request)
+  defp safe_dispatch(transport, %ExecuteRequest{} = request, intent_id) do
+    Xochi.execute_prepared(transport, request)
   rescue
     _exception -> {:ok, in_doubt(intent_id)}
   catch

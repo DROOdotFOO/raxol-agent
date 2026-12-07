@@ -37,6 +37,8 @@ defmodule Raxol.Payments.Relay.Client do
   @doc "Request a Tron cross-chain quote with a deposit address."
   @spec get_quote(config(), QuoteRequest.t()) :: {:ok, QuoteResponse.t()} | error()
   def get_quote(config, %QuoteRequest{} = request) do
+    validate_base_url!(config.base_url)
+
     with :ok <- XochiClient.validate_route_transport(config, :quote),
          :ok <- QuoteRequest.validate(request) do
       config
@@ -49,6 +51,8 @@ defmodule Raxol.Payments.Relay.Client do
   @doc "Start execution of a quoted transfer. Returns the initial status."
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, StatusResponse.t()} | error()
   def execute(config, %ExecuteRequest{} = request) do
+    validate_base_url!(config.base_url)
+
     with :ok <- XochiClient.validate_route_transport(config, :execute) do
       config
       |> build_req()
@@ -60,6 +64,8 @@ defmodule Raxol.Payments.Relay.Client do
   @doc "Get transfer status by id."
   @spec get_status(config(), String.t()) :: {:ok, StatusResponse.t()} | error()
   def get_status(config, transfer_id) do
+    validate_base_url!(config.base_url)
+
     with :ok <- XochiClient.validate_route_transport(config, :read) do
       config
       |> build_req()
@@ -69,8 +75,6 @@ defmodule Raxol.Payments.Relay.Client do
   end
 
   defp build_req(config) do
-    validate_base_url!(config.base_url)
-
     [
       base_url: config.base_url,
       headers: auth_headers(Map.get(config, :auth_token)),

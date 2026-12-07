@@ -460,7 +460,7 @@ defmodule Raxol.Payments.RouteMandateTest do
 
       req = Req.new(options ++ [url: "https://api.xochi.fi/api/intent/quote"])
 
-      assert {:error, %RuntimeError{message: "invalid_explicit_delegation"}} =
+      assert {:error, %ReqMandate.Refusal{reason: :invalid_explicit_delegation}} =
                Req.post(ReqMandate.attach(req, agent_wallet: FixtureWallet.address()))
     end
   end
@@ -499,6 +499,144 @@ defmodule Raxol.Payments.RouteMandateTest do
              Req.post(
                Raxol.Payments.Req.Mandate.attach(req, agent_wallet: FixtureWallet.address())
              )
+  end
+
+  defmodule Leading04Wallet do
+    def address do
+      {:ok, <<4, 4, _::binary-size(63)>> = pubkey} = ExSecp256k1.create_public_key(<<45::256>>)
+      Raxol.Payments.EIP712.address_from_pubkey(pubkey)
+    end
+
+    def sign_hash(digest) do
+      {:ok, signature} = ExSecp256k1.sign(digest, <<45::256>>)
+      {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+    end
+  end
+
+  @tag :tmp_dir
+  test "legacy issuance, DETS replay and transport accept an X coordinate starting with 04", %{
+    tmp_dir: temp
+  } do
+    path = Path.join(temp, "mandates.dets")
+    {:ok, pid} = Store.start_link(dets_path: path)
+
+    assert {:ok, %{envelope: envelope}} =
+             CreateMandate.call(
+               %{
+                 agent_wallet: Leading04Wallet.address(),
+                 scopes: ["execute"],
+                 max_amount_usd: 10,
+                 max_calls: 2,
+                 expires_at: 1_900_000_000
+               },
+               %{wallet: Leading04Wallet}
+             )
+
+    {:ok, mandate} = Mandate.from_envelope(envelope)
+    assert :ok = Mandate.verify(mandate)
+    assert {:ok, stored} = Store.get(mandate.envelope_hash)
+    assert stored.signature == mandate.signature
+    :ok = GenServer.stop(pid)
+    {:ok, _pid} = Store.start_link(dets_path: path)
+    assert {:ok, ^stored} = Store.get(mandate.envelope_hash)
+
+    execute = %ExecuteRequest{
+      intent_id: "intent",
+      quote_id: "quote",
+      nonce: 0,
+      signature: "signature"
+    }
+
+    adapter = fn req ->
+      assert Req.Request.get_header(req, "x-xochi-delegation") == [envelope]
+
+      {req,
+       Req.Response.new(status: 200, body: %{"intent_id" => "intent", "status" => "executing"})}
+    end
+
+    config = %{
+      base_url: "https://api.xochi.fi",
+      req_options: [adapter: adapter, headers: [{"x-xochi-delegation", envelope}]]
+    }
+
+    assert {:ok, %{status: :executing, reconciling: false}} = Client.execute(config, execute)
+
+    blocked = update_in(config.req_options, &Keyword.put(&1, :base_url, "https://offsite.test"))
+    assert {:error, :invalid_explicit_delegation_origin} = Client.execute(blocked, execute)
+  end
+
+  test "direct execution and announcement preflight see Req defaults and attach-time plugins" do
+    original = Req.default_options()
+    on_exit(fn -> Req.default_options(original) end)
+    v2 = header(@vector["envelope"])
+    Req.default_options(headers: [{"x-xochi-delegation", v2}])
+    adapter = fn _request -> flunk("disallowed transport reached the adapter") end
+
+    execute = %ExecuteRequest{
+      intent_id: "intent",
+      quote_id: "quote",
+      nonce: 0,
+      signature: "signature"
+    }
+
+    config = %{base_url: "https://api.xochi.fi", req_options: [adapter: adapter]}
+
+    assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+             Client.execute(config, execute)
+
+    Req.default_options(original)
+
+    plugin = fn req -> Req.Request.put_header(req, "x-xochi-delegation", v2) end
+    opts = [adapter: adapter, plugins: [plugin]]
+
+    assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+             Client.execute(%{config | req_options: opts}, execute)
+
+    assert {:error, {:route_mandate_transport_unavailable, :announce}} =
+             Raxol.Payments.Xochi.AgentStream.announce_sync(
+               %{
+                 xochi_api_url: "https://api.xochi.fi",
+                 req_options: opts
+               },
+               %{}
+             )
+
+    late_plugin = fn req ->
+      Req.Request.append_request_steps(req, add_delegation: plugin)
+    end
+
+    assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+             Client.execute(
+               %{config | req_options: [adapter: adapter, plugins: [late_plugin]]},
+               execute
+             )
+  end
+
+  test "a delegated refusal on a redirect preserves post-send ambiguity" do
+    execute = %ExecuteRequest{
+      intent_id: "intent",
+      quote_id: "quote",
+      nonce: 0,
+      signature: "signature"
+    }
+
+    plugin = fn req ->
+      Req.Request.append_request_steps(req,
+        redirected_delegation: fn request ->
+          if request.url.path == "/redirected",
+            do: Req.Request.put_header(request, "x-xochi-delegation", "!"),
+            else: request
+        end
+      )
+    end
+
+    plug = fn conn ->
+      assert conn.request_path == "/api/intent/execute"
+      conn |> Plug.Conn.put_resp_header("location", "/redirected") |> Plug.Conn.send_resp(307, "")
+    end
+
+    config = %{base_url: "https://api.xochi.fi", req_options: [plug: plug, plugins: [plugin]]}
+    assert {:ok, %{reconciling: true}} = Client.execute(config, execute)
   end
 
   defp header(envelope), do: envelope |> Jason.encode!() |> Base.url_encode64(padding: false)

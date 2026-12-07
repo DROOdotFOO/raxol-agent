@@ -66,6 +66,28 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentRecoveryTest do
     assert Checkpoint.fetch(store, key) == {:ok, existing}
     assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
 
+    :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+    plugin = fn req -> Req.Request.put_header(req, "x-xochi-delegation", "!") end
+    invalid = update_in(config(), [:req_options], &Keyword.put(&1, :plugins, [plugin]))
+
+    assert {:error, :invalid_explicit_delegation} =
+             Dispatch.execute(%{payment | config: invalid}, quote)
+
+    refute_received :wallet_signed
+    assert Checkpoint.fetch(store, key) == {:ok, existing}
+    assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
+
+    :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+    deferred = fn req -> Req.Request.append_request_steps(req, late: plugin) end
+    invalid = update_in(config(), [:req_options], &Keyword.put(&1, :plugins, [deferred]))
+
+    assert {:error, :unverifiable_request_steps} =
+             Dispatch.execute(%{payment | config: invalid}, quote)
+
+    refute_received :wallet_signed
+    assert Checkpoint.fetch(store, key) == {:ok, existing}
+    assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
+
     assert {:error, %Failure{reason: :route_mandate_transport_unavailable, retryable?: false}} =
              ExecuteXochiIntent.call(base_params(%{}), %{wallet: SpyWallet, xochi_config: config})
   end

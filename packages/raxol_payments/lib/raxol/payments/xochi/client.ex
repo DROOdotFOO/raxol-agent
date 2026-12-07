@@ -101,11 +101,10 @@ defmodule Raxol.Payments.Xochi.Client do
   @doc "Request an intent quote."
   @spec get_quote(config(), QuoteRequest.t()) :: {:ok, QuoteResponse.t()} | error()
   def get_quote(config, %QuoteRequest{} = request) do
-    with :ok <- validate_route_transport(config, :quote),
+    with {:ok, req} <- prepare_client_request(config, :quote, "/api/intent/quote"),
          :ok <- QuoteRequest.validate(request) do
-      config
-      |> build_req()
-      |> Req.post(url: "/api/intent/quote", json: QuoteRequest.to_json(request))
+      req
+      |> Req.post(json: QuoteRequest.to_json(request))
       |> handle_response(&QuoteResponse.from_json/1)
     end
   end
@@ -120,11 +119,10 @@ defmodule Raxol.Payments.Xochi.Client do
   @spec get_deposit_route_quote(config(), DepositRouteRequest.t()) ::
           {:ok, QuoteResponse.t()} | error()
   def get_deposit_route_quote(config, %DepositRouteRequest{} = request) do
-    with :ok <- validate_route_transport(config, :quote),
+    with {:ok, req} <- prepare_client_request(config, :quote, "/api/intent/quote"),
          :ok <- DepositRouteRequest.validate(request) do
-      config
-      |> build_req()
-      |> Req.post(url: "/api/intent/quote", json: DepositRouteRequest.to_json(request))
+      req
+      |> Req.post(json: DepositRouteRequest.to_json(request))
       |> handle_response(&QuoteResponse.from_json/1)
     end
   end
@@ -141,23 +139,47 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, ExecuteResponse.t()} | error()
   def execute(config, %ExecuteRequest{} = request) do
-    with :ok <- validate_route_transport(config, :execute),
-         {:ok, req, json} <- prepare_execute(config, request) do
-      try do
-        req
-        |> Req.post(url: "/api/intent/execute", json: json, retry: false)
-        |> handle_execute_response(request.intent_id)
-      rescue
-        exception in Req.TransportError ->
-          classify_execute_exception(exception.reason, request.intent_id)
+    with {:ok, req} <- prepare_execute_transport(config), do: execute_request(req, request)
+  end
 
-        _exception ->
-          {:ok, in_doubt(request.intent_id, :response_exception)}
-      catch
-        _kind, reason -> classify_execute_exception(reason, request.intent_id)
-      end
+  @doc false
+  @spec prepare_execution(config()) :: {:ok, Req.Request.t()} | error()
+  def prepare_execution(config) do
+    with {:ok, req} <- prepare_execute_transport(config),
+         :ok <- Mandate.validate_preflight_steps(req),
+         do: {:ok, req}
+  end
+
+  defp prepare_execute_transport(config) do
+    with {:ok, req} <- prepare_client_request(config, :execute, "/api/intent/execute") do
+      {:ok, Req.Request.put_private(req, :raxol_prepared_execute, true)}
     end
   end
+
+  @doc false
+  @spec execute_request(Req.Request.t(), ExecuteRequest.t()) ::
+          {:ok, ExecuteResponse.t()} | error()
+  def execute_request(
+        %Req.Request{private: %{raxol_prepared_execute: true}} = req,
+        %ExecuteRequest{} = request
+      ) do
+    try do
+      req
+      |> Req.post(json: ExecuteRequest.to_json(request), retry: false)
+      |> handle_execute_response(request.intent_id)
+    rescue
+      exception in Req.TransportError ->
+        classify_execute_exception(exception.reason, request.intent_id)
+
+      _exception ->
+        {:ok, in_doubt(request.intent_id, :response_exception)}
+    catch
+      _kind, reason -> classify_execute_exception(reason, request.intent_id)
+    end
+  end
+
+  def execute_request(%Req.Request{}, %ExecuteRequest{}),
+    do: {:error, :request_preparation_failed}
 
   @doc """
   Get intent status by ID.
@@ -168,10 +190,10 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec get_status(config(), String.t(), keyword()) :: {:ok, IntentStatus.t()} | error()
   def get_status(config, intent_id, opts \\ []) do
-    with :ok <- validate_route_transport(config, :read),
-         {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
+    with {:ok, req} <- prepare_client_request(config, :read, "/api/intent/#{intent_id}/status"),
+         {:ok, req} <- put_read_token(req, Keyword.get(opts, :read_token)) do
       req
-      |> Req.get(url: "/api/intent/#{intent_id}/status", redirect: false)
+      |> Req.get(redirect: false)
       |> handle_response(&IntentStatus.from_json/1)
     end
   end
@@ -187,10 +209,10 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec get_intent(config(), String.t(), keyword()) :: {:ok, Intent.t()} | error()
   def get_intent(config, intent_id, opts \\ []) do
-    with :ok <- validate_route_transport(config, :read),
-         {:ok, req} <- put_read_token(build_req(config), Keyword.get(opts, :read_token)) do
+    with {:ok, req} <- prepare_client_request(config, :read, "/api/intent/#{intent_id}"),
+         {:ok, req} <- put_read_token(req, Keyword.get(opts, :read_token)) do
       req
-      |> Req.get(url: "/api/intent/#{intent_id}", redirect: false)
+      |> Req.get(redirect: false)
       |> handle_response(&Intent.from_json/1)
     end
   end
@@ -200,10 +222,9 @@ defmodule Raxol.Payments.Xochi.Client do
   def get_history(config, wallet, opts \\ []) do
     params = [wallet: wallet] ++ opts
 
-    with :ok <- validate_route_transport(config, :read) do
-      config
-      |> build_req()
-      |> Req.get(url: "/api/intent/history", params: params)
+    with {:ok, req} <- prepare_client_request(config, :read, "/api/intent/history") do
+      req
+      |> Req.get(params: params)
       |> handle_response(fn body -> Map.get(body, "intents", []) end)
     end
   end
@@ -239,10 +260,11 @@ defmodule Raxol.Payments.Xochi.Client do
       }
       |> maybe_put("view_tag", Map.get(params, :view_tag))
 
-    with :ok <- validate_route_transport(config, :claim) do
-      config
-      |> build_req()
-      |> Req.post(url: "/api/stealth/claim", json: json)
+    with :ok <- validate_route_mode(config, :claim),
+         :ok <- validate_base_url!(config.base_url),
+         {:ok, req} <- prepare_client_request(config, :claim, "/api/stealth/claim") do
+      req
+      |> Req.post(json: json)
       |> handle_response(& &1)
     end
   end
@@ -267,33 +289,57 @@ defmodule Raxol.Payments.Xochi.Client do
   """
   @spec validate_route_transport(map(), :quote | :execute | :claim | :read | :announce) ::
           :ok | {:error, term()}
-  def validate_route_transport(%{auth: {:route_mandate, route}}, operation)
-      when operation in [:quote, :execute, :claim, :read, :announce] do
+  def validate_route_transport(config, operation) do
+    case prepare_client_request(config, operation, "/") do
+      {:ok, req} -> Mandate.validate_preflight_steps(req)
+      {:error, _} = error -> error
+    end
+  end
+
+  @doc false
+  @spec validate_route_mode(map(), atom()) :: :ok | error()
+  def validate_route_mode(%{auth: {:route_mandate, route}}, operation) do
     with :ok <- Route.check_recipient_policy(route) do
       {:error, {:route_mandate_transport_unavailable, operation}}
     end
   end
 
-  def validate_route_transport(%{req_options: options}, operation) do
-    case Mandate.validate_headers(Req.new(headers: Keyword.get(options, :headers, []))) do
+  def validate_route_mode(_config, _operation), do: :ok
+
+  defp prepare_client_request(config, operation, path) do
+    with :ok <- validate_route_mode(config, operation),
+         :ok <- validate_config(config) do
+      config
+      |> build_req()
+      |> Req.merge(url: path)
+      |> prepare_initial(config.base_url, operation, false)
+    end
+  rescue
+    _exception -> {:error, :request_preparation_failed}
+  end
+
+  @doc false
+  @spec prepare_initial(Req.Request.t(), String.t() | nil, atom(), boolean()) ::
+          {:ok, Req.Request.t()} | error()
+  def prepare_initial(req, base_url, operation, first_party_only?) do
+    req = Req.Steps.put_base_url(req)
+
+    with :ok <- Mandate.validate_initial(req),
+         :ok <- validate_config(%{base_url: base_url}),
+         true <- Mandate.origin(req.url) == Mandate.origin(URI.parse(base_url)) do
+      {:ok, Mandate.guard_initial_origin(req, first_party_only?)}
+    else
       {:error, :route_mandate_transport_unavailable} ->
         {:error, {:route_mandate_transport_unavailable, operation}}
 
-      result ->
-        result
-    end
-  end
+      false ->
+        {:error, :invalid_request_origin}
 
-  def validate_route_transport(_config, _operation), do: :ok
-
-  defp prepare_execute(config, request) do
-    with :ok <- validate_config(config) do
-      {:ok, build_req(config), ExecuteRequest.to_json(request)}
+      error ->
+        error
     end
   rescue
-    _exception -> {:error, :execute_preparation_failed}
-  catch
-    _kind, _reason -> {:error, :execute_preparation_failed}
+    _exception -> {:error, :request_preparation_failed}
   end
 
   defp maybe_put(map, _key, nil), do: map
@@ -334,12 +380,7 @@ defmodule Raxol.Payments.Xochi.Client do
   defp guard_explicit_delegation(req, {:mandate, _wallet}), do: req
   defp guard_explicit_delegation(req, {:mandate, _wallet, _opts}), do: req
 
-  defp guard_explicit_delegation(req, _auth) do
-    case Req.Request.get_header(req, "x-xochi-delegation") do
-      [] -> req
-      _headers -> Mandate.protect_header(req)
-    end
-  end
+  defp guard_explicit_delegation(req, _auth), do: Mandate.protect_header(req)
 
   # Explicit `:auth` wins; a bare legacy `:auth_token` maps to Member Bearer;
   # otherwise the request is anonymous (the worker answers 402 with a Guest
@@ -441,6 +482,19 @@ defmodule Raxol.Payments.Xochi.Client do
 
   defp handle_execute_response({:ok, %Req.Response{status: status}}, intent_id),
     do: {:ok, in_doubt(intent_id, {:invalid_response, status})}
+
+  defp handle_execute_response(
+         {:error,
+          %Mandate.Refusal{reason: :route_mandate_transport_unavailable, after_response?: false}},
+         _intent_id
+       ),
+       do: {:error, {:route_mandate_transport_unavailable, :execute}}
+
+  defp handle_execute_response(
+         {:error, %Mandate.Refusal{reason: reason, after_response?: false}},
+         _intent_id
+       ),
+       do: {:error, reason}
 
   defp handle_execute_response({:error, reason}, intent_id) do
     if definite_connect_failure?(reason),
