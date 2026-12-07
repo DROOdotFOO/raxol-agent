@@ -126,13 +126,24 @@ defmodule Raxol.Payments.Xochi.AgentStream do
   """
   @spec announce_sync(config(), event()) :: {:ok, 202} | {:error, term()}
   def announce_sync(config, event) do
-    case build_body(config, event) do
-      {:ok, body} ->
-        config
-        |> build_req()
-        |> Req.post(url: @announce_path, json: body)
-        |> handle_response(config)
+    base_url = Map.get(config, :xochi_api_url)
 
+    with :ok <- Client.validate_route_mode(config, :announce),
+         :ok <- validate_configured_origin!(base_url),
+         {:ok, req} <-
+           Client.prepare_initial(
+             build_req(config),
+             base_url,
+             :announce,
+             true
+           ),
+         :ok <- Raxol.Payments.Req.Mandate.validate_preflight_steps(req),
+         {:ok, body} <- build_body(config, event) do
+      req
+      |> Raxol.Payments.Req.Mandate.omit_header()
+      |> Req.post(json: body)
+      |> handle_response(config)
+    else
       {:error, reason} = err ->
         emit_dropped(config, reason)
         err
@@ -258,12 +269,28 @@ defmodule Raxol.Payments.Xochi.AgentStream do
     end
   end
 
-  defp build_req(config) do
-    validate_base_url!(config.xochi_api_url)
+  defp validate_configured_origin!(nil), do: :ok
 
-    [base_url: config.xochi_api_url, receive_timeout: 10_000, retry: false]
+  defp validate_configured_origin!(url) do
+    case Client.validate_config(%{base_url: url}) do
+      :ok -> :ok
+      _ -> raise ArgumentError, "Agent stream requires HTTPS base_url, got: #{Redact.url(url)}"
+    end
+  end
+
+  defp build_req(config) do
+    options = [url: @announce_path, receive_timeout: 10_000, retry: false]
+
+    options =
+      case config do
+        %{xochi_api_url: base_url} -> Keyword.put(options, :base_url, base_url)
+        _ -> options
+      end
+
+    options
     |> Keyword.merge(Map.get(config, :req_options, []))
     |> Req.new()
+    |> Req.merge(url: @announce_path)
   end
 
   defp handle_response({:ok, %Req.Response{status: 202}}, config) do
@@ -350,15 +377,4 @@ defmodule Raxol.Payments.Xochi.AgentStream do
 
   # The host is parsed, not prefix-matched: `http://localhost@evil.example`
   # starts with `http://localhost` and is a plaintext request to evil.example.
-  defp validate_base_url!(url) do
-    case Client.validate_config(%{base_url: url}) do
-      :ok -> :ok
-      {:error, _} -> refuse_base_url!(url)
-    end
-  end
-
-  defp refuse_base_url!(url) do
-    raise ArgumentError,
-          "Xochi agent-stream requires HTTPS base_url, got: #{Redact.url(url)}"
-  end
 end

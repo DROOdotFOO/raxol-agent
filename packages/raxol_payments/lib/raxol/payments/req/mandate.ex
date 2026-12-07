@@ -43,6 +43,15 @@ defmodule Raxol.Payments.Req.Mandate do
   alias Raxol.Payments.Mandate.{Check, Store}
   alias Raxol.Payments.Req.CrossOrigin
 
+  defmodule Refusal do
+    @moduledoc false
+    defexception [:reason, :after_response?]
+
+    @impl true
+    def message(%{reason: reason}), do: Atom.to_string(reason)
+  end
+
+  @header "x-xochi-delegation"
   @default_hosts ["xochi.fi", "api.xochi.fi"]
   @default_path_scopes %{
     "/api/intent/quote" => "quote",
@@ -59,11 +68,124 @@ defmodule Raxol.Payments.Req.Mandate do
   @spec attach(Req.Request.t(), keyword()) :: Req.Request.t()
   def attach(%Req.Request{} = req, opts) do
     req
+    |> Req.Request.put_private(:mandate_origin_options, opts)
+    |> track_response()
     |> Req.Request.append_request_steps(mandate: &maybe_attach_header(&1, opts))
     # Req drops only `authorization` on a cross-origin redirect. The request
     # step runs again for the redirect and re-attaches only on a Xochi host.
-    |> CrossOrigin.attach(:mandate_cross_origin, ["x-xochi-delegation"])
+    |> CrossOrigin.attach(:mandate_cross_origin, [@header])
     |> Req.Request.append_response_steps(mandate_revocation: &maybe_prune_revoked(&1, opts))
+  end
+
+  @doc false
+  @spec protect_header(Req.Request.t()) :: Req.Request.t()
+  def protect_header(req) do
+    req
+    |> track_response()
+    |> Req.Request.append_request_steps(explicit_delegation: &check_present_header/1)
+    |> CrossOrigin.attach(:explicit_mandate_cross_origin, [@header])
+  end
+
+  defp check_present_header(req) do
+    if Req.Request.get_header(req, @header) == [] and
+         not Req.Request.get_private(req, :explicit_delegation, false),
+       do: req,
+       else: check_explicit_header(req, Req.Request.get_private(req, :mandate_origin_options, []))
+  end
+
+  defp track_response(req) do
+    Req.Request.prepend_response_steps(req,
+      delegation_response_seen: fn {request, response} ->
+        {Req.Request.put_private(request, :delegation_response_seen, true), response}
+      end
+    )
+  end
+
+  @doc false
+  @spec validate_initial(Req.Request.t()) :: :ok | {:error, atom()}
+  def validate_initial(req) do
+    with :ok <- validate_headers(req) do
+      opts = Req.Request.get_private(req, :mandate_origin_options, [])
+
+      if Req.Request.get_header(req, @header) == [] or allowed_origin?(req, opts),
+        do: :ok,
+        else: {:error, :invalid_explicit_delegation_origin}
+    end
+  end
+
+  # Application plugin attachment is complete at this point. Deferred request
+  # callbacks can change the origin or delegation and may perform I/O themselves.
+  # Before a signature or checkpoint operation, allow the built-in steps whose
+  # policy inputs are available on the prepared request.
+  @doc false
+  @spec validate_preflight_steps(Req.Request.t()) :: :ok | {:error, atom()}
+  def validate_preflight_steps(req) do
+    if Enum.all?(req.request_steps, &known_request_step?/1),
+      do: :ok,
+      else: {:error, :unverifiable_request_steps}
+  end
+
+  defp known_request_step?({_name, step}) when is_function(step, 1),
+    do: :erlang.fun_info(step, :module) in [{:module, Req.Steps}, {:module, __MODULE__}]
+
+  defp known_request_step?(_step), do: false
+
+  @doc false
+  @spec guard_initial_origin(Req.Request.t(), boolean()) :: Req.Request.t()
+  def guard_initial_origin(req, first_party_only?) do
+    initial = origin(req.url)
+
+    req
+    |> track_response()
+    |> Req.Request.append_request_steps(
+      delegation_origin_guard: fn request ->
+        cond do
+          origin(request.url) == initial -> request
+          not first_party_only? and CrossOrigin.stripped?(request) -> request
+          true -> halt_delegation(request, :invalid_request_origin)
+        end
+      end
+    )
+  end
+
+  @doc false
+  @spec origin(URI.t()) :: tuple()
+  def origin(%URI{} = url), do: {url.scheme, url.host && String.downcase(url.host), url.port}
+
+  @doc false
+  @spec omit_header(Req.Request.t()) :: Req.Request.t()
+  def omit_header(req) do
+    req
+    |> Req.Request.delete_header(@header)
+    |> Req.Request.append_request_steps(
+      omit_delegation: fn request ->
+        case validate_headers(request) do
+          :ok -> Req.Request.delete_header(request, @header)
+          {:error, reason} -> halt_delegation(request, reason)
+        end
+      end
+    )
+  end
+
+  @doc false
+  @spec validate_headers(Req.Request.t()) :: :ok | {:error, atom()}
+  def validate_headers(req) do
+    case Req.Request.get_header(req, @header) do
+      [] -> :ok
+      [envelope] -> validate_legacy_envelope(envelope)
+      _ -> {:error, :invalid_explicit_delegation}
+    end
+  end
+
+  defp validate_legacy_envelope(envelope) do
+    with {:ok, mandate} <- Mandate.from_envelope(envelope),
+         nil <- Mandate.route(mandate),
+         :ok <- Mandate.verify(mandate) do
+      :ok
+    else
+      route when is_map(route) -> {:error, :route_mandate_transport_unavailable}
+      _ -> {:error, :invalid_explicit_delegation}
+    end
   end
 
   # A 410 Gone from a Xochi host means the presented mandate was revoked or its
@@ -94,7 +216,7 @@ defmodule Raxol.Payments.Req.Mandate do
   end
 
   defp prune_attached_mandate(req) do
-    with [envelope | _] <- Req.Request.get_header(req, "x-xochi-delegation"),
+    with [envelope | _] <- Req.Request.get_header(req, @header),
          {:ok, mandate} <- Mandate.from_envelope(envelope),
          hash when is_binary(hash) <- mandate.envelope_hash do
       safe_delete(hash)
@@ -113,15 +235,50 @@ defmodule Raxol.Payments.Req.Mandate do
     :exit, _ -> :ok
   end
 
-  @spec maybe_attach_header(Req.Request.t(), keyword()) :: Req.Request.t()
-  defp maybe_attach_header(%Req.Request{} = req, opts) do
-    case resolve_envelope(req, opts) do
-      {:ok, envelope} ->
-        Req.Request.put_header(req, "x-xochi-delegation", envelope)
-
-      :skip ->
-        req
+  defp maybe_attach_header(req, opts) do
+    case Req.Request.get_header(req, @header) do
+      [] -> maybe_select_header(req, opts)
+      _ -> check_explicit_header(req, opts)
     end
+  end
+
+  defp maybe_select_header(req, opts) do
+    if Req.Request.get_private(req, :explicit_delegation, false) do
+      halt_delegation(req, :invalid_explicit_delegation_origin)
+    else
+      case resolve_envelope(req, opts) do
+        {:ok, envelope} ->
+          req
+          |> Req.Request.put_header(@header, envelope)
+          |> Req.Request.put_private(:automatic_delegation, true)
+
+        :skip ->
+          req
+      end
+    end
+  end
+
+  defp check_explicit_header(req, opts) do
+    with :ok <- validate_headers(req),
+         true <- allowed_origin?(req, opts) do
+      if Req.Request.get_private(req, :automatic_delegation, false),
+        do: req,
+        else: Req.Request.put_private(req, :explicit_delegation, true)
+    else
+      {:error, reason} -> halt_delegation(req, reason)
+      false -> halt_delegation(req, :invalid_explicit_delegation_origin)
+    end
+  end
+
+  defp allowed_origin?(req, opts) do
+    not CrossOrigin.stripped?(req) and secure_origin?(req) and xochi_host_request?(req, opts)
+  end
+
+  defp halt_delegation(req, reason) do
+    Req.Request.halt(req, %Refusal{
+      reason: reason,
+      after_response?: Req.Request.get_private(req, :delegation_response_seen, false)
+    })
   end
 
   defp resolve_envelope(%Req.Request{} = req, opts) do

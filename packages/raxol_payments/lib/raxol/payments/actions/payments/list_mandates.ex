@@ -46,7 +46,12 @@ defmodule Raxol.Payments.Actions.Payments.ListMandates do
             "agent" -> Store.list_for_agent(addr)
           end
 
-        {:ok, %{mandates: Enum.map(mandates, &summarize(&1, now))}}
+        summaries =
+          mandates
+          |> Enum.filter(&is_nil(Mandate.route(&1)))
+          |> Enum.map(&summarize(&1, now))
+
+        {:ok, %{mandates: summaries}}
 
       :error ->
         {:error, :missing_wallet}

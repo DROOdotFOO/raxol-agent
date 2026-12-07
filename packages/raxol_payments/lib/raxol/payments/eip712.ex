@@ -475,6 +475,22 @@ defmodule Raxol.Payments.EIP712 do
     end
   end
 
+  defp encode_value("uint8", value) when is_integer(value) and value in 0..255,
+    do: {:ok, <<value::256>>}
+
+  defp encode_value("uint16", value) when is_integer(value) and value in 0..65_535,
+    do: {:ok, <<value::256>>}
+
+  defp encode_value("bytes", "0x" <> hex) do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, bytes} -> {:ok, ExKeccak.hash_256(bytes)}
+      :error -> {:error, {:invalid_hex, "bytes"}}
+    end
+  end
+
+  defp encode_value(type, _value) when type in ["uint8", "uint16", "bytes"],
+    do: {:error, {:invalid_value, type}}
+
   defp encode_value("bytes32", value) when is_binary(value) do
     hex = String.trim_leading(value, "0x")
 

@@ -90,6 +90,87 @@ defmodule Raxol.Payments.Xochi.ClientTest do
     end
   end
 
+  test "Guest execution consumes one paid retry and returns its response and read token" do
+    alias Raxol.Payments.Test.AutoPayCase
+    token = String.duplicate("r", 43)
+    parent = self()
+
+    for outcome <- [:executing, :timeout] do
+      plug = fn conn ->
+        assert conn.method == "POST"
+        assert conn.request_path == "/api/intent/execute"
+        assert Plug.Conn.get_req_header(conn, "authorization") == []
+        {:ok, raw, conn} = Plug.Conn.read_body(conn)
+        assert %{"intent_id" => "guest-intent", "signature" => "synthetic"} = Jason.decode!(raw)
+
+        case Plug.Conn.get_req_header(conn, "x-payment") do
+          [] ->
+            send(parent, :unpaid_attempt)
+
+            conn
+            |> Plug.Conn.put_resp_header("payment-required", AutoPayCase.x402_challenge("1000"))
+            |> Plug.Conn.send_resp(402, "")
+
+          [payment] ->
+            assert is_binary(payment) and payment != ""
+            send(parent, :paid_attempt)
+
+            case outcome do
+              :executing ->
+                Req.Test.json(conn, %{
+                  "intent_id" => "guest-intent",
+                  "status" => "executing",
+                  "success" => true,
+                  "read_token" => token
+                })
+
+              :timeout ->
+                Req.Test.transport_error(conn, :timeout)
+            end
+        end
+      end
+
+      config = %{
+        base_url: "https://api.xochi.fi",
+        req_options: [plug: plug],
+        auth: {:x402, wallet: AutoPayCase.StubWallet, policy: SpendingPolicy.dev()}
+      }
+
+      request = %ExecuteRequest{
+        intent_id: "guest-intent",
+        quote_id: "quote",
+        nonce: 0,
+        signature: "synthetic"
+      }
+
+      case outcome do
+        :executing ->
+          assert {:ok,
+                  %ExecuteResponse{
+                    intent_id: "guest-intent",
+                    status: :executing,
+                    success: true,
+                    reconciling: false,
+                    read_token: ^token
+                  }} = Client.execute(config, request)
+
+        :timeout ->
+          assert {:ok,
+                  %ExecuteResponse{
+                    intent_id: "guest-intent",
+                    status: :unknown,
+                    reconciling: true,
+                    error: ":payment_retry_failed"
+                  }} = Client.execute(config, request)
+      end
+
+      assert_received :unpaid_attempt
+      assert_received :paid_attempt
+      refute_received :unpaid_attempt
+      refute_received :paid_attempt
+    end
+  end
+
   describe "claim/2" do
     test "posts a snake_case body to /api/stealth/claim" do
       params = Map.put(@claim_params, :view_tag, "0x1f")

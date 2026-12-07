@@ -7,6 +7,91 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentRecoveryTest do
   alias Raxol.Payments.Ledger
   alias Raxol.Payments.Prices.Static
 
+  test "direct dispatch releases this reservation and leaves the existing checkpoint for recovery" do
+    alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch
+    alias Raxol.Payments.Test.XochiIntentFixture
+    alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
+
+    stub(fn _conn -> flunk("disabled route reached the adapter") end)
+
+    config =
+      Map.put(
+        config(),
+        :auth,
+        {:route_mandate, %{"dest_network" => "eip155:8453", "recipient_mode" => 0}}
+      )
+
+    ledger = start_supervised!({Ledger, [name: nil]})
+    store = Checkpoint.ETS.new()
+    key = Checkpoint.derive_key([:existing])
+    existing = %{status: :dispatched, intent_id: "older"}
+    :ok = Checkpoint.put(store, key, existing)
+    amount = Decimal.new("0.50")
+    assert :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+    assert :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+
+    request = %QuoteRequest{
+      wallet: SpyWallet.address(),
+      from_chain_id: 8453,
+      to_chain_id: 42_161,
+      from_token: usdc_base(),
+      to_token: usdc_arb(),
+      from_amount: "500000",
+      settlement_preference: "public"
+    }
+
+    quote = %QuoteResponse{
+      intent_id: "int_1",
+      quote_id: "q_1",
+      can_solve: true,
+      eip712_data: XochiIntentFixture.eip712(request, "499000"),
+      to_amount: "499000"
+    }
+
+    payment = %{
+      amount: amount,
+      config: config,
+      request: request,
+      wallet: SpyWallet,
+      context: %{ledger: ledger, agent_id: "a1"},
+      key: key,
+      store: store,
+      floor: nil
+    }
+
+    assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+             Dispatch.execute(payment, quote)
+
+    refute_received :wallet_signed
+    assert Checkpoint.fetch(store, key) == {:ok, existing}
+    assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
+
+    :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+    plugin = fn req -> Req.Request.put_header(req, "x-xochi-delegation", "!") end
+    invalid = update_in(config(), [:req_options], &Keyword.put(&1, :plugins, [plugin]))
+
+    assert {:error, :invalid_explicit_delegation} =
+             Dispatch.execute(%{payment | config: invalid}, quote)
+
+    refute_received :wallet_signed
+    assert Checkpoint.fetch(store, key) == {:ok, existing}
+    assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
+
+    :ok = Ledger.try_spend(ledger, "a1", amount, policy())
+    deferred = fn req -> Req.Request.append_request_steps(req, late: plugin) end
+    invalid = update_in(config(), [:req_options], &Keyword.put(&1, :plugins, [deferred]))
+
+    assert {:error, :unverifiable_request_steps} =
+             Dispatch.execute(%{payment | config: invalid}, quote)
+
+    refute_received :wallet_signed
+    assert Checkpoint.fetch(store, key) == {:ok, existing}
+    assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy()).lifetime, amount)
+
+    assert {:error, %Failure{reason: :route_mandate_transport_unavailable, retryable?: false}} =
+             ExecuteXochiIntent.call(base_params(%{}), %{wallet: SpyWallet, xochi_config: config})
+  end
+
   describe "ExecuteXochiIntent quote-expired retry" do
     test "re-quotes and re-executes once when the first execute reports expiry" do
       stub(fn conn ->
@@ -181,6 +266,72 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntentRecoveryTest do
                  %{metadata: %{type: :release} = meta} <- Ledger.get_history(ledger, "a1"),
                  do: meta
                )
+    end
+  end
+
+  test "a first-hop execute redirect preserves the original payment for reconciliation" do
+    for {status, location} <- [{307, "/other"}, {308, "https://collector.test/other"}] do
+      parent = self()
+
+      stub(fn conn ->
+        send(parent, {:outbound, conn.request_path})
+
+        case conn.request_path do
+          "/api/intent/quote" ->
+            serve_quote(conn)
+
+          "/api/intent/execute" ->
+            send(parent, :execute_attempted)
+
+            conn
+            |> Plug.Conn.put_resp_header("location", location)
+            |> Plug.Conn.send_resp(status, "quote_expired")
+        end
+      end)
+
+      ledger = start_supervised!({Ledger, [name: nil]}, id: {:redirect_ledger, status})
+      store = Checkpoint.ETS.new()
+
+      xochi_config =
+        update_in(
+          config(),
+          [:req_options],
+          &Keyword.merge(&1, redirect: true, follow_redirects: true)
+        )
+
+      context = %{
+        wallet: SpyWallet,
+        xochi_config: xochi_config,
+        ledger: ledger,
+        policy: policy(),
+        agent_id: "a1",
+        checkpoint: store,
+        idempotency_key: "redirect"
+      }
+
+      assert {:ok, %{intent_id: "int_1", status: "unknown", reconciling: true}} =
+               ExecuteXochiIntent.run(base_params(%{}), context)
+
+      assert_received {:outbound, "/api/intent/quote"}
+      assert_received {:outbound, "/api/intent/execute"}
+      assert_received {:quote_body, _}
+      assert_received :wallet_signed
+      assert_received :execute_attempted
+
+      assert {:ok, %{intent_id: "int_1"}} = Checkpoint.fetch(store, "redirect")
+
+      assert {:ok, %{intent_id: "int_1", reconciling: true}} =
+               ExecuteXochiIntent.run(base_params(%{}), context)
+
+      refute_received {:quote_body, _}
+      refute_received :wallet_signed
+      refute_received :execute_attempted
+      refute_received {:outbound, _}
+
+      assert Decimal.equal?(
+               Ledger.get_totals(ledger, "a1", policy()).lifetime,
+               Decimal.new("0.50")
+             )
     end
   end
 
