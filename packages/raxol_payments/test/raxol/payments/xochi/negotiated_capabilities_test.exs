@@ -209,52 +209,217 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     refute_received :fetch
   end
 
-  test "a private refresh succeeds when the cache owner exits before eviction" do
-    test = self()
+  for outcome <- [:private, :public, :outage] do
+    @tag outcome: outcome
+    test "an in-flight #{outcome} refresh leaves a replacement cache alone after owner exit",
+         %{outcome: outcome} do
+      test = self()
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          case :counters.get(fetches, 1) do
+            2 ->
+              send(test, {:refresh_started, self()})
+
+              receive do
+                :respond -> refresh_response(conn, outcome)
+              end
+
+            _ ->
+              producer_response(conn, @expanded)
+          end
+        end)
+
+      assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
+
+      {owner, monitor} =
+        spawn_monitor(fn ->
+          receive do
+            {:"ETS-TRANSFER", _table, _from, :handoff} ->
+              receive do
+                :exit -> :ok
+              end
+          end
+        end)
+
+      assert :ets.give_away(Capabilities, owner, :handoff)
+
+      task = Task.async(fn -> Capabilities.get(config, @negotiated ++ [ttl_ms: 0]) end)
+      assert_receive {:refresh_started, adapter}, 2_000
+      send(owner, :exit)
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 2_000
+      assert :ets.whereis(Capabilities) == :undefined
+
+      recovered = Capabilities.get(config, @negotiated)
+      assert lookup(recovered, btc_query()) == :firm_executable
+      send(adapter, :respond)
+
+      result = Task.await(task)
+
+      if outcome == :outage do
+        assert %{source: :fallback, chains: [], tokens: []} = result
+      else
+        assert result.spec_version == "0.14.0"
+      end
+
+      assert lookup(result, btc_query()) == :unavailable
+      assert Capabilities.get(config, @negotiated) == recovered
+      assert :counters.get(fetches, 1) == 3
+    end
+  end
+
+  for newer <- [:private, :public] do
+    @tag newer: newer
+    test "an older outage cannot override a newer #{newer} refresh", %{newer: newer} do
+      test = self()
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          case :counters.get(fetches, 1) do
+            1 ->
+              producer_response(conn, @legacy)
+
+            2 ->
+              send(test, {:outage_started, self()})
+
+              receive do
+                :respond -> refresh_response(conn, :outage)
+              end
+
+            3 ->
+              refresh_response(conn, newer)
+
+            4 ->
+              producer_response(conn, @legacy)
+          end
+        end)
+
+      initial = Capabilities.get(config)
+      assert initial.source == :live
+      refute initial == Capabilities.fallback()
+      task = Task.async(fn -> Capabilities.get(config, ttl_ms: 0) end)
+      assert_receive {:outage_started, adapter}, 2_000
+
+      assert Capabilities.get(config, ttl_ms: 0) == initial
+      send(adapter, :respond)
+      assert_static_fallback(Task.await(task))
+
+      assert Capabilities.get(config) == initial
+      assert Capabilities.get(config) == initial
+      assert :counters.get(fetches, 1) == if(newer == :private, do: 4, else: 3)
+    end
+  end
+
+  for {policy, headers} <- [
+        private: [{"cache-control", "public, private"}],
+        no_store: [{"cache-control", "public, no-store"}],
+        cookie: [{"set-cookie", "session=restricted"}],
+        vary: [{"vary", "Accept"}]
+      ] do
+    @tag headers: headers
+    test "malformed JSON preserves #{policy} restrictions and the fetch error", %{
+      headers: headers
+    } do
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          if :counters.get(fetches, 1) in [2, 3] do
+            conn
+            |> Plug.Conn.put_resp_header("cache-control", "public")
+            |> Plug.Conn.merge_resp_headers(headers)
+            |> Plug.Conn.put_resp_content_type("application/json")
+            |> Plug.Conn.send_resp(200, "{")
+          else
+            producer_response(conn, @legacy)
+          end
+        end)
+
+      initial = Capabilities.get(config)
+      assert {:error, %Jason.DecodeError{}} = Capabilities.fetch(config)
+      assert_static_fallback(Capabilities.get(config, ttl_ms: 0))
+      assert Capabilities.get(config) == initial
+      assert Capabilities.get(config) == initial
+      assert :counters.get(fetches, 1) == 4
+    end
+  end
+
+  for retry_result <- [:closed, :public] do
+    @tag capture_log: true, retry_result: retry_result
+    test "a restricted response stays unshareable when retry ends with #{retry_result}",
+         %{retry_result: retry_result} do
+      test = self()
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          case :counters.get(fetches, 1) do
+            2 -> conn |> Plug.Conn.put_resp_header("cache-control", "no-store") |> json(%{}, 503)
+            3 when retry_result == :closed -> close_connection(conn)
+            _ -> producer_response(conn, @legacy)
+          end
+        end)
+
+      retry = fn
+        _, %Req.Response{status: 503} ->
+          {:delay, 0}
+
+        _, result ->
+          send(test, {:retry_result, result})
+          false
+      end
+
+      initial = Capabilities.get(config)
+      result = Capabilities.get(config, ttl_ms: 0, req_options: [retry: retry])
+
+      if retry_result == :closed do
+        assert_received {:retry_result, %Req.TransportError{reason: :closed}}
+        assert_static_fallback(result)
+      else
+        assert_received {:retry_result, %Req.Response{status: 200}}
+        assert result == initial
+      end
+
+      assert Capabilities.get(config) == initial
+      assert Capabilities.get(config) == initial
+      assert :counters.get(fetches, 1) == 4
+    end
+  end
+
+  test "an unfollowed redirect evicts legacy evidence and allows immediate recovery" do
     fetches = :counters.new(1, [])
 
     config =
       CapabilitiesHTTP.start(fn conn ->
         :counters.add(fetches, 1, 1)
 
-        case :counters.get(fetches, 1) do
-          2 ->
-            send(test, {:refresh_started, self()})
-
-            receive do
-              :respond -> worker_response(conn, @legacy, "private, no-store")
-            end
-
-          _ ->
-            producer_response(conn, @expanded)
+        if :counters.get(fetches, 1) == 2 do
+          conn
+          |> Plug.Conn.put_resp_header("cache-control", "public")
+          |> Plug.Conn.put_resp_header("location", "/elsewhere")
+          |> json(%{}, 302)
+        else
+          assert conn.request_path == "/api/capabilities"
+          producer_response(conn, @legacy)
         end
       end)
 
-    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
+    initial = Capabilities.get(config)
 
-    {owner, monitor} =
-      spawn_monitor(fn ->
-        receive do
-          {:"ETS-TRANSFER", _table, _from, :handoff} ->
-            receive do
-              :exit -> :ok
-            end
-        end
-      end)
+    assert_static_fallback(Capabilities.get(config, ttl_ms: 0, req_options: [redirect: false]))
 
-    assert :ets.give_away(Capabilities, owner, :handoff)
-
-    task = Task.async(fn -> Capabilities.get(config, @negotiated ++ [ttl_ms: 0]) end)
-    assert_receive {:refresh_started, adapter}, 2_000
-    send(owner, :exit)
-    assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 2_000
-    assert :ets.whereis(Capabilities) == :undefined
-
-    send(adapter, :respond)
-    assert %{spec_version: "0.14.0"} = Task.await(task)
-
-    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
-    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
+    assert Capabilities.get(config) == initial
+    assert Capabilities.get(config) == initial
     assert :counters.get(fetches, 1) == 3
   end
 
@@ -482,6 +647,22 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
       assert caps.routes == []
       assert lookup(caps, btc_query()) == :unavailable
     end
+  end
+
+  defp refresh_response(conn, :private), do: worker_response(conn, @legacy, "private, no-store")
+  defp refresh_response(conn, :public), do: producer_response(conn, @legacy)
+
+  defp refresh_response(conn, :outage),
+    do: conn |> Plug.Conn.put_resp_header("cache-control", "max-age=0") |> json(%{}, 503)
+
+  defp assert_static_fallback(caps) do
+    assert caps == Capabilities.fallback()
+    assert lookup(caps, btc_query()) == :unavailable
+  end
+
+  defp close_connection(%Plug.Conn{adapter: {Plug.Cowboy.Conn, %{pid: pid}}} = conn) do
+    Process.exit(pid, :kill)
+    conn
   end
 
   defp compose("document_0_14"), do: @legacy

@@ -41,6 +41,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         }
 
   @table __MODULE__
+  @restricted :capabilities_restricted
   @spec_header "x-xochi-spec"
   @anonymous_headers ~w(accept accept-encoding user-agent x-xochi-spec)
   @shared_vary ~w(authorization x-api-key x-xochi-spec)
@@ -150,7 +151,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         {:error, {:http, status, body}, shareable_response?(request, response)}
 
       {request, reason} ->
-        {:error, reason, direct_response?(request)}
+        {:error, reason, unrestricted?(request)}
     end
   end
 
@@ -294,34 +295,44 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     failure_ttl = Keyword.get(opts, :failure_ttl_ms, @default_failure_ttl_ms)
     now = System.monotonic_time(:millisecond)
 
-    case lookup(key) do
+    {table, revision, entry} = lookup(key)
+
+    case entry do
       {:ok, caps, fetched_at} when now - fetched_at < ttl -> caps
       {:failed, caps, failed_at} when now - failed_at < failure_ttl -> caps
-      stale -> refresh(req, negotiation, key, stale)
+      stale -> refresh(req, negotiation, {table, key, revision}, stale)
     end
   end
 
-  defp refresh(req, negotiation, key, stale) do
+  defp refresh(req, negotiation, snapshot, stale) do
+    req =
+      req
+      |> Req.Request.prepend_response_steps(capabilities_policy: &observe_response/1)
+      |> Req.Request.prepend_error_steps(capabilities_policy: &observe_error/1)
+
     case get_capabilities(req, negotiation) do
       {:ok, caps, true} ->
-        store(key, :ok, caps)
+        store(snapshot, :ok, caps)
         caps
 
       {:ok, caps, false} ->
-        evict(key)
+        evict(snapshot)
         caps
 
-      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, _shareable?} ->
+      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, true} ->
+        if stale == :miss, do: discard_miss(snapshot)
         unavailable(negotiation != :default)
 
       {:error, _reason, false} ->
-        evict(key)
+        evict(snapshot)
         unavailable(negotiation != :default)
 
       {:error, _reason, true} ->
         caps = degrade(stale, negotiation)
-        store(key, :failed, caps)
-        caps
+
+        if store(snapshot, :failed, caps),
+          do: caps,
+          else: unavailable(negotiation != :default)
     end
   end
 
@@ -342,18 +353,43 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
   defp cache_key(_req, _negotiation), do: nil
 
+  # Req runs these steps before retry, redirects and body processing. Private
+  # request metadata survives those steps even if the response does not.
+  defp observe_response({request, response}) do
+    {restrict_unless(request, shareable_response?(request, response)), response}
+  end
+
+  # Finch can discard partially received headers on a transport/protocol
+  # failure. Only connection failures known to precede a response are safe.
+  defp observe_error({request, %Req.TransportError{reason: reason} = error} = result) do
+    if reason in [:econnrefused, :nxdomain],
+      do: result,
+      else: {restrict_unless(request, false), error}
+  end
+
+  defp observe_error({request, %Req.HTTPError{} = error}),
+    do: {restrict_unless(request, false), error}
+
+  defp observe_error(result), do: result
+
+  defp restrict_unless(request, true), do: request
+  defp restrict_unless(request, false), do: Req.Request.put_private(request, @restricted, true)
+
   defp shareable_response?(request, response) do
     vary = response |> Req.Response.get_header("vary") |> header_tokens()
 
     # Credential headers are always absent for shared requests. The negotiation
     # form covers X-Xochi-Spec, including its absence.
-    direct_response?(request) and Enum.all?(vary, &(&1 in @shared_vary)) and
+    unrestricted?(request) and response.status not in [301, 302, 303, 307, 308] and
+      Enum.all?(vary, &(&1 in @shared_vary)) and
       Req.Response.get_header(response, "set-cookie") == [] and
       Enum.all?(cache_directives(response), &(&1 not in ~w(private no-cache no-store)))
   end
 
-  defp direct_response?(request),
-    do: Req.Request.get_private(request, :req_redirect_count, 0) == 0
+  defp unrestricted?(request) do
+    not Req.Request.get_private(request, @restricted, false) and
+      Req.Request.get_private(request, :req_redirect_count, 0) == 0
+  end
 
   defp public_response?(response) do
     "public" in header_tokens(Req.Response.get_header(response, "cache-control"))
@@ -375,9 +411,10 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   @doc "Drop all cached variants and parked failures (tests / operator refresh)."
   @spec reset() :: :ok
   def reset do
-    ensure_table()
-    :ets.delete_all_objects(@table)
+    :ets.delete_all_objects(ensure_table())
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc "Chain ids the solver currently offers."
@@ -545,39 +582,72 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   defp string_or(value, _default) when is_binary(value) and value != "", do: value
   defp string_or(_value, default), do: default
 
-  defp lookup(key) do
-    ensure_table()
+  defp lookup(key), do: lookup(ensure_table(), key)
 
-    case :ets.lookup(@table, key) do
-      [{^key, state, caps, timestamp}] -> {state, caps, timestamp}
-      [] -> :miss
+  defp lookup(table, key) do
+    case :ets.lookup(table, key) do
+      [{^key, revision, entry}] -> {table, revision, entry}
+      [] -> reserve_miss(table, key)
+    end
+  rescue
+    ArgumentError -> {table, nil, :miss}
+  end
+
+  # A miss needs an identity too. An empty table slot after an eviction must
+  # never match an older refresh that started with an empty slot.
+  defp reserve_miss(table, key) do
+    revision = make_ref()
+
+    if :ets.insert_new(table, {key, revision, :miss}) do
+      {table, revision, :miss}
+    else
+      case :ets.lookup(table, key) do
+        [{^key, current, entry}] -> {table, current, entry}
+        [] -> {table, nil, :miss}
+      end
     end
   end
 
-  defp evict(key) do
-    :ets.delete(@table, key)
+  defp evict({table, key, _revision}) do
+    :ets.delete(table, key)
   rescue
-    # The lazy table's owner can exit while the request is in flight.
     ArgumentError -> :ok
   end
 
-  defp store(key, state, caps) do
-    ensure_table()
-    :ets.insert(@table, {key, state, caps, System.monotonic_time(:millisecond)})
+  defp discard_miss({table, key, revision}) do
+    :ets.delete_object(table, {key, revision, :miss})
+  rescue
+    ArgumentError -> :ok
   end
 
+  defp store({table, key, revision}, state, caps) do
+    entry = {state, caps, System.monotonic_time(:millisecond)}
+    # Parking an outage must still let an overlapping public refresh recover.
+    next_revision = if state == :ok, do: make_ref(), else: revision
+
+    :ets.select_replace(table, [
+      {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}],
+       [{{:"$1", {:const, next_revision}, {:const, entry}}}]}
+    ]) == 1
+  rescue
+    ArgumentError -> false
+  end
+
+  # Keep the table identity across the wire request. The named table can be
+  # recreated by another caller after its lazy owner exits.
   defp ensure_table do
     case :ets.whereis(@table) do
       :undefined ->
-        # Race-safe lazy init: a concurrent creator wins, we use theirs.
         try do
           :ets.new(@table, [:set, :public, :named_table, read_concurrency: true])
         rescue
-          ArgumentError -> @table
+          ArgumentError -> :ok
         end
 
-      _ref ->
-        @table
+        :ets.whereis(@table)
+
+      table ->
+        table
     end
   end
 
