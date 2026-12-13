@@ -1,6 +1,7 @@
 defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
   use ExUnit.Case, async: false
 
+  alias Raxol.Payments.Test.CapabilitiesHTTP
   alias Raxol.Payments.Xochi.Capabilities
 
   # xochi-sdk 2ca0b6d0f609124b04ff6a96c5f11d80f167008f, spec/conformance.
@@ -16,6 +17,10 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
           |> Map.merge(%{"spec_version" => "0.14.0", "routes" => @legacy_routes})
   @expanded @v1["document_0_15"]
   @negotiated [spec_version: "0.15"]
+
+  defmodule Adapter do
+    def run(req), do: Process.get(__MODULE__).(req)
+  end
 
   setup do
     Capabilities.reset()
@@ -47,13 +52,19 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     end
   end
 
-  for cache_control <- ["public, max-age=300", "private, no-store"] do
-    @tag cache_control: cache_control
-    test "H6 mixed negotiation orders with #{cache_control}", %{cache_control: cache_control} do
+  for {transport, cache_control} <- [
+        {:plug, "private, no-store"},
+        {:loopback, "private, no-store"},
+        {:loopback, "public, max-age=300"}
+      ] do
+    @tag transport: transport, cache_control: cache_control
+    test "H6 mixed negotiation orders over #{transport} with #{cache_control}", ctx do
+      %{transport: transport, cache_control: cache_control} = ctx
       forms = Map.new(@h6["forms"], &{&1["name"], &1})
+      test = self()
 
-      config =
-        config(fn conn ->
+      plug =
+        fn conn ->
           query = Plug.Conn.fetch_query_params(conn).query_params["spec_version"]
           header = conn |> Plug.Conn.get_req_header("x-xochi-spec") |> List.first()
 
@@ -65,11 +76,18 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
           assert form
           assert conn.request_path == "/api/capabilities"
           assert Plug.Conn.get_req_header(conn, "x-xochi-delegation") == []
-          send(self(), {:request, form})
+          send(test, {:request, form})
 
           document = if form == "default", do: @legacy, else: @expanded
-          worker_response(conn, document, cache_control)
-        end)
+
+          if cache_control == "private, no-store" do
+            worker_response(conn, document, cache_control)
+          else
+            producer_response(conn, document)
+          end
+        end
+
+      config = if transport == :plug, do: config(plug), else: CapabilitiesHTTP.start(plug)
 
       for order <- @h6["orders"] do
         Capabilities.reset()
@@ -106,7 +124,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     config =
       config(fn conn ->
         assert Plug.Conn.fetch_query_params(conn).query_params["spec_version"] == "0.15"
-        respond(conn, @legacy)
+        worker_response(conn, @legacy, "private, no-store")
       end)
 
     assert {:ok, caps} = Capabilities.fetch(config, @negotiated)
@@ -144,42 +162,75 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
   end
 
   test "a refresh failure replaces negotiated evidence and failure parking stays local" do
-    live = config(&respond(&1, @expanded))
+    test = self()
+    {:ok, status} = start_supervised({Agent, fn -> 200 end})
 
-    down =
-      config(fn conn ->
-        send(self(), :outage)
-        json(conn, %{}, 503)
+    live =
+      CapabilitiesHTTP.start(fn conn ->
+        if Agent.get(status, & &1) == 503 and Plug.Conn.get_req_header(conn, "x-xochi-spec") == [] do
+          send(test, :outage)
+          conn |> Plug.Conn.put_resp_header("cache-control", "max-age=0") |> json(%{}, 503)
+        else
+          producer_response(conn, @expanded)
+        end
       end)
 
     assert lookup(Capabilities.get(live, @negotiated), btc_query()) == :firm_executable
-    assert %{routes: [], chains: []} = Capabilities.get(down, @negotiated ++ [ttl_ms: 0])
+    Agent.update(status, fn _ -> 503 end)
+    assert %{routes: [], chains: []} = Capabilities.get(live, @negotiated ++ [ttl_ms: 0])
     assert %{routes: []} = Capabilities.get(live, @negotiated)
     assert_received :outage
     refute_received :outage
 
-    # A different endpoint and the header variant do not inherit query evidence or failures.
-    other = %{down | base_url: "https://api-stg.xochi.fi"}
+    other = CapabilitiesHTTP.start(fn conn -> json(conn, %{}, 503) end)
     assert %{routes: []} = Capabilities.get(other, @negotiated)
-    assert_received :outage
     assert lookup(Capabilities.get(live, options("header")), btc_query()) == :firm_executable
   end
 
   test "expired negotiation can downgrade without serving the previous expanded routes" do
-    assert %{routes: [_, _ | _]} = Capabilities.get(config(&respond(&1, @expanded)), @negotiated)
+    test = self()
+    {:ok, document} = start_supervised({Agent, fn -> @expanded end})
 
-    updated = Capabilities.get(config(&respond(&1, @legacy)), @negotiated ++ [ttl_ms: 0])
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        send(test, :fetch)
+        producer_response(conn, Agent.get(document, & &1))
+      end)
+
+    assert %{routes: [_, _ | _]} = Capabilities.get(config, @negotiated)
+    Agent.update(document, fn _ -> @legacy end)
+    updated = Capabilities.get(config, @negotiated ++ [ttl_ms: 0])
 
     assert updated.spec_version == "0.14.0"
     assert lookup(updated, btc_query()) == :unavailable
-
-    assert Capabilities.get(config(fn _ -> flunk("expected cached downgrade") end), @negotiated) ==
-             updated
+    assert Capabilities.get(config, @negotiated) == updated
+    assert_received :fetch
+    assert_received :fetch
+    refute_received :fetch
   end
 
   test "a private refresh succeeds when the cache owner exits before eviction" do
-    assert %{spec_version: "0.15.0"} =
-             Capabilities.get(config(&respond(&1, @expanded)), @negotiated)
+    test = self()
+    fetches = :counters.new(1, [])
+
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        :counters.add(fetches, 1, 1)
+
+        case :counters.get(fetches, 1) do
+          2 ->
+            send(test, {:refresh_started, self()})
+
+            receive do
+              :respond -> worker_response(conn, @legacy, "private, no-store")
+            end
+
+          _ ->
+            producer_response(conn, @expanded)
+        end
+      end)
+
+    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
 
     {owner, monitor} =
       spawn_monitor(fn ->
@@ -192,18 +243,8 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
       end)
 
     assert :ets.give_away(Capabilities, owner, :handoff)
-    test = self()
 
-    private =
-      config(fn conn ->
-        send(test, {:refresh_started, self()})
-
-        receive do
-          :respond -> worker_response(conn, @legacy, "private, no-store")
-        end
-      end)
-
-    task = Task.async(fn -> Capabilities.get(private, @negotiated ++ [ttl_ms: 0]) end)
+    task = Task.async(fn -> Capabilities.get(config, @negotiated ++ [ttl_ms: 0]) end)
     assert_receive {:refresh_started, adapter}, 2_000
     send(owner, :exit)
     assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}, 2_000
@@ -212,39 +253,190 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     send(adapter, :respond)
     assert %{spec_version: "0.14.0"} = Task.await(task)
 
-    public =
-      config(fn conn ->
-        send(test, :public_fetch)
-        respond(conn, @expanded)
-      end)
-
-    assert %{spec_version: "0.15.0"} = Capabilities.get(public, @negotiated)
-    assert %{spec_version: "0.15.0"} = Capabilities.get(public, @negotiated)
-    assert_received :public_fetch
-    refute_received :public_fetch
+    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
+    assert %{spec_version: "0.15.0"} = Capabilities.get(config, @negotiated)
+    assert :counters.get(fetches, 1) == 3
   end
 
-  test "credentialed and private results bypass shared caching" do
-    credentialed =
-      config(fn conn ->
-        assert Plug.Conn.get_req_header(conn, "x-api-key") == ["local-test"]
-        respond(conn, @expanded)
+  @tag :tmp_dir
+  test "effective discovery requests disable Req disk caching for every form", %{tmp_dir: dir} do
+    test = self()
+    defaults = Req.default_options()
+    Req.default_options(Keyword.merge(defaults, cache: true, cache_dir: dir))
+    on_exit(fn -> Req.default_options(defaults) end)
+
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        send(test, Plug.Conn.get_req_header(conn, "if-modified-since"))
+        worker_response(conn, @legacy, "private, no-store")
       end)
-      |> Map.update!(:req_options, &Keyword.put(&1, :headers, [{"x-api-key", "local-test"}]))
+      |> Map.put(:req_options, cache: true)
 
-    private =
-      config(fn conn ->
-        send(self(), :private)
+    for form <- @h6["forms"] do
+      opts = options(form["name"])
+      assert {:ok, %{spec_version: "0.14.0"}} = Capabilities.fetch(config, opts)
 
-        conn
-        |> Plug.Conn.put_resp_header("cache-control", "private, no-store")
-        |> json(wrap(@legacy))
+      assert %{spec_version: "0.14.0"} =
+               Capabilities.get(config, opts ++ [req_options: [cache: true]])
+
+      assert_received []
+      assert_received []
+      assert File.ls!(dir) == []
+    end
+  end
+
+  test "credentials and transport overrides cannot read, replace or park the anonymous entry" do
+    test = self()
+    {:ok, status} = start_supervised({Agent, fn -> 200 end})
+
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        credential =
+          Plug.Conn.get_req_header(conn, "authorization") ++
+            Plug.Conn.get_req_header(conn, "x-api-key")
+
+        code = Agent.get(status, & &1)
+        send(test, {:http, credential, code})
+
+        case {credential, code} do
+          {[], 200} ->
+            producer_response(conn, @legacy)
+
+          {[_], 200} ->
+            producer_response(conn, @expanded)
+
+          {_, 503} ->
+            conn |> Plug.Conn.put_resp_header("cache-control", "max-age=0") |> json(%{}, 503)
+        end
       end)
 
-    assert lookup(Capabilities.get(credentialed, @negotiated), btc_query()) == :firm_executable
-    for _ <- 1..2, do: assert(%{spec_version: "0.14.0"} = Capabilities.get(private, @negotiated))
-    assert_received :private
-    assert_received :private
+    Process.put(Adapter, fn req ->
+      send(test, :adapter)
+
+      {req,
+       Req.Response.new(
+         status: Agent.get(status, & &1),
+         headers: %{"cache-control" => ["public"]},
+         body: @expanded
+       )}
+    end)
+
+    adapter = [adapter: Adapter]
+
+    variants = [
+      {adapter, :adapter, "0.15.0"},
+      {[
+         plug: fn conn ->
+           send(test, :plug)
+           producer_response(conn, @expanded)
+         end
+       ], :plug, "0.15.0"},
+      {[auth: {:bearer, "test"}], {:http, ["Bearer test"], 200}, "0.15.0"},
+      {[headers: [{"x-api-key", "test"}]], {:http, ["test"], 200}, "0.15.0"},
+      {[connect_options: [timeout: 2_000]], {:http, [], 200}, "0.14.0"}
+    ]
+
+    for {req_options, event, version} <- variants do
+      Capabilities.reset()
+      opts = @negotiated ++ [req_options: req_options]
+      assert %{spec_version: ^version} = Capabilities.get(config, opts)
+      assert_received ^event
+      assert %{spec_version: "0.14.0"} = Capabilities.get(config, @negotiated)
+      assert_received {:http, [], 200}
+      assert %{spec_version: ^version} = Capabilities.get(config, opts)
+      assert_received ^event
+      assert %{spec_version: "0.14.0"} = Capabilities.get(config, @negotiated)
+      refute_received {:http, [], 200}
+    end
+
+    # Private transport failures do not inherit stale legacy legs or park anonymous reads.
+    assert %{spec_version: "0.14.0"} = Capabilities.get(config)
+    assert_received {:http, [], 200}
+    Agent.update(status, fn _ -> 503 end)
+    assert %{source: :fallback} = Capabilities.get(config, req_options: adapter)
+    assert_received :adapter
+    assert %{spec_version: "0.14.0"} = Capabilities.get(config)
+
+    # A parked anonymous failure also cannot suppress an alternate transport.
+    assert %{routes: []} = Capabilities.get(config, @negotiated ++ [ttl_ms: 0])
+    assert_received {:http, [], 503}
+    Agent.update(status, fn _ -> 200 end)
+
+    assert %{spec_version: "0.15.0"} =
+             Capabilities.get(config, @negotiated ++ [req_options: adapter])
+
+    assert_received :adapter
+    assert %{routes: []} = Capabilities.get(config, @negotiated)
+    refute_received {:http, _, _}
+  end
+
+  test "unkeyed Vary and responses without public policy cannot seed shared entries" do
+    test = self()
+
+    for {headers, response_name} <- [
+          {[{"cache-control", "public"}, {"vary", "X-Xochi-Spec, AcCePt"}], :vary_accept},
+          {[{"cache-control", "public"}, {"vary", "*"}], :vary_all},
+          {[{"cache-control", "max-age=300"}], :implicit}
+        ] do
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          accept = Plug.Conn.get_req_header(conn, "accept")
+          send(test, {response_name, accept})
+
+          conn =
+            Enum.reduce(headers, conn, fn {name, value}, acc ->
+              Plug.Conn.put_resp_header(acc, name, value)
+            end)
+
+          document = if accept == ["application/vnd.test+json"], do: @expanded, else: @legacy
+          json(conn, document)
+        end)
+
+      for {accept, version} <- [
+            {"application/json", "0.14.0"},
+            {"application/vnd.test+json", "0.15.0"},
+            {"application/json", "0.14.0"}
+          ] do
+        assert %{spec_version: ^version} =
+                 Capabilities.get(
+                   config,
+                   @negotiated ++ [req_options: [headers: [{"accept", accept}]]]
+                 )
+
+        assert_received {^response_name, [^accept]}
+      end
+    end
+  end
+
+  test "a refresh failure with unkeyed Vary discards stale legs and does not park" do
+    test = self()
+    {:ok, status} = start_supervised({Agent, fn -> 200 end})
+
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        code = Agent.get(status, & &1)
+        send(test, {:http, code})
+
+        case code do
+          200 ->
+            producer_response(conn, @legacy)
+
+          503 ->
+            conn
+            |> Plug.Conn.put_resp_header("cache-control", "max-age=0")
+            |> Plug.Conn.put_resp_header("vary", "Accept")
+            |> json(%{}, 503)
+        end
+      end)
+
+    assert %{spec_version: "0.14.0"} = Capabilities.get(config)
+    Agent.update(status, fn _ -> 503 end)
+    assert %{source: :fallback} = Capabilities.get(config, ttl_ms: 0)
+    Agent.update(status, fn _ -> 200 end)
+    assert %{spec_version: "0.14.0"} = Capabilities.get(config)
+    assert_received {:http, 200}
+    assert_received {:http, 503}
+    assert_received {:http, 200}
   end
 
   test "conflicting raw negotiation is refused before request" do
@@ -325,10 +517,12 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
   defp config(plug), do: %{base_url: "https://api.xochi.fi", req_options: [plug: plug]}
 
-  defp respond(conn, document) do
+  # Public direct producer policy observed in the item 315 H6 loopback report.
+  defp producer_response(conn, document) do
     conn
     |> Plug.Conn.put_resp_header("cache-control", "public, max-age=300")
-    |> json(wrap(document))
+    |> Plug.Conn.put_resp_header("vary", "authorization, x-api-key, X-Xochi-Spec")
+    |> json(document)
   end
 
   # Live envelope from Xochi Worker 533551b4 with demo unlock disabled.

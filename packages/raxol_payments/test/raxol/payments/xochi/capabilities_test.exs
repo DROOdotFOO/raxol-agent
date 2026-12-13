@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
   use ExUnit.Case, async: false
 
   alias Raxol.Payments.Assets
+  alias Raxol.Payments.Test.CapabilitiesHTTP
   alias Raxol.Payments.Xochi.Capabilities
 
   @usdc_base "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
@@ -243,13 +244,10 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
     end
 
     test "policy refusal bypasses cached success and leaves no shared outage" do
-      valid = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [plug: json_plug(%{"source" => "live", "capabilities" => @wire_evm})]
-      }
+      valid = CapabilitiesHTTP.start(json_plug(@wire_evm))
 
       blocked =
-        put_in(valid.req_options,
+        Map.put(valid, :req_options,
           adapter: fn _req -> flunk("policy refused request") end,
           plugins: [fn req -> Req.Request.put_header(req, "x-xochi-delegation", "!") end]
         )
@@ -273,38 +271,35 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
     end
 
     test "get caches within the TTL and degrades to fallback on a cold failure" do
-      counter = :counters.new(1, [])
+      test = self()
 
-      config = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [
-          plug: fn conn ->
-            :counters.add(counter, 1, 1)
-            json_plug(%{"source" => "live", "capabilities" => @wire_evm}).(conn)
-          end
-        ]
-      }
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          send(test, :fetch)
+          json_plug(@wire_evm).(conn)
+        end)
 
       assert %{source: :live} = Capabilities.get(config)
       assert %{source: :live} = Capabilities.get(config)
-      assert :counters.get(counter, 1) == 1
+      assert_received :fetch
+      refute_received :fetch
 
-      Capabilities.reset()
-      down = %{base_url: "https://api.xochi.fi", req_options: [plug: json_plug(%{}, 503)]}
+      down = CapabilitiesHTTP.start(json_plug(%{}, 503))
       assert %{source: :fallback} = caps = Capabilities.get(down)
       assert Capabilities.chain_ids(caps) == Assets.supported_chain_ids()
     end
 
     test "get serves the stale cached matrix when a refresh fails" do
-      live = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [plug: json_plug(%{"source" => "live", "capabilities" => @wire_evm})]
-      }
+      {:ok, status} = start_supervised({Agent, fn -> 200 end})
 
-      assert %{source: :live} = Capabilities.get(live, ttl_ms: 0)
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          json_plug(@wire_evm, Agent.get(status, & &1)).(conn)
+        end)
 
-      down = %{base_url: "https://api.xochi.fi", req_options: [plug: json_plug(%{}, 503)]}
-      assert %{source: :live} = caps = Capabilities.get(down, ttl_ms: 0)
+      assert %{source: :live} = Capabilities.get(config)
+      Agent.update(status, fn _ -> 503 end)
+      assert %{source: :live} = caps = Capabilities.get(config, ttl_ms: 0)
       assert Capabilities.chain_ids(caps) == [8453, 42_161]
     end
 
@@ -312,64 +307,27 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
       assert %{source: :fallback} = Capabilities.get(nil)
     end
 
-    # Only successes were cached, so an unreachable worker cost a fresh
-    # BLOCKING request on every call rather than one per window. Callers reach
-    # this from a LiveView mount/3, where that is a stall per render for as
-    # long as the outage lasts.
-    test "a failure is parked, so an outage costs one request per window" do
-      Capabilities.reset()
-      counter = :counters.new(1, [])
+    test "a failure is parked until its TTL expires and a success retires it" do
+      test = self()
+      {:ok, status} = start_supervised({Agent, fn -> 503 end})
 
-      down = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [
-          plug: fn conn ->
-            :counters.add(counter, 1, 1)
-            json_plug(%{}, 503).(conn)
-          end
-        ]
-      }
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          code = Agent.get(status, & &1)
+          send(test, {:fetch, code})
+          json_plug(@wire_evm, code).(conn)
+        end)
 
-      assert %{source: :fallback} = Capabilities.get(down)
-      assert %{source: :fallback} = Capabilities.get(down)
-      assert %{source: :fallback} = Capabilities.get(down)
+      assert %{source: :fallback} = Capabilities.get(config)
+      Agent.update(status, fn _ -> 200 end)
+      assert %{source: :fallback} = Capabilities.get(config)
+      assert_received {:fetch, 503}
+      refute_received {:fetch, _}
 
-      assert :counters.get(counter, 1) == 1,
-             "each call re-attempted an endpoint already known to be down"
-    end
-
-    test "the parked failure expires, so recovery is picked up" do
-      Capabilities.reset()
-      down = %{base_url: "https://api.xochi.fi", req_options: [plug: json_plug(%{}, 503)]}
-      assert %{source: :fallback} = Capabilities.get(down)
-
-      live = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [plug: json_plug(%{"source" => "live", "capabilities" => @wire_evm})]
-      }
-
-      # Still parked: the window has not run out.
-      assert %{source: :fallback} = Capabilities.get(live)
-
-      # Past it, the worker is tried again and answers.
-      assert %{source: :live} = Capabilities.get(live, failure_ttl_ms: 0)
-    end
-
-    test "a success retires the parked failure" do
-      Capabilities.reset()
-      down = %{base_url: "https://api.xochi.fi", req_options: [plug: json_plug(%{}, 503)]}
-      assert %{source: :fallback} = Capabilities.get(down)
-
-      live = %{
-        base_url: "https://api.xochi.fi",
-        req_options: [plug: json_plug(%{"source" => "live", "capabilities" => @wire_evm})]
-      }
-
-      assert %{source: :live} = Capabilities.get(live, failure_ttl_ms: 0)
-
-      # The next call is served from the fresh success, not held back by a
-      # failure window that has not elapsed.
-      assert %{source: :live} = Capabilities.get(live)
+      assert %{source: :live} = Capabilities.get(config, failure_ttl_ms: 0)
+      assert %{source: :live} = Capabilities.get(config)
+      assert_received {:fetch, 200}
+      refute_received {:fetch, _}
     end
   end
 end

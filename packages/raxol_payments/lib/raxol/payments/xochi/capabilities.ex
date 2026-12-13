@@ -42,6 +42,9 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
   @table __MODULE__
   @spec_header "x-xochi-spec"
+  @anonymous_headers ~w(accept accept-encoding user-agent x-xochi-spec)
+  @shared_vary ~w(authorization x-api-key x-xochi-spec)
+  @shared_options ~w(base_url cache cache_dir retry redirect receive_timeout request_timeout)a
   @default_ttl_ms 300_000
   # Deliberately far shorter than the success TTL: this parks an OUTAGE, and
   # parking one for five minutes would keep serving the degrade long after the
@@ -67,9 +70,11 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   """
   @spec fetch(map(), keyword()) :: {:ok, t()} | {:error, term()}
   def fetch(%{base_url: _} = config, opts \\ []) do
-    with {:ok, req, negotiation} <- prepare_fetch(config, opts),
-         {:ok, caps, _cacheable?} <- get_capabilities(req, negotiation) do
-      {:ok, caps}
+    with {:ok, req, negotiation, _key} <- prepare_fetch(config, opts) do
+      case get_capabilities(req, negotiation) do
+        {:ok, caps, _cacheable?} -> {:ok, caps}
+        {:error, reason, _shareable?} -> {:error, reason}
+      end
     end
   end
 
@@ -78,11 +83,12 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     alias Raxol.Payments.Xochi.Client
 
     with :ok <- Client.validate_route_mode(config, :read),
-         req <- build_fetch_request(config, opts),
+         {req, plugins} <- build_fetch_request(config, opts),
          {:ok, req, negotiation} <- negotiate(req, opts),
          {:ok, req} <- Client.prepare_initial(req, config.base_url, :read, true),
          :ok <- Mandate.validate_preflight_steps(req) do
-      {:ok, Mandate.omit_header(req), negotiation}
+      req = req |> Req.merge(cache: false) |> Mandate.omit_header()
+      {:ok, req, negotiation, if(plugins == [], do: cache_key(req, negotiation))}
     end
   rescue
     _exception -> {:error, :request_preparation_failed}
@@ -92,10 +98,13 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     req_options =
       Keyword.merge(Map.get(config, :req_options, []), Keyword.get(opts, :req_options, []))
 
-    [base_url: config.base_url, retry: false]
-    |> Keyword.merge(req_options)
-    |> Req.new()
-    |> Req.merge(url: "/api/capabilities")
+    options = Keyword.merge([base_url: config.base_url, retry: false], req_options)
+    plugins = Keyword.get(options, :plugins, Keyword.get(Req.default_options(), :plugins, []))
+
+    {options
+     |> Keyword.put(:plugins, plugins)
+     |> Req.new()
+     |> Req.merge(url: "/api/capabilities"), plugins}
   end
 
   defp negotiate(req, opts) do
@@ -112,13 +121,12 @@ defmodule Raxol.Payments.Xochi.Capabilities do
           {:ok,
            Req.merge(req,
              url: "/api/capabilities?spec_version=0.15",
-             cache: false,
              redirect: false
            ), :query}
 
         {"0.15", :header} ->
           req = Req.Request.put_header(req, @spec_header, "0.15")
-          {:ok, Req.merge(req, cache: false, redirect: false), :header}
+          {:ok, Req.merge(req, redirect: false), :header}
 
         _ ->
           {:error, :unsupported_capability_negotiation}
@@ -129,18 +137,20 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   end
 
   defp get_capabilities(req, negotiation) do
-    case Req.get(req) do
-      {:ok, %Req.Response{status: 200, body: body} = response} ->
+    case Req.run(req, method: :get) do
+      {request, %Req.Response{status: 200, body: body} = response} ->
+        shareable? = shareable_response?(request, response)
+
         case parse_body(body, negotiation != :default) do
-          {:ok, caps} -> {:ok, caps, cacheable_response?(response)}
-          :error -> {:error, :unparseable_capabilities}
+          {:ok, caps} -> {:ok, caps, shareable? and public_response?(response)}
+          :error -> {:error, :unparseable_capabilities, shareable?}
         end
 
-      {:ok, %Req.Response{status: status, body: body}} ->
-        {:error, {:http, status, body}}
+      {request, %Req.Response{status: status, body: body} = response} ->
+        {:error, {:http, status, body}, shareable_response?(request, response)}
 
-      {:error, reason} ->
-        {:error, reason}
+      {request, reason} ->
+        {:error, reason, direct_response?(request)}
     end
   end
 
@@ -251,8 +261,9 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   `:ttl_ms` (default #{@default_ttl_ms}), and
   `:failure_ttl_ms` (default #{@default_failure_ttl_ms}).
 
-  A refresh failure parks for the shorter failure TTL. The default form
-  can still serve stale legacy legs or the static registry during that
+  Shared entries require anonymous default transport and an explicitly public
+  success response. A shareable refresh failure parks for the shorter failure
+  TTL. The default form can serve stale legacy legs or the static registry during that
   window. Route eligibility expires with the successful response. A
   failed 0.15 request, including an explicit opt-in with no worker
   configured, yields an empty discovery matrix.
@@ -262,25 +273,21 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
   def get(%{base_url: _} = config, opts) do
     case prepare_fetch(config, opts) do
-      {:ok, req, negotiation} -> cached_or_fetch(req, negotiation, opts)
-      {:error, _} -> unavailable(Keyword.get(opts, :spec_version) == "0.15")
+      {:ok, req, negotiation, nil} ->
+        case get_capabilities(req, negotiation) do
+          {:ok, caps, _cacheable?} -> caps
+          {:error, _reason, _shareable?} -> unavailable(negotiation != :default)
+        end
+
+      {:ok, req, negotiation, key} ->
+        cached_or_refresh(key, req, negotiation, opts)
+
+      {:error, _} ->
+        unavailable(Keyword.get(opts, :spec_version) == "0.15")
     end
   end
 
   def get(_config, opts), do: unavailable(Keyword.get(opts, :spec_version) == "0.15")
-
-  defp cached_or_fetch(req, negotiation, opts) do
-    case cache_key(req, negotiation) do
-      nil ->
-        case get_capabilities(req, negotiation) do
-          {:ok, caps, _cacheable?} -> caps
-          {:error, _reason} -> unavailable(negotiation != :default)
-        end
-
-      key ->
-        cached_or_refresh(key, req, negotiation, opts)
-    end
-  end
 
   defp cached_or_refresh(key, req, negotiation, opts) do
     ttl = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
@@ -304,10 +311,14 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         evict(key)
         caps
 
-      {:error, %Raxol.Payments.Req.Mandate.Refusal{}} ->
+      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, _shareable?} ->
         unavailable(negotiation != :default)
 
-      {:error, _reason} ->
+      {:error, _reason, false} ->
+        evict(key)
+        unavailable(negotiation != :default)
+
+      {:error, _reason, true} ->
         caps = degrade(stale, negotiation)
         store(key, :failed, caps)
         caps
@@ -322,27 +333,43 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   defp unavailable(true),
     do: %{fallback() | chains: [], tokens: []}
 
-  defp cache_key(req, negotiation) do
-    extra_headers = Map.keys(req.headers) -- ~w(accept accept-encoding user-agent x-xochi-spec)
-
-    if extra_headers == [] and is_nil(req.url.userinfo) and
-         Enum.all?([:auth, :aws_sigv4], &is_nil(Req.Request.get_option(req, &1))) and
-         Req.Request.get_option(req, :params, []) == [] do
+  defp cache_key(%{adapter: Req.Finch, body: nil, into: nil} = req, negotiation) do
+    if Map.keys(req.headers) -- @anonymous_headers == [] and is_nil(req.url.userinfo) and
+         Map.keys(req.options) -- @shared_options == [] do
       {req.url, negotiation}
     end
   end
 
-  defp cacheable_response?(response) do
-    directives =
-      response
-      |> Req.Response.get_header("cache-control")
-      |> Enum.flat_map(&String.split(String.downcase(&1), ","))
-      |> Enum.map(&(&1 |> String.split("=", parts: 2) |> hd() |> String.trim()))
+  defp cache_key(_req, _negotiation), do: nil
 
-    vary = response |> Req.Response.get_header("vary") |> Enum.flat_map(&String.split(&1, ","))
+  defp shareable_response?(request, response) do
+    vary = response |> Req.Response.get_header("vary") |> header_tokens()
 
-    Enum.all?(directives, &(&1 not in ~w(private no-cache no-store))) and
-      Enum.all?(vary, &(String.trim(&1) != "*"))
+    # Credential headers are always absent for shared requests. The negotiation
+    # form covers X-Xochi-Spec, including its absence.
+    direct_response?(request) and Enum.all?(vary, &(&1 in @shared_vary)) and
+      Req.Response.get_header(response, "set-cookie") == [] and
+      Enum.all?(cache_directives(response), &(&1 not in ~w(private no-cache no-store)))
+  end
+
+  defp direct_response?(request),
+    do: Req.Request.get_private(request, :req_redirect_count, 0) == 0
+
+  defp public_response?(response) do
+    "public" in header_tokens(Req.Response.get_header(response, "cache-control"))
+  end
+
+  defp cache_directives(response) do
+    response
+    |> Req.Response.get_header("cache-control")
+    |> header_tokens()
+    |> Enum.map(&(&1 |> String.split("=", parts: 2) |> hd() |> String.trim()))
+  end
+
+  defp header_tokens(values) do
+    values
+    |> Enum.flat_map(&String.split(String.downcase(&1), ","))
+    |> Enum.map(&String.trim/1)
   end
 
   @doc "Drop all cached variants and parked failures (tests / operator refresh)."
