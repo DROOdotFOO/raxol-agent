@@ -316,6 +316,164 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     end
   end
 
+  for start <- [:warm, :cold], outcome <- [:private, :restricted_error] do
+    @tag start: start, outcome: outcome
+    test "a late #{outcome} refresh leaves newer public evidence cached from a #{start} start",
+         %{start: start, outcome: outcome} do
+      test = self()
+      fetches = :counters.new(1, [])
+      seed_count = if start == :warm, do: 1, else: 0
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          case :counters.get(fetches, 1) - seed_count do
+            1 ->
+              send(test, {:restricted_started, self()})
+
+              receive do
+                :respond -> refresh_response(conn, outcome)
+              end
+
+            2 ->
+              producer_response(conn, @expanded)
+
+            _ ->
+              producer_response(conn, @legacy)
+          end
+        end)
+
+      if start == :warm do
+        assert %{spec_version: "0.14.0"} = Capabilities.get(config, @negotiated)
+      end
+
+      opts = @negotiated ++ [ttl_ms: 0]
+      restricted = Task.async(fn -> Capabilities.get(config, opts) end)
+      assert_receive {:restricted_started, adapter}, 2_000
+
+      public = Capabilities.get(config, opts)
+      assert lookup(public, btc_query()) == :firm_executable
+
+      send(adapter, :respond)
+      result = Task.await(restricted)
+
+      case outcome do
+        :private -> assert %{source: :live, spec_version: "0.14.0"} = result
+        :restricted_error -> assert %{source: :fallback, chains: [], tokens: []} = result
+      end
+
+      assert lookup(result, btc_query()) == :unavailable
+      next = Capabilities.get(config, @negotiated)
+      assert next == public
+      assert lookup(next, btc_query()) == :firm_executable
+      assert :counters.get(fetches, 1) == seed_count + 2
+    end
+  end
+
+  test "a restricted refresh evicts a failure parked under the same revision" do
+    test = self()
+    fetches = :counters.new(1, [])
+
+    config =
+      CapabilitiesHTTP.start(fn conn ->
+        :counters.add(fetches, 1, 1)
+
+        case :counters.get(fetches, 1) do
+          2 ->
+            send(test, {:restricted_started, self()})
+
+            receive do
+              :respond -> refresh_response(conn, :restricted_error)
+            end
+
+          3 ->
+            refresh_response(conn, :outage)
+
+          _ ->
+            producer_response(conn, @legacy)
+        end
+      end)
+
+    live = Capabilities.get(config)
+    restricted = Task.async(fn -> Capabilities.get(config, ttl_ms: 0) end)
+    assert_receive {:restricted_started, adapter}, 2_000
+
+    parked = Capabilities.get(config, ttl_ms: 0)
+    assert parked == %{live | routes: []}
+    assert Capabilities.get(config) == parked
+
+    send(adapter, :respond)
+    assert_static_fallback(Task.await(restricted))
+    assert Capabilities.get(config) == live
+    assert :counters.get(fetches, 1) == 4
+  end
+
+  for mode <- [:terminal, :public_retry, :restricted_retry] do
+    @tag capture_log: true, mode: mode
+    test "Finch pool unavailability during #{mode} preserves the response policy", %{mode: mode} do
+      test = self()
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          if mode == :restricted_retry and :counters.get(fetches, 1) == 2 do
+            refresh_response(conn, :restricted_error)
+          else
+            producer_response(conn, @legacy)
+          end
+        end)
+
+      live = Capabilities.get(config)
+      assert live.routes != []
+      pool = Finch.Pool.new(config.base_url)
+      {supervisor, _, _, 1, _} = Finch.Pool.Manager.get_pool_supervisor(Req.Finch, pool)
+      [{shard, _, :worker, _}] = Supervisor.which_children(supervisor)
+
+      # Leave the per-origin supervisor in place with no registered shards,
+      # forcing Finch itself to return the error before dispatch.
+      if mode != :restricted_retry, do: :ok = Supervisor.terminate_child(supervisor, shard)
+
+      retry = fn
+        _, %Req.Response{status: 503} when mode == :restricted_retry ->
+          :ok = Supervisor.terminate_child(supervisor, shard)
+          {:delay, 0}
+
+        _, %Req.HTTPError{protocol: :http2, reason: :pool_not_available} ->
+          send(test, :pool_not_available)
+          {:ok, _} = Supervisor.restart_child(supervisor, shard)
+          if mode == :terminal, do: false, else: {:delay, 0}
+
+        _, %Req.Response{status: 200} ->
+          false
+      end
+
+      result = Capabilities.get(config, ttl_ms: 0, req_options: [retry: retry])
+      assert_received :pool_not_available
+      refute_received :pool_not_available
+
+      case mode do
+        :terminal ->
+          assert result == %{live | routes: []}
+          assert Capabilities.get(config) == result
+          assert :counters.get(fetches, 1) == 1
+
+        :public_retry ->
+          assert result == live
+          assert Capabilities.get(config) == result
+          assert :counters.get(fetches, 1) == 2
+
+        :restricted_retry ->
+          assert result == live
+          assert :counters.get(fetches, 1) == 3
+          assert Capabilities.get(config) == live
+          assert :counters.get(fetches, 1) == 4
+      end
+    end
+  end
+
   for {policy, headers} <- [
         private: [{"cache-control", "public, private"}],
         no_store: [{"cache-control", "public, no-store"}],
@@ -392,6 +550,55 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
       assert Capabilities.get(config) == initial
       assert Capabilities.get(config) == initial
+      assert :counters.get(fetches, 1) == 4
+    end
+  end
+
+  for failure <- [:partial_body, :corrupt_gzip] do
+    @tag capture_log: true, failure: failure
+    test "a restricted #{failure} response refuses discovery and allows immediate recovery",
+         %{failure: failure} do
+      fetches = :counters.new(1, [])
+
+      config =
+        CapabilitiesHTTP.start(fn conn ->
+          :counters.add(fetches, 1, 1)
+
+          if :counters.get(fetches, 1) in [2, 3] do
+            conn =
+              conn
+              |> Plug.Conn.put_resp_header("cache-control", "no-store")
+              |> Plug.Conn.put_resp_content_type("application/json")
+
+            case failure do
+              :partial_body ->
+                {:ok, conn} = conn |> Plug.Conn.send_chunked(200) |> Plug.Conn.chunk("{")
+                close_connection(conn)
+
+              :corrupt_gzip ->
+                conn
+                |> Plug.Conn.put_resp_header("content-encoding", "gzip")
+                |> Plug.Conn.send_resp(200, <<31, 139, 8, 0>>)
+            end
+          else
+            producer_response(conn, @legacy)
+          end
+        end)
+
+      live = Capabilities.get(config)
+
+      case failure do
+        :partial_body ->
+          assert {:error, %Req.TransportError{reason: :closed}} = Capabilities.fetch(config)
+
+        :corrupt_gzip ->
+          assert {:error, %Req.DecompressError{format: :gzip}} =
+                   Capabilities.fetch(config, req_options: [compressed: true])
+      end
+
+      assert_static_fallback(Capabilities.get(config, ttl_ms: 0))
+      assert Capabilities.get(config) == live
+      assert Capabilities.get(config) == live
       assert :counters.get(fetches, 1) == 4
     end
   end
@@ -654,6 +861,9 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
   defp refresh_response(conn, :outage),
     do: conn |> Plug.Conn.put_resp_header("cache-control", "max-age=0") |> json(%{}, 503)
+
+  defp refresh_response(conn, :restricted_error),
+    do: conn |> Plug.Conn.put_resp_header("cache-control", "no-store") |> json(%{}, 503)
 
   defp assert_static_fallback(caps) do
     assert caps == Capabilities.fallback()

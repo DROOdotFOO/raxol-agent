@@ -367,6 +367,11 @@ defmodule Raxol.Payments.Xochi.Capabilities do
       else: {restrict_unless(request, false), error}
   end
 
+  # Finch reports this before dispatch. Preserve any restriction a prior
+  # attempt already put on the request.
+  defp observe_error({_, %Req.HTTPError{protocol: :http2, reason: :pool_not_available}} = result),
+    do: result
+
   defp observe_error({request, %Req.HTTPError{} = error}),
     do: {restrict_unless(request, false), error}
 
@@ -608,8 +613,10 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     end
   end
 
-  defp evict({table, key, _revision}) do
-    :ets.delete(table, key)
+  defp evict({table, key, revision}) do
+    :ets.select_delete(table, [
+      {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}], [true]}
+    ])
   rescue
     ArgumentError -> :ok
   end
