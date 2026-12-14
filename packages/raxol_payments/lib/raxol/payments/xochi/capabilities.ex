@@ -31,13 +31,48 @@ defmodule Raxol.Payments.Xochi.Capabilities do
           addresses: %{optional(pos_integer()) => String.t()}
         }
 
+  @typedoc "The origin of a discovered route."
+  @type route_origin :: %{
+          chain_id: pos_integer() | nil,
+          asset_id: String.t() | nil,
+          token: String.t()
+        }
+
+  @typedoc "A route advertised by a live Xochi capabilities document."
+  @type route :: %{
+          index: non_neg_integer(),
+          origin: route_origin(),
+          destination: route_destination(),
+          privacy_modes: [String.t()],
+          settlement: String.t() | nil,
+          quote: String.t(),
+          execute: boolean(),
+          basis: :explicit | :legacy_implied
+        }
+
+  @typedoc "The destination of a discovered route. Chainless destinations have a nil chain ID."
+  @type route_destination :: %{
+          chain_id: pos_integer() | nil,
+          asset_id: String.t() | nil,
+          token: String.t(),
+          kind: String.t()
+        }
+
+  @typedoc "The discovery verdict for the requested endpoints and privacy mode."
+  @type route_outcome ::
+          :firm_executable
+          | :firm_not_executable
+          | :preview_only
+          | :listed_unquotable
+          | :unavailable
+
   @type t :: %{
           source: :live | :fallback,
           chains: [chain()],
           tokens: [token()],
           deposit_attestation_version: String.t() | nil,
           spec_version: String.t() | nil,
-          routes: [Routes.t()]
+          routes: [route()]
         }
 
   @table __MODULE__
@@ -217,7 +252,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
           {pos_integer(), String.t()},
           {String.t(), pos_integer() | nil, String.t()},
           String.t()
-        ) :: Routes.outcome()
+        ) :: route_outcome()
   def route_eligibility(
         %{source: :live, spec_version: version, routes: routes},
         origin,

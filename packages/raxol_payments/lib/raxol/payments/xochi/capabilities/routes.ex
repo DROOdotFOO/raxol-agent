@@ -1,6 +1,8 @@
 defmodule Raxol.Payments.Xochi.Capabilities.Routes do
   @moduledoc false
 
+  alias Raxol.Payments.Xochi.Capabilities
+
   @legacy_path Path.expand("../../../../../priv/xochi/legacy_routes.json", __DIR__)
   @external_resource @legacy_path
   @legacy @legacy_path |> File.read!() |> Jason.decode!()
@@ -14,29 +16,7 @@ defmodule Raxol.Payments.Xochi.Capabilities.Routes do
   @evm_asset ~r/\A0x[0-9a-fA-F]{40}\z/
   @evm_native "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 
-  @type endpoint :: %{
-          chain_id: pos_integer() | nil,
-          asset_id: String.t() | nil,
-          token: String.t()
-        }
-  @type t :: %{
-          index: non_neg_integer(),
-          origin: endpoint(),
-          destination: required_destination(),
-          privacy_modes: [String.t()],
-          settlement: String.t() | nil,
-          quote: String.t(),
-          execute: boolean(),
-          basis: :explicit | :legacy_implied
-        }
-  @type required_destination :: %{
-          chain_id: pos_integer() | nil,
-          asset_id: String.t() | nil,
-          token: String.t(),
-          kind: String.t()
-        }
-
-  @spec parse(map(), boolean()) :: [t()]
+  @spec parse(map(), boolean()) :: [Capabilities.route()]
   def parse(%{"spec_version" => "0.15.0", "routes" => rows} = doc, true)
       when is_list(rows) do
     keyed = parse_rows(rows, &explicit/2)
@@ -50,14 +30,8 @@ defmodule Raxol.Payments.Xochi.Capabilities.Routes do
 
   def parse(_doc, _negotiated?), do: []
 
-  @type outcome ::
-          :firm_executable
-          | :firm_not_executable
-          | :preview_only
-          | :listed_unquotable
-          | :unavailable
-
-  @spec lookup([t()], tuple(), tuple(), String.t()) :: outcome()
+  @spec lookup([Capabilities.route()], tuple(), tuple(), String.t()) ::
+          Capabilities.route_outcome()
   def lookup(routes, {origin_chain, from_asset}, {kind, dest_chain, to_asset}, mode)
       when is_binary(from_asset) and is_binary(to_asset) do
     matches =
