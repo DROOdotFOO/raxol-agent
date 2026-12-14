@@ -1,46 +1,20 @@
 defmodule Raxol.Payments.Xochi.Capabilities do
   @moduledoc """
-  Client for the solver capability matrix -- the single source of truth for
-  which chains, tokens, and pull methods the Xochi/Riddler stack can settle
-  right now.
+  Discovery client for the first-party Xochi Worker at `GET /api/capabilities`.
+  It accepts bare solver documents and the Worker's `{source, capabilities}`
+  envelope, including its `live`, `stale`, and `fallback` sources.
 
-  The Xochi worker proxies Riddler's `GET /xochi/capabilities` at
-  `GET /api/capabilities`, wrapping the solver's wire payload verbatim in
-  `%{"source" => "live" | "fallback", "capabilities" => matrix}`. This module
-  fetches that route (never `riddler.axol.io` directly -- the worker is the
-  sole agent surface), parses the matrix tolerantly, and exposes the corridor
-  predicates ACP offerings route through instead of the hardcoded
-  `Raxol.Payments.Assets` tables. New solver chains (Tron, Solana) then light
-  up for the agent with zero raxol redeploy.
-
-  ## Wire tolerance
-
-  - A chain may carry only `chain_id` + `chain_name`; absent `vm_type`
-    defaults to `:evm`. A *present* but
-    unrecognised `vm_type` drops the chain: its address rules are unknown, so
-    it is not treated as EVM.
-  - Unknown keys are dropped; individually malformed chain/token entries are
-    skipped; a structurally unusable body parses to `:error` and callers fall
-    back to `fallback/0`.
-  - Both the worker-wrapped shape and a bare matrix are accepted.
-
-  ## Degrade policy
-
-  `fallback/0` is derived from `Raxol.Payments.Assets` (a static mirror of
-  Riddler's token registry), so an unreachable capabilities endpoint
-  degrades to the static registry rather than rejecting jobs the solver can
-  fill.
-
-  ## Caching
-
-  `get/1` is an ETS-backed read-through with a TTL (default 300s), following
-  the `Raxol.Payments.Checkpoint.ETS` lazy-table pattern. Pure `fetch/1` /
-  `parse/1` stay side-effect-free for tests and callers that manage their own
-  lifetime.
+  Existing callers use the chain and token lists for legacy leg checks.
+  The leg view still defaults absent VM types to EVM, omits unsupported VM
+  families, and retains the static Assets fallback. Exact route discovery
+  uses the versioned document's own endpoints and route rows, including
+  endpoints whose VM the legacy leg view cannot validate. Only live
+  documents can supply route eligibility.
   """
 
   alias Raxol.Payments.{Assets, EIP712}
   alias Raxol.Payments.Tron.Address
+  alias Raxol.Payments.Xochi.Capabilities.Routes
 
   @type vm_type :: :evm | :tvm | :svm
   @type role :: :origin | :destination
@@ -57,14 +31,56 @@ defmodule Raxol.Payments.Xochi.Capabilities do
           addresses: %{optional(pos_integer()) => String.t()}
         }
 
+  @typedoc "The origin of a discovered route."
+  @type route_origin :: %{
+          chain_id: pos_integer() | nil,
+          asset_id: String.t() | nil,
+          token: String.t()
+        }
+
+  @typedoc "A route advertised by a live Xochi capabilities document."
+  @type route :: %{
+          index: non_neg_integer(),
+          origin: route_origin(),
+          destination: route_destination(),
+          privacy_modes: [String.t()],
+          settlement: String.t() | nil,
+          quote: String.t(),
+          execute: boolean(),
+          basis: :explicit | :legacy_implied
+        }
+
+  @typedoc "The destination of a discovered route. Chainless destinations have a nil chain ID."
+  @type route_destination :: %{
+          chain_id: pos_integer() | nil,
+          asset_id: String.t() | nil,
+          token: String.t(),
+          kind: String.t()
+        }
+
+  @typedoc "The discovery verdict for the requested endpoints and privacy mode."
+  @type route_outcome ::
+          :firm_executable
+          | :firm_not_executable
+          | :preview_only
+          | :listed_unquotable
+          | :unavailable
+
   @type t :: %{
           source: :live | :fallback,
           chains: [chain()],
           tokens: [token()],
-          deposit_attestation_version: String.t() | nil
+          deposit_attestation_version: String.t() | nil,
+          spec_version: String.t() | nil,
+          routes: [route()]
         }
 
   @table __MODULE__
+  @restricted :capabilities_restricted
+  @spec_header "x-xochi-spec"
+  @anonymous_headers ~w(accept accept-encoding user-agent x-xochi-spec)
+  @shared_vary ~w(authorization x-api-key x-xochi-spec)
+  @shared_options ~w(base_url cache cache_dir retry redirect receive_timeout request_timeout)a
   @default_ttl_ms 300_000
   # Deliberately far shorter than the success TTL: this parks an OUTAGE, and
   # parking one for five minutes would keep serving the degrade long after the
@@ -78,18 +94,24 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   @solana_base58_re ~r/\A[1-9A-HJ-NP-Za-km-z]{32,44}\z/
 
   @doc """
-  Fetch and parse the capability matrix from the Xochi worker.
+  Fetch capabilities from the first-party worker at `/api/capabilities`.
 
-  `config` needs `:base_url` (e.g. `%{base_url: "https://api.xochi.fi"}`);
-  optional `:req_options` merge into the request (e.g. `plug:` for
-  `Req.Test`). Auth is not required -- the route is public.
+  Pass `spec_version: "0.15"` to opt in to expanded route discovery. The
+  query parameter is used by default. Server callers can use
+  `negotiation: :header` with that opt-in. The response body's version
+  governs route eligibility even when the worker serves 0.14.
 
-  Returns `{:ok, t()}` or `{:error, reason}`; callers wanting the degrade
-  behavior use `get/1` or `fallback/0` instead of handling the error.
+  `config` requires `:base_url`. It accepts `:req_options` for Req options
+  such as local test adapters. Discovery does not require credentials.
   """
   @spec fetch(map(), keyword()) :: {:ok, t()} | {:error, term()}
   def fetch(%{base_url: _} = config, opts \\ []) do
-    with {:ok, req} <- prepare_fetch(config, opts), do: get_capabilities(req)
+    with {:ok, req, negotiation, _key} <- prepare_fetch(config, opts) do
+      case get_capabilities(req, negotiation) do
+        {:ok, caps, _cacheable?} -> {:ok, caps}
+        {:error, reason, _shareable?} -> {:error, reason}
+      end
+    end
   end
 
   defp prepare_fetch(config, opts) do
@@ -97,10 +119,12 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     alias Raxol.Payments.Xochi.Client
 
     with :ok <- Client.validate_route_mode(config, :read),
-         req <- build_fetch_request(config, opts),
+         {req, plugins} <- build_fetch_request(config, opts),
+         {:ok, req, negotiation} <- negotiate(req, opts),
          {:ok, req} <- Client.prepare_initial(req, config.base_url, :read, true),
          :ok <- Mandate.validate_preflight_steps(req) do
-      {:ok, Mandate.omit_header(req)}
+      req = req |> Req.merge(cache: false) |> Mandate.omit_header()
+      {:ok, req, negotiation, if(plugins == [], do: cache_key(req, negotiation))}
     end
   rescue
     _exception -> {:error, :request_preparation_failed}
@@ -110,59 +134,136 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     req_options =
       Keyword.merge(Map.get(config, :req_options, []), Keyword.get(opts, :req_options, []))
 
-    [base_url: config.base_url, retry: false]
-    |> Keyword.merge(req_options)
-    |> Req.new()
-    |> Req.merge(url: "/api/capabilities")
+    options = Keyword.merge([base_url: config.base_url, retry: false], req_options)
+    plugins = Keyword.get(options, :plugins, Keyword.get(Req.default_options(), :plugins, []))
+
+    {options
+     |> Keyword.put(:plugins, plugins)
+     |> Req.new()
+     |> Req.merge(url: "/api/capabilities"), plugins}
   end
 
-  defp get_capabilities(req) do
-    case Req.get(req) do
-      {:ok, %Req.Response{status: 200, body: body}} ->
-        case parse(body) do
-          {:ok, caps} -> {:ok, caps}
-          :error -> {:error, :unparseable_capabilities}
+  defp negotiate(req, opts) do
+    # Reserve the negotiation inputs so the request and its cache variant agree.
+    params = Req.Request.get_option(req, :params, [])
+
+    if Req.Request.get_header(req, @spec_header) == [] and
+         Enum.all?(params, fn {key, _} -> to_string(key) != "spec_version" end) do
+      case {Keyword.get(opts, :spec_version, "0.14"), Keyword.get(opts, :negotiation, :query)} do
+        {"0.14", :query} ->
+          {:ok, req, :default}
+
+        {"0.15", :query} ->
+          {:ok,
+           Req.merge(req,
+             url: "/api/capabilities?spec_version=0.15",
+             redirect: false
+           ), :query}
+
+        {"0.15", :header} ->
+          req = Req.Request.put_header(req, @spec_header, "0.15")
+          {:ok, Req.merge(req, redirect: false), :header}
+
+        _ ->
+          {:error, :unsupported_capability_negotiation}
+      end
+    else
+      {:error, :conflicting_capability_negotiation}
+    end
+  end
+
+  defp get_capabilities(req, negotiation) do
+    case Req.run(req, method: :get) do
+      {request, %Req.Response{status: 200, body: body} = response} ->
+        shareable? = shareable_response?(request, response)
+
+        case parse_body(body, negotiation != :default) do
+          {:ok, caps} -> {:ok, caps, shareable? and public_response?(response)}
+          :error -> {:error, :unparseable_capabilities, shareable?}
         end
 
-      {:ok, %Req.Response{status: status, body: body}} ->
-        {:error, {:http, status, body}}
+      {request, %Req.Response{status: status, body: body} = response} ->
+        {:error, {:http, status, body}, shareable_response?(request, response)}
 
-      {:error, reason} ->
-        {:error, reason}
+      {request, reason} ->
+        {:error, reason, unrestricted?(request)}
     end
   end
 
   @doc """
-  Parse a capability payload -- the worker's wrapped shape or a bare matrix.
-
-  Returns `{:ok, t()}` or `:error` when the body is structurally unusable
-  (callers fall back). Individually malformed entries are dropped, not fatal.
+  Parse a first-party envelope or a bare capability document offline.
+  Pass `spec_version: "0.15"` to read expanded routes. Only live documents
+  with a recognized body version can advertise route eligibility.
   """
-  @spec parse(term()) :: {:ok, t()} | :error
-  def parse(%{"source" => source, "capabilities" => matrix}) when is_map(matrix) do
-    with {:ok, caps} <- parse(matrix) do
-      {:ok, %{caps | source: if(source == "live", do: :live, else: :fallback)}}
-    end
+  @spec parse(term(), keyword()) :: {:ok, t()} | :error
+  def parse(body, opts \\ []), do: parse_body(body, Keyword.get(opts, :spec_version) == "0.15")
+
+  defp parse_body(%{"source" => source, "capabilities" => matrix}, negotiated?) do
+    parse_matrix(matrix, if(source == "live", do: :live, else: :fallback), negotiated?)
   end
 
-  def parse(%{"chains" => chains, "tokens" => tokens} = matrix)
-      when is_list(chains) and is_list(tokens) do
-    case Enum.flat_map(chains, &parse_chain/1) do
-      [] ->
+  defp parse_body(%{} = matrix, negotiated?)
+       when not is_map_key(matrix, "source") and not is_map_key(matrix, "capabilities"),
+       do: parse_matrix(matrix, :live, negotiated?)
+
+  defp parse_body(_body, _negotiated?), do: :error
+
+  defp parse_matrix(
+         %{"chains" => chains, "tokens" => tokens} = matrix,
+         source,
+         negotiated?
+       )
+       when is_list(chains) and is_list(tokens) do
+    parsed_chains = Enum.flat_map(chains, &parse_chain/1)
+    version = parse_version(matrix["spec_version"])
+
+    cond do
+      version == "0.15.0" and not negotiated? ->
         :error
 
-      parsed_chains ->
+      parsed_chains == [] and not negotiated? ->
+        :error
+
+      true ->
         {:ok,
          %{
-           source: :live,
+           source: source,
            chains: parsed_chains,
            tokens: Enum.flat_map(tokens, &parse_token/1),
+           spec_version: version,
+           routes: if(source == :live, do: Routes.parse(matrix, negotiated?), else: []),
            deposit_attestation_version: parse_version(matrix["deposit_attestation_version"])
          }}
     end
   end
 
-  def parse(_), do: :error
+  defp parse_matrix(_body, _source, _negotiated?), do: :error
+
+  @doc """
+  Read discovery eligibility for the exact origin `{chain_id, asset_id}`,
+  destination `{kind, chain_id, asset_id}`, and privacy mode. Use `nil` for
+  the chain id of a chainless destination.
+
+  A firm executable advertisement still requires a verified firm quote and
+  an enabled transport. This function performs no quote or execute request.
+  """
+  @spec route_eligibility(
+          t(),
+          {pos_integer(), String.t()},
+          {String.t(), pos_integer() | nil, String.t()},
+          String.t()
+        ) :: route_outcome()
+  def route_eligibility(
+        %{source: :live, spec_version: version, routes: routes},
+        origin,
+        destination,
+        mode
+      )
+      when version in ["0.14.0", "0.15.0"] and is_list(routes) do
+    Routes.lookup(routes, origin, destination, mode)
+  end
+
+  def route_eligibility(_caps, _origin, _destination, _mode), do: :unavailable
 
   @doc """
   Static fallback derived from `Raxol.Payments.Assets` -- the six EVM chains
@@ -184,88 +285,176 @@ defmodule Raxol.Payments.Xochi.Capabilities do
       # No live matrix means no advertised attestation version, so a deposit
       # route is refused rather than verified against a field set the solver
       # never confirmed.
-      deposit_attestation_version: nil
+      deposit_attestation_version: nil,
+      spec_version: nil,
+      routes: []
     }
   end
 
   @doc """
-  Cached capabilities: serve the ETS-cached matrix while fresh, refresh from
-  the worker when stale, and degrade to the previous cached value -- or
-  `fallback/0` when nothing was ever fetched -- on any failure.
-
-  `config` as in `fetch/1`; `nil` config skips the network entirely and
-  returns `fallback/0`, so callers without a configured worker keep the
-  static behavior. Options: `:ttl_ms` (default #{@default_ttl_ms}) and
+  Read through the ETS cache for the endpoint and negotiation form.
+  Options include `:spec_version` and `:negotiation` as in `fetch/2`,
+  `:ttl_ms` (default #{@default_ttl_ms}), and
   `:failure_ttl_ms` (default #{@default_failure_ttl_ms}).
 
-  ## Failures are cached too
-
-  A failure parks for `:failure_ttl_ms` (shorter than the success TTL, so a
-  recovered worker is picked up promptly), and calls inside that window serve
-  the stale value or `fallback/0` without a blocking request; callers reach
-  this from a LiveView `mount/3`.
-
-  This bounds an outage to one stall per failure window. It is not a stampede
-  guard: concurrent callers arriving on a cold cache still each fetch, since
-  serialising them needs a process and this is deliberately a bare read-through.
+  Shared entries require anonymous default transport and an explicitly public
+  success response. A shareable refresh failure parks for the shorter failure
+  TTL. The default form can serve stale legacy legs or the static registry during that
+  window. Route eligibility expires with the successful response. A
+  failed 0.15 request, including an explicit opt-in with no worker
+  configured, yields an empty discovery matrix.
   """
   @spec get(map() | nil, keyword()) :: t()
   def get(config, opts \\ [])
 
-  def get(nil, _opts), do: fallback()
-
   def get(%{base_url: _} = config, opts) do
     case prepare_fetch(config, opts) do
-      {:ok, req} -> cached_or_fetch(req, opts)
-      {:error, _} -> fallback()
+      {:ok, req, negotiation, nil} ->
+        case get_capabilities(req, negotiation) do
+          {:ok, caps, _cacheable?} -> caps
+          {:error, _reason, _shareable?} -> unavailable(negotiation != :default)
+        end
+
+      {:ok, req, negotiation, key} ->
+        cached_or_refresh(key, req, negotiation, opts)
+
+      {:error, _} ->
+        unavailable(Keyword.get(opts, :spec_version) == "0.15")
     end
   end
 
-  def get(_config, _opts), do: fallback()
+  def get(_config, opts), do: unavailable(Keyword.get(opts, :spec_version) == "0.15")
 
-  defp cached_or_fetch(req, opts) do
+  defp cached_or_refresh(key, req, negotiation, opts) do
     ttl = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
     failure_ttl = Keyword.get(opts, :failure_ttl_ms, @default_failure_ttl_ms)
     now = System.monotonic_time(:millisecond)
 
-    case lookup() do
-      {:ok, caps, fetched_at} when now - fetched_at < ttl ->
+    {table, revision, entry} = lookup(key)
+
+    case entry do
+      {:ok, caps, fetched_at} when now - fetched_at < ttl -> caps
+      {:failed, caps, failed_at} when now - failed_at < failure_ttl -> caps
+      stale -> refresh(req, negotiation, {table, key, revision}, stale)
+    end
+  end
+
+  defp refresh(req, negotiation, snapshot, stale) do
+    req =
+      req
+      |> Req.Request.prepend_response_steps(capabilities_policy: &observe_response/1)
+      |> Req.Request.prepend_error_steps(capabilities_policy: &observe_error/1)
+
+    case get_capabilities(req, negotiation) do
+      {:ok, caps, true} ->
+        store(snapshot, :ok, caps)
         caps
 
-      stale ->
-        refresh_or_degrade(req, stale, now, failure_ttl)
+      {:ok, caps, false} ->
+        evict(snapshot)
+        caps
+
+      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, true} ->
+        if stale == :miss, do: discard_miss(snapshot)
+        unavailable(negotiation != :default)
+
+      {:error, _reason, false} ->
+        evict(snapshot)
+        unavailable(negotiation != :default)
+
+      {:error, _reason, true} ->
+        caps = degrade(stale, negotiation)
+
+        if store(snapshot, :failed, caps),
+          do: caps,
+          else: unavailable(negotiation != :default)
     end
   end
 
-  defp refresh_or_degrade(req, stale, now, failure_ttl) do
-    if recently_failed?(now, failure_ttl) do
-      degrade(stale)
-    else
-      case get_capabilities(req) do
-        {:ok, caps} ->
-          store(caps, now)
-          caps
+  defp degrade({_state, caps, _at}, :default), do: %{caps | routes: []}
+  defp degrade(_stale, negotiation), do: unavailable(negotiation != :default)
 
-        {:error, %Raxol.Payments.Req.Mandate.Refusal{}} ->
-          fallback()
+  defp unavailable(false), do: fallback()
 
-        {:error, _reason} ->
-          store_failure(now)
-          degrade(stale)
-      end
+  defp unavailable(true),
+    do: %{fallback() | chains: [], tokens: []}
+
+  defp cache_key(%{adapter: Req.Finch, body: nil, into: nil} = req, negotiation) do
+    if Map.keys(req.headers) -- @anonymous_headers == [] and is_nil(req.url.userinfo) and
+         Map.keys(req.options) -- @shared_options == [] do
+      {req.url, negotiation}
     end
   end
 
-  defp degrade({:ok, caps, _fetched_at}), do: caps
-  defp degrade(:miss), do: fallback()
+  defp cache_key(_req, _negotiation), do: nil
 
-  @doc "Drop the cached matrix and any parked failure (tests / operator refresh)."
+  # Req runs these steps before retry, redirects and body processing. Private
+  # request metadata survives those steps even if the response does not.
+  defp observe_response({request, response}) do
+    {restrict_unless(request, shareable_response?(request, response)), response}
+  end
+
+  # Finch can discard partially received headers on a transport/protocol
+  # failure. Only connection failures known to precede a response are safe.
+  defp observe_error({request, %Req.TransportError{reason: reason} = error} = result) do
+    if reason in [:econnrefused, :nxdomain],
+      do: result,
+      else: {restrict_unless(request, false), error}
+  end
+
+  # Finch reports this before dispatch. Preserve any restriction a prior
+  # attempt already put on the request.
+  defp observe_error({_, %Req.HTTPError{protocol: :http2, reason: :pool_not_available}} = result),
+    do: result
+
+  defp observe_error({request, %Req.HTTPError{} = error}),
+    do: {restrict_unless(request, false), error}
+
+  defp observe_error(result), do: result
+
+  defp restrict_unless(request, true), do: request
+  defp restrict_unless(request, false), do: Req.Request.put_private(request, @restricted, true)
+
+  defp shareable_response?(request, response) do
+    vary = response |> Req.Response.get_header("vary") |> header_tokens()
+
+    # Credential headers are always absent for shared requests. The negotiation
+    # form covers X-Xochi-Spec, including its absence.
+    unrestricted?(request) and response.status not in [301, 302, 303, 307, 308] and
+      Enum.all?(vary, &(&1 in @shared_vary)) and
+      Req.Response.get_header(response, "set-cookie") == [] and
+      Enum.all?(cache_directives(response), &(&1 not in ~w(private no-cache no-store)))
+  end
+
+  defp unrestricted?(request) do
+    not Req.Request.get_private(request, @restricted, false) and
+      Req.Request.get_private(request, :req_redirect_count, 0) == 0
+  end
+
+  defp public_response?(response) do
+    "public" in header_tokens(Req.Response.get_header(response, "cache-control"))
+  end
+
+  defp cache_directives(response) do
+    response
+    |> Req.Response.get_header("cache-control")
+    |> header_tokens()
+    |> Enum.map(&(&1 |> String.split("=", parts: 2) |> hd() |> String.trim()))
+  end
+
+  defp header_tokens(values) do
+    values
+    |> Enum.flat_map(&String.split(String.downcase(&1), ","))
+    |> Enum.map(&String.trim/1)
+  end
+
+  @doc "Drop all cached variants and parked failures (tests / operator refresh)."
   @spec reset() :: :ok
   def reset do
-    ensure_table()
-    :ets.delete(@table, :capabilities)
-    :ets.delete(@table, :last_failure)
+    :ets.delete_all_objects(ensure_table())
     :ok
+  rescue
+    ArgumentError -> :ok
   end
 
   @doc "Chain ids the solver currently offers."
@@ -433,51 +622,74 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   defp string_or(value, _default) when is_binary(value) and value != "", do: value
   defp string_or(_value, default), do: default
 
-  defp lookup do
-    ensure_table()
+  defp lookup(key), do: lookup(ensure_table(), key)
 
-    case :ets.lookup(@table, :capabilities) do
-      [{:capabilities, caps, fetched_at}] -> {:ok, caps, fetched_at}
-      [] -> :miss
+  defp lookup(table, key) do
+    case :ets.lookup(table, key) do
+      [{^key, revision, entry}] -> {table, revision, entry}
+      [] -> reserve_miss(table, key)
+    end
+  rescue
+    ArgumentError -> {table, nil, :miss}
+  end
+
+  # A miss needs an identity too. An empty table slot after an eviction must
+  # never match an older refresh that started with an empty slot.
+  defp reserve_miss(table, key) do
+    revision = make_ref()
+
+    if :ets.insert_new(table, {key, revision, :miss}) do
+      {table, revision, :miss}
+    else
+      case :ets.lookup(table, key) do
+        [{^key, current, entry}] -> {table, current, entry}
+        [] -> {table, nil, :miss}
+      end
     end
   end
 
-  defp store(caps, fetched_at) do
-    ensure_table()
-    :ets.insert(@table, {:capabilities, caps, fetched_at})
-    # A success retires the parked failure, so recovery is not held back by a
-    # window that has not run out yet.
-    :ets.delete(@table, :last_failure)
-    :ok
+  defp evict({table, key, revision}) do
+    :ets.select_delete(table, [
+      {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}], [true]}
+    ])
+  rescue
+    ArgumentError -> :ok
   end
 
-  defp store_failure(now) do
-    ensure_table()
-    :ets.insert(@table, {:last_failure, now})
-    :ok
+  defp discard_miss({table, key, revision}) do
+    :ets.delete_object(table, {key, revision, :miss})
+  rescue
+    ArgumentError -> :ok
   end
 
-  defp recently_failed?(now, failure_ttl) do
-    ensure_table()
+  defp store({table, key, revision}, state, caps) do
+    entry = {state, caps, System.monotonic_time(:millisecond)}
+    # Parking an outage must still let an overlapping public refresh recover.
+    next_revision = if state == :ok, do: make_ref(), else: revision
 
-    case :ets.lookup(@table, :last_failure) do
-      [{:last_failure, at}] -> now - at < failure_ttl
-      [] -> false
-    end
+    :ets.select_replace(table, [
+      {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}],
+       [{{:"$1", {:const, next_revision}, {:const, entry}}}]}
+    ]) == 1
+  rescue
+    ArgumentError -> false
   end
 
+  # Keep the table identity across the wire request. The named table can be
+  # recreated by another caller after its lazy owner exits.
   defp ensure_table do
     case :ets.whereis(@table) do
       :undefined ->
-        # Race-safe lazy init: a concurrent creator wins, we use theirs.
         try do
           :ets.new(@table, [:set, :public, :named_table, read_concurrency: true])
         rescue
-          ArgumentError -> @table
+          ArgumentError -> :ok
         end
 
-      _ref ->
-        @table
+        :ets.whereis(@table)
+
+      table ->
+        table
     end
   end
 
