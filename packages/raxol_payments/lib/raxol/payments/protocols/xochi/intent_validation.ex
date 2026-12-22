@@ -7,6 +7,7 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
   alias Raxol.Payments.EIP712
   alias Raxol.Payments.Protocols.Xochi.EIP712, as: Served
   alias Raxol.Payments.TypedData
+  alias Raxol.Payments.Xochi.Schemas
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
 
   # XochiIntent v3, `@xochi/spec` SPEC.md section 2.1: the only struct the
@@ -46,6 +47,25 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
 
   @spec kind() :: TypedData.kind()
   def kind, do: @intent_kind
+
+  @spec wallet_address(module()) :: {:ok, String.t()} | {:error, {:invalid_wallet, :address}}
+  def wallet_address(wallet) do
+    address = read_address(wallet)
+
+    if Schemas.validate_eth_address(address) == :ok,
+      do: {:ok, address},
+      else: {:error, {:invalid_wallet, :address}}
+  end
+
+  # Wallets can raise or exit on a failed synchronous lookup. Keep callback
+  # failures private and leave validation outside this boundary.
+  defp read_address(wallet) do
+    wallet.address()
+  rescue
+    _ -> nil
+  catch
+    :exit, _ -> nil
+  end
 
   @spec validate(QuoteResponse.t(), QuoteRequest.t()) :: :ok | {:error, term()}
   def validate(%QuoteResponse{eip712_data: nil}, %QuoteRequest{}), do: {:error, :no_eip712_data}

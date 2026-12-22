@@ -86,6 +86,7 @@ defmodule Raxol.Payments.Xochi.Client do
   @type config :: %{
           :base_url => String.t(),
           optional(:auth) => auth(),
+          optional(:long_tail_service) => {:riddler, String.t()},
           optional(:auth_token) => String.t() | Secret.t(),
           optional(:req_options) => keyword()
         }
