@@ -59,7 +59,7 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   @spec validate(QuoteResponse.t(), QuoteRequest.t(), module(), Client.config() | nil) ::
           :ok | {:error, term()}
   def validate(quote, request, wallet, config) do
-    if LongTail.required?(quote, request) do
+    if match?(%{long_tail_payout: _}, config) or LongTail.required?(quote, request) do
       validate_sale(quote, request, wallet, config)
     else
       validate_legacy(quote, request, wallet)
