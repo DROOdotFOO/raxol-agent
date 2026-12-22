@@ -12,7 +12,8 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   alias Raxol.Payments.Assets.UsdcDomains
   alias Raxol.Payments.Protocols.Permit2
   alias Raxol.Payments.Protocols.Xochi.EIP712, as: Served
-  alias Raxol.Payments.Protocols.Xochi.SolverPin
+  alias Raxol.Payments.Protocols.Xochi.{LongTail, SolverPin}
+  alias Raxol.Payments.Xochi.Client
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
 
   # The served payload must be exactly the canonical struct for the method
@@ -53,13 +54,39 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   def permit2_kind, do: @permit2_kind
 
   @spec validate(QuoteResponse.t(), QuoteRequest.t(), module()) :: :ok | {:error, term()}
-  def validate(%QuoteResponse{pull_authorization: nil}, _request, _wallet), do: :ok
+  def validate(quote, request, wallet), do: validate(quote, request, wallet, nil)
 
-  def validate(
-        %QuoteResponse{pull_authorization: pull, payment_method: method},
-        %QuoteRequest{} = request,
-        wallet
-      ) do
+  @spec validate(QuoteResponse.t(), QuoteRequest.t(), module(), Client.config() | nil) ::
+          :ok | {:error, term()}
+  def validate(quote, request, wallet, config) do
+    if LongTail.required?(quote, request) do
+      validate_sale(quote, request, config)
+    else
+      validate_legacy(quote, request, wallet)
+    end
+  end
+
+  defp validate_sale(
+         %QuoteResponse{pull_authorization: pull, payment_method: "permit2"} = quote,
+         request,
+         config
+       )
+       when is_map(pull) do
+    with :ok <- permit2_fields(pull, request.from_token, request.from_chain_id, ceiling(request)),
+         :ok <- LongTail.validate(quote, request, config, System.system_time(:second)) do
+      first_mismatch(pull_expiry: valid_window?(pull["message"]["deadline"]))
+    end
+  end
+
+  defp validate_sale(_, _, _), do: {:error, {:authorization_mismatch, :long_tail_terms}}
+
+  defp validate_legacy(%QuoteResponse{pull_authorization: nil}, _request, _wallet), do: :ok
+
+  defp validate_legacy(
+         %QuoteResponse{pull_authorization: pull, payment_method: method},
+         %QuoteRequest{} = request,
+         wallet
+       ) do
     case method do
       "erc3009" ->
         validate_erc3009(pull, request, wallet.address())
@@ -95,6 +122,20 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   @spec validate_permit2(term(), String.t(), pos_integer(), term()) ::
           :ok | {:error, {:authorization_mismatch, term()}}
   def validate_permit2(pull, token, chain_id, ceiling) when is_map(pull) do
+    with :ok <- permit2_fields(pull, token, chain_id, ceiling) do
+      message = pull["message"]
+
+      first_mismatch([
+        {:pull_spender, SolverPin.allowed?(message["spender"], :permit2)},
+        {:pull_expiry, valid_window?(message["deadline"])}
+      ])
+    end
+  end
+
+  def validate_permit2(_pull, _token, _chain_id, _ceiling),
+    do: {:error, {:authorization_mismatch, :pull_type}}
+
+  defp permit2_fields(pull, token, chain_id, ceiling) do
     domain = %{
       "name" => "Permit2",
       "chainId" => chain_id,
@@ -107,15 +148,10 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
 
       first_mismatch([
         {:pull_token, addr_match?(permitted["token"], token)},
-        {:pull_value, Served.uint_within?(permitted["amount"], ceiling)},
-        {:pull_spender, SolverPin.allowed?(message["spender"], :permit2)},
-        {:pull_expiry, valid_window?(message["deadline"])}
+        {:pull_value, Served.uint_within?(permitted["amount"], ceiling)}
       ])
     end
   end
-
-  def validate_permit2(_pull, _token, _chain_id, _ceiling),
-    do: {:error, {:authorization_mismatch, :pull_type}}
 
   defp kind("erc3009"), do: {:ok, @erc3009_kind}
   defp kind("permit2"), do: {:ok, @permit2_kind}

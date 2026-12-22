@@ -1,0 +1,164 @@
+defmodule Raxol.Payments.Protocols.Xochi.LongTail do
+  @moduledoc false
+
+  alias Raxol.Payments.{Assets, EIP712}
+  alias Raxol.Payments.Protocols.Xochi.EIP712, as: Served
+  alias Raxol.Payments.Protocols.Xochi.IntentValidation
+  alias Raxol.Payments.Xochi.Client
+  alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
+
+  # @xochi/client 0.13.1, packages/client/src/shared/longTailSellers.ts
+  # blob b9420f0bcc38a2cfb987fdff2f18581110eb72ef. Address pin only.
+  @seller "0x8Cb3C058Ba992e0A0E1e3Ea2AeE821aE1979206D"
+  @service {:riddler, "https://riddler.axol.io"}
+  @arb 42_161
+  @base 8453
+  @magic "0x539bde0d7dbd336b79148aa742883198bbf60342"
+  @max_uint 2 ** 256 - 1
+
+  # A stripped response cannot turn the reviewed origin into a legacy solver pull.
+  # Conversely a server cannot opt a different request into this seller policy.
+  @spec required?(QuoteResponse.t(), QuoteRequest.t()) :: boolean()
+  def required?(quote, request) do
+    not is_nil(quote.sale) or magic?(request)
+  end
+
+  defp magic?(%{from_chain_id: @arb, from_token: token}) when is_binary(token),
+    do: String.downcase(token) == @magic
+
+  defp magic?(_), do: false
+
+  # Reject a missing deployment before fetching a quote for a known sale.
+  @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
+  def preflight(config, request) do
+    if magic?(request) and not trusted_service?(config),
+      do: {:error, {:authorization_mismatch, :pull_spender}},
+      else: :ok
+  end
+
+  defp trusted_service?(%{base_url: "https://api.xochi.fi", long_tail_service: @service}),
+    do: true
+
+  defp trusted_service?(_), do: false
+
+  @spec pinned?(Client.config() | nil, integer(), term(), integer(), term()) :: boolean()
+  def pinned?(config, @arb, "0x" <> _ = spender, now, deadline)
+      when is_integer(now) and is_integer(deadline) do
+    trusted_service?(config) and EIP712.address?(spender, checksum: false) and
+      String.downcase(spender) == String.downcase(@seller) and
+      1_797_751_773 <= now and now <= deadline and deadline <= 9_007_199_254_740_991
+  end
+
+  def pinned?(_, _, _, _, _), do: false
+
+  # The Permit2 shape and domain have already been checked. The standalone
+  # preflight must bind the intent too, even when no signing call follows.
+  @spec validate(QuoteResponse.t(), QuoteRequest.t(), Client.config() | nil, integer()) ::
+          :ok | {:error, term()}
+  def validate(quote, request, config, now) do
+    pull = quote.pull_authorization["message"]
+    deadline = Served.uint(pull["deadline"])
+
+    with :ok <- QuoteRequest.validate(request),
+         :ok <- IntentValidation.validate(quote, request),
+         {:ok, minimum} <- terms(quote, request),
+         true <- pinned?(config, request.from_chain_id, pull["spender"], now, deadline),
+         :ok <- expiry(quote, request, now, deadline) do
+      witness(quote.intent_id, minimum, pull["witness"]["orderId"])
+    else
+      false -> {:error, {:authorization_mismatch, :pull_spender}}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp terms(
+         %QuoteResponse{
+           can_solve: true,
+           expiry: expiry,
+           sale: %{
+             "quote_kind" => "firm",
+             "expires_at" => expiry,
+             "execution_order" => "atomic_sale",
+             "route" =>
+               %{"from_chain_id" => @arb, "to_chain_id" => @base, "settlement_type" => mode} =
+                 route,
+             "min_sale_proceeds" => %{
+               "chain_id" => @arb,
+               "asset_id" => asset,
+               "decimals" => 18,
+               "amount" => amount
+             },
+             "guaranteed_to_amount" => guarantee
+           }
+         } = quote,
+         %QuoteRequest{to_chain_id: @base, swap_kind: "exact_input", settlement_preference: mode} =
+           request
+       )
+       when mode in ["public", "stealth"] do
+    minimum = Served.uint(amount)
+    payout = Served.uint(guarantee)
+
+    if Map.get(quote.sale, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
+         magic?(request) and Assets.symbol_for(@base, request.to_token) == "WETH" and
+         Assets.symbol_for(@arb, asset) == "WETH" and
+         Map.get(route, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
+         bound?(quote, request, minimum, payout) do
+      {:ok, minimum}
+    else
+      {:error, {:authorization_mismatch, :long_tail_terms}}
+    end
+  end
+
+  defp terms(_, _), do: {:error, {:authorization_mismatch, :long_tail_terms}}
+
+  defp bound?(quote, request, minimum, payout) do
+    intent = quote.eip712_data["message"]
+    pull = quote.pull_authorization["message"]
+
+    id?(quote.intent_id, intent["intentId"]) and id?(quote.quote_id, intent["quoteId"]) and
+      minimum in 1..@max_uint and payout in 1..@max_uint and payout <= minimum and
+      payout == Served.uint(intent["toAmount"]) and
+      Served.uint(request.from_amount) in 1..@max_uint and
+      Served.uint(pull["nonce"]) in 0..@max_uint and
+      Served.uint_match?(pull["permitted"]["amount"], request.from_amount)
+  end
+
+  defp id?(<<_, _::binary>> = id, id), do: true
+  defp id?(_, _), do: false
+
+  defp expiry(quote, request, now, deadline) do
+    expiry = quote.expiry
+
+    if is_integer(expiry) and expiry > now and
+         Served.uint(quote.eip712_data["message"]["deadline"]) == expiry and
+         (is_nil(request.deadline) or
+            (is_integer(request.deadline) and expiry <= request.deadline)) and
+         deadline >= expiry and deadline <= expiry + 600,
+       do: :ok,
+       else: {:error, {:authorization_mismatch, :pull_expiry}}
+  end
+
+  # AtomicSeller.orderIdOf, ABI static words. The reviewed cross-chain
+  # corridor has no same-chain recipient or payout leg.
+  defp witness(id, minimum, order_id) do
+    {:ok, token} = Assets.address(@arb, "WETH")
+
+    words = [
+      ExKeccak.hash_256("riddler.atomic-seller.order.v1"),
+      <<@arb::256>>,
+      address_word(@seller),
+      ExKeccak.hash_256(id),
+      address_word(token),
+      <<minimum::256, 0::512>>
+    ]
+
+    expected = words |> IO.iodata_to_binary() |> ExKeccak.hash_256()
+
+    if is_binary(order_id) and
+         String.downcase(order_id) == "0x" <> Base.encode16(expected, case: :lower),
+       do: :ok,
+       else: {:error, {:authorization_mismatch, :pull_witness}}
+  end
+
+  defp address_word("0x" <> hex), do: <<0::96, Base.decode16!(hex, case: :mixed)::binary>>
+end

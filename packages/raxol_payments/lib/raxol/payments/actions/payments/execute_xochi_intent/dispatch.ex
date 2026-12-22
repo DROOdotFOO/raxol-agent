@@ -110,7 +110,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   end
 
   defp submit(payment, quote, req) do
-    with {:ok, bundle} <- safe_sign(quote, payment.wallet, payment.request) do
+    with {:ok, bundle} <- safe_sign(quote, payment) do
       dispatch = %{
         payment: payment,
         bundle: bundle,
@@ -259,8 +259,8 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
     |> then(fn clock -> clock.() end)
   end
 
-  defp safe_sign(quote, wallet, request) do
-    Xochi.sign_intent(quote, wallet, request)
+  defp safe_sign(quote, payment) do
+    Xochi.sign_intent(quote, payment.wallet, payment.request, payment.config)
   rescue
     exception -> {:error, {:exception, Exception.message(exception)}}
   end
