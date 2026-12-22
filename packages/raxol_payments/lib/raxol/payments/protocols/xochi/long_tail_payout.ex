@@ -131,11 +131,12 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
 
     # Exact delivery has E == G, so the ratio bound holds identically.
     # Check the requested tolerance independently of that equality.
+    # The mandate expires exclusively, while Permit2 accepts its deadline.
     is_map(route) and Mandate.verify(mandate) == :ok and
       Route.matches_identity?(route, identity) and
       mandate.agent_wallet == String.downcase(req.wallet) and
       Mandate.covers_scope?(mandate, "execute") and not Mandate.expired?(mandate, now) and
-      mandate.expires_at >= Served.uint(quote.pull_authorization["message"]["deadline"]) and
+      mandate.expires_at > Served.uint(quote.pull_authorization["message"]["deadline"]) and
       net >= route["min_net_out"] and req.slippage_bps <= route["max_slippage_bps"]
   end
 end

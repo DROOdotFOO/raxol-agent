@@ -72,7 +72,7 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
       can_solve: pick(json, ["can_solve", "canSolve"]) || false,
       to_amount: pick(json, ["to_amount", "toAmount"]),
       min_to_amount: pick(json, ["min_to_amount", "minToAmount"]),
-      xochi_fee: pick(json, ["xochi_fee", "xochiFee"]) || get_in(json, ["fee", "fee_amount"]),
+      xochi_fee: pick(json, ["xochi_fee", "xochiFee"]) || legacy_fee(json["fee"]),
       xochi_fee_rate: pick(json, ["xochi_fee_rate", "xochiFeeRate"]),
       estimated_gas_cost:
         pick(json, ["estimated_gas_cost", "estimatedGasCost", "estimated_gas_cost_usd"]),
@@ -90,6 +90,9 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
       error: pick(json, ["error", "reason"])
     }
   end
+
+  defp legacy_fee(%{"fee_amount" => amount}), do: amount
+  defp legacy_fee(_), do: nil
 
   # The opt-in profile recognizes one Worker contract. Unknown fields (including
   # extra deductions and conflicting aliases) must not disappear during parsing.

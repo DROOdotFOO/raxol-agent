@@ -4,7 +4,7 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
   import Raxol.Payments.Test.XochiProtocolFixture
 
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent
-  alias Raxol.Payments.{Assets, Failure, Mandate}
+  alias Raxol.Payments.{Assets, Checkpoint, Failure, Ledger, Mandate}
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Protocols.Xochi.LongTail
   alias Raxol.Payments.Test.{ExecuteXochiIntentCase, XochiIntentFixture}
@@ -634,6 +634,122 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
       assert {:error, {:route_mandate_transport_unavailable, :execute}} =
                Xochi.execute(disabled, QuoteResponse.from_json(w), NoSigning, req)
+    end
+
+    test "exclusive mandate expiry must outlast the inclusive pull deadline", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      deadline = w["pull_authorization"]["message"]["deadline"]
+      q = QuoteResponse.from_json(w)
+      at = signed_route(req, %{"expires_at" => Integer.to_string(deadline)})
+
+      config = %{
+        c
+        | long_tail_payout: {:standard_stealth, at},
+          req_options: [plug: echo_plug(self())]
+      }
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Xochi.sign_intent(q, RecordingWallet, req, config)
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Xochi.execute(config, q, RecordingWallet, req)
+
+      refute_received {:sign, _}
+      refute_received {:req, _, _, _, _}
+
+      after_pull = signed_route(req, %{"expires_at" => Integer.to_string(deadline + 1)})
+
+      assert {:ok, _} =
+               Xochi.sign_intent(q, RecordingWallet, req, %{
+                 config
+                 | long_tail_payout: {:standard_stealth, after_pull}
+               })
+
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+    end
+
+    test "legacy fee fallback reads maps only and keeps direct fee precedence" do
+      nested = %{"fee" => %{"fee_amount" => "2"}}
+      assert QuoteResponse.from_json(nested).xochi_fee == "2"
+
+      for field <- ["xochi_fee", "xochiFee"] do
+        assert QuoteResponse.from_json(Map.put(nested, field, "3")).xochi_fee == "3"
+      end
+
+      for bad <- [false, 1, "invalid", [], nil] do
+        assert is_nil(QuoteResponse.from_json(%{"fee" => bad}).xochi_fee)
+      end
+    end
+
+    test "malformed fee on a strict HTTP quote refuses before signing or execution", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      for bad <- ["invalid", 1, false, []] do
+        ctx = action_context(c, Map.put(w, "fee", bad))
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.quote_and_sign(ctx.xochi_config, req, RecordingWallet)
+
+        assert_received {:quoted, _}
+      end
+
+      refute_received {:sign, _}
+      refute_received :submitted
+    end
+
+    test "malformed fee on re-quote releases the reservation without another signature or submission",
+         %{req: req, w: w, strict: c} do
+      # Dispatch receives an already reserved spend from the action.
+      ledger = start_supervised!({Ledger, [name: nil]})
+      policy = ExecuteXochiIntentCase.policy()
+      amount = Decimal.new("0.50")
+      assert :ok = Ledger.try_spend(ledger, "a1", amount, policy)
+      store = Checkpoint.ETS.new()
+      key = Checkpoint.derive_key([:requote])
+      pid = self()
+
+      plug = fn conn ->
+        send(pid, {:request, conn.request_path})
+
+        case conn.request_path do
+          "/api/intent/execute" ->
+            conn
+            |> Plug.Conn.put_resp_content_type("application/json")
+            |> Plug.Conn.send_resp(409, Jason.encode!(%{"error" => "quote_expired"}))
+
+          "/api/intent/quote" ->
+            Req.Test.json(conn, Map.put(w, "fee", "invalid"))
+        end
+      end
+
+      payment = %{
+        amount: amount,
+        config: %{c | req_options: [plug: plug]},
+        request: req,
+        wallet: RecordingWallet,
+        context: %{ledger: ledger, agent_id: "a1"},
+        key: key,
+        store: store,
+        floor: :none
+      }
+
+      assert {:error, {:execute_failed, {:authorization_mismatch, :long_tail_payout}}} =
+               ExecuteXochiIntent.Dispatch.execute(payment, QuoteResponse.from_json(w))
+
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+      refute_received {:sign, _}
+      assert_received {:request, "/api/intent/execute"}
+      assert_received {:request, "/api/intent/quote"}
+      refute_received {:request, _}
+      assert :error = Checkpoint.fetch(store, key)
+      assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy).lifetime, Decimal.new("0"))
     end
 
     test "ordinary action carries trusted policy to the signing boundary", %{
