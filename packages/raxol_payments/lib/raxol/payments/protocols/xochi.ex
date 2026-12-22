@@ -381,8 +381,9 @@ defmodule Raxol.Payments.Protocols.Xochi do
           {:ok, Raxol.Payments.Xochi.Schemas.ExecuteResponse.t()}
           | {:error, term()}
   def execute(config, %QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
-    with {:ok, bundle} <- sign_intent(quote_resp, wallet, request) do
-      execute_signed(config, bundle)
+    with {:ok, req} <- Client.prepare_execution(config),
+         {:ok, bundle} <- sign_intent(quote_resp, wallet, request) do
+      execute_signed(req, bundle)
     end
   end
 
@@ -454,7 +455,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
   `{:error, {:invalid_signed_intent, field}}` on a missing or malformed field,
   before any network call.
   """
-  @spec execute_signed(Client.config(), signed_intent()) ::
+  @spec execute_signed(Client.config() | Req.Request.t(), signed_intent()) ::
           {:ok, Raxol.Payments.Xochi.Schemas.ExecuteResponse.t()}
           | {:error, term()}
   def execute_signed(config, signed_intent) when is_map(signed_intent) do
@@ -469,8 +470,11 @@ defmodule Raxol.Payments.Protocols.Xochi do
     do: SignedRequest.to_execute_request(signed_intent)
 
   @doc false
-  @spec execute_prepared(Client.config(), ExecuteRequest.t()) ::
+  @spec execute_prepared(Client.config() | Req.Request.t(), ExecuteRequest.t()) ::
           {:ok, ExecuteResponse.t()} | {:error, term()}
+  def execute_prepared(%Req.Request{} = req, %ExecuteRequest{} = request),
+    do: Client.execute_request(req, request)
+
   def execute_prepared(config, %ExecuteRequest{} = request), do: Client.execute(config, request)
 
   @doc """

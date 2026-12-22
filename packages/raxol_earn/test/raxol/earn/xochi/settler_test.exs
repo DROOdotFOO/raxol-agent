@@ -75,6 +75,52 @@ defmodule Raxol.Earn.Xochi.SettlerTest do
   end
 
   describe "build/1" do
+    test "disabled v2 refuses both new settlement and legacy checkpoint recovery before side effects" do
+      alias Raxol.Payments.Checkpoint
+      store = Checkpoint.ETS.new()
+      key = Checkpoint.derive_key([:xochi_settler, @base_url, "i1"])
+
+      config = %{
+        base_url: @base_url,
+        auth: {:route_mandate, %{"dest_network" => "eip155:8453", "recipient_mode" => 0}},
+        req_options: [adapter: fn _req -> flunk("disabled settlement reached an adapter") end]
+      }
+
+      settle =
+        Settler.build(
+          xochi_config: config,
+          checkpoint: store,
+          clock: fn -> flunk("disabled settlement entered checkpoint recovery") end
+        )
+
+      assert {:error, {:route_mandate_transport_unavailable, :execute}} = settle.(args())
+      assert :error = Checkpoint.fetch(store, key)
+
+      existing = %{status: :executing, intent_id: "i1"}
+      :ok = Checkpoint.put(store, key, existing)
+      assert {:error, {:route_mandate_transport_unavailable, :execute}} = settle.(args())
+      assert {:ok, ^existing} = Checkpoint.fetch(store, key)
+
+      add_invalid_delegation = fn req ->
+        Req.Request.put_header(req, "x-xochi-delegation", "!")
+      end
+
+      invalid =
+        config
+        |> Map.delete(:auth)
+        |> update_in([:req_options], &Keyword.put(&1, :plugins, [add_invalid_delegation]))
+
+      settle =
+        Settler.build(
+          xochi_config: invalid,
+          checkpoint: store,
+          clock: fn -> flunk("invalid delegation entered recovery") end
+        )
+
+      assert {:error, :invalid_explicit_delegation} = settle.(args())
+      assert {:ok, ^existing} = Checkpoint.fetch(store, key)
+    end
+
     test "raises when :xochi_config is missing" do
       assert_raise KeyError, fn -> Settler.build([]) end
     end

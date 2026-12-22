@@ -10,9 +10,9 @@ defmodule Raxol.Payments.Mandate do
   decrements budget counters in KV keyed by `H(envelope)`. The agent
   never authenticates; it just holds and presents the envelope.
 
-  This module's job is to **issue, hold, and present** envelopes from
-  the raxol side. It does not enforce budgets locally -- that's
-  Xochi's responsibility.
+  Raxol issues, holds and presents legacy envelopes. It also supports offline
+  signing and verification of route-scoped v2 envelopes. Xochi enforces budgets
+  server-side.
 
   ## Wire format
 
@@ -48,6 +48,7 @@ defmodule Raxol.Payments.Mandate do
   """
 
   alias Raxol.Payments.EIP712
+  alias Raxol.Payments.Mandate.Route
 
   @type scope :: String.t()
   @type hex_address :: String.t()
@@ -62,11 +63,13 @@ defmodule Raxol.Payments.Mandate do
           max_calls: pos_integer(),
           expires_at: pos_integer(),
           nonce: hex_bytes32(),
+          route: map() | nil,
           signature: hex_signature() | nil,
           envelope_hash: <<_::256>> | nil,
           created_at: integer()
         }
 
+  @derive {Inspect, except: [:route, :signature]}
   defstruct [
     :human_wallet,
     :agent_wallet,
@@ -75,6 +78,7 @@ defmodule Raxol.Payments.Mandate do
     :max_calls,
     :expires_at,
     :nonce,
+    :route,
     :signature,
     :envelope_hash,
     :created_at
@@ -100,6 +104,20 @@ defmodule Raxol.Payments.Mandate do
       {:ok, struct(__MODULE__, fields)}
     end
   end
+
+  @doc "Build an unsigned v2 mandate from its canonical wire message."
+  @spec build_route(map()) :: {:ok, t()} | {:error, term()}
+  def build_route(message) do
+    with {:ok, typed} <- Route.parse_message(message),
+         {route, legacy} <- Route.split_message(typed),
+         {:ok, mandate} <- build(legacy) do
+      {:ok, %{mandate | route: route}}
+    end
+  end
+
+  @doc "Return the signed route terms, or nil for a legacy mandate."
+  @spec route(t()) :: map() | nil
+  def route(%__MODULE__{} = mandate), do: Map.get(mandate, :route)
 
   defp extract_fields(attrs) do
     with {:ok, addresses} <- fetch_addresses(attrs),
@@ -179,7 +197,10 @@ defmodule Raxol.Payments.Mandate do
       "nonce" => m.nonce
     }
 
-    {domain, types, message}
+    case route(m) do
+      nil -> {domain, types, message}
+      route -> Route.typed_data(domain, message, route)
+    end
   end
 
   @doc """
@@ -190,8 +211,37 @@ defmodule Raxol.Payments.Mandate do
   """
   @spec digest(t()) :: {:ok, <<_::256>>} | {:error, term()}
   def digest(%__MODULE__{} = m) do
-    {domain, types, message} = typed_data(m)
-    EIP712.hash(domain, types, message)
+    with :ok <- validate_route_fields(route(m)),
+         {domain, types, message} <- typed_data(m),
+         :ok <- validate_digest_message(m, message) do
+      EIP712.hash(domain, types, message)
+    end
+  end
+
+  defp validate_route_fields(nil), do: :ok
+
+  defp validate_route_fields(route) do
+    if Route.valid_fields?(route), do: :ok, else: {:error, :invalid_route_message}
+  end
+
+  defp validate_digest_message(mandate, message) do
+    if route(mandate) do
+      case Route.parse_message(Route.wire_message(message)) do
+        {:ok, ^message} -> :ok
+        _ -> {:error, :invalid_route_message}
+      end
+    else
+      validate_legacy_claims(message)
+    end
+  end
+
+  defp validate_legacy_claims(message) do
+    with {:ok, mandate} <- build(message_to_attrs(message)),
+         {_domain, _types, ^message} <- typed_data(mandate) do
+      :ok
+    else
+      _ -> {:error, :invalid_legacy_message_fields}
+    end
   end
 
   @doc """
@@ -208,9 +258,17 @@ defmodule Raxol.Payments.Mandate do
     with {:ok, digest_bytes} <- digest(m),
          {:ok, sig_bytes} <- wallet_mod.sign_hash(digest_bytes) do
       signed = %{m | signature: encode_hex_sig(sig_bytes)}
-      {:ok, %{signed | envelope_hash: compute_envelope_hash(signed)}}
+
+      with :ok <- verify_route_signature(signed) do
+        {:ok, %{signed | envelope_hash: compute_envelope_hash(signed)}}
+      end
     end
   end
+
+  defp verify_route_signature(%__MODULE__{route: route} = mandate) when is_map(route),
+    do: verify(mandate)
+
+  defp verify_route_signature(_mandate), do: :ok
 
   @doc """
   Verify a signed Mandate.
@@ -229,6 +287,10 @@ defmodule Raxol.Payments.Mandate do
       {:ok, recovered} -> compare_signer(recovered, m.human_wallet)
       {:error, reason} -> classify_verify_error(reason)
     end
+  end
+
+  defp recover_signer(%__MODULE__{route: route} = m) when is_map(route) do
+    with {:ok, digest_bytes} <- digest(m), do: Route.recover_signer(digest_bytes, m.signature)
   end
 
   defp recover_signer(%__MODULE__{} = m) do
@@ -250,11 +312,15 @@ defmodule Raxol.Payments.Mandate do
   defp classify_verify_error(_), do: {:error, :unauthorized_signer}
 
   @doc """
-  Encode a signed Mandate as a base64url envelope suitable for the
-  `X-Xochi-Delegation` header.
+  Encode a signed mandate as unpadded base64url. Route mandates require a valid
+  signature and a compatible verifier before transport.
   """
-  @spec to_envelope(t()) :: {:ok, String.t()} | {:error, :unsigned}
+  @spec to_envelope(t()) :: {:ok, String.t()} | {:error, term()}
   def to_envelope(%__MODULE__{signature: nil}), do: {:error, :unsigned}
+
+  def to_envelope(%__MODULE__{route: route} = m) when not is_nil(route) do
+    with :ok <- verify(m), do: {:ok, Base.url_encode64(envelope_json(m), padding: false)}
+  end
 
   def to_envelope(%__MODULE__{} = m) do
     {:ok, Base.url_encode64(envelope_json(m), padding: false)}
@@ -267,22 +333,68 @@ defmodule Raxol.Payments.Mandate do
   @spec from_envelope(String.t()) :: {:ok, t()} | {:error, term()}
   def from_envelope(b64) when is_binary(b64) do
     with {:ok, json} <- Base.url_decode64(b64, padding: false),
-         {:ok, %{"message" => msg, "signature" => sig}} <- Jason.decode(json),
-         {:ok, m} <- build(message_to_attrs(msg)) do
-      signed = %{m | signature: sig}
+         {:ok, decoded} <- Jason.decode(json, objects: :ordered_objects),
+         {:ok, envelope} <- unique_object(decoded),
+         :ok <- validate_envelope_encoding(envelope, json, b64),
+         {:ok, mandate, signature} <- decode_envelope(envelope) do
+      signed = %{mandate | signature: signature}
       {:ok, %{signed | envelope_hash: compute_envelope_hash(signed)}}
     else
       :error -> {:error, :invalid_base64url}
-      {:ok, _} -> {:error, :missing_envelope_fields}
-      err -> err
+      {:error, _} = error -> error
     end
   end
 
+  defp validate_envelope_encoding(%{"version" => 2}, json, encoded) do
+    if Base.url_encode64(json, padding: false) === encoded,
+      do: :ok,
+      else: {:error, :noncanonical_base64url}
+  end
+
+  defp validate_envelope_encoding(_envelope, _json, _encoded), do: :ok
+
+  defp unique_object(%Jason.OrderedObject{values: pairs}) do
+    object = Map.new(pairs)
+    if map_size(object) == length(pairs), do: {:ok, object}, else: {:error, :duplicate_keys}
+  end
+
+  defp unique_object(_), do: {:error, :invalid_envelope_object}
+
+  defp decode_envelope(%{"version" => 2, "message" => msg, "signature" => sig} = envelope)
+       when map_size(envelope) == 3 and is_binary(sig) do
+    with {:ok, message} <- unique_object(msg),
+         {:ok, _parts} <- Route.signature_parts(sig),
+         {:ok, mandate} <- build_route(message) do
+      {:ok, mandate, sig}
+    end
+  end
+
+  @legacy_message_keys ~w(human_wallet agent_wallet scopes max_amount_usd max_calls expires_at nonce)
+  defp decode_envelope(%{"message" => msg, "signature" => sig} = envelope)
+       when map_size(envelope) == 2 and is_binary(sig) do
+    with {:ok, message} <- unique_object(msg),
+         true <- Enum.sort(Map.keys(message)) == Enum.sort(@legacy_message_keys),
+         {:ok, mandate} <- build(message_to_attrs(message)) do
+      {:ok, mandate, sig}
+    else
+      false -> {:error, :invalid_legacy_message_fields}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp decode_envelope(%{"version" => _}), do: {:error, :unsupported_envelope}
+  defp decode_envelope(_), do: {:error, :missing_envelope_fields}
+
   @doc """
-  Compute `H(envelope) = keccak256(canonical_envelope_json)`. Matches
-  the key Xochi uses in KV for per-envelope budget counters.
+  Compute the authorization key. Legacy mandates use the keccak256 of their
+  canonical envelope JSON. Route mandates use the EIP-712 digest.
   """
   @spec compute_envelope_hash(t()) :: <<_::256>>
+  def compute_envelope_hash(%__MODULE__{route: route} = m) when is_map(route) do
+    {:ok, hash} = digest(m)
+    hash
+  end
+
   def compute_envelope_hash(%__MODULE__{} = m), do: ExKeccak.hash_256(envelope_json(m))
 
   @doc "Return true when the Mandate has passed its `expires_at`."
@@ -410,7 +522,7 @@ defmodule Raxol.Payments.Mandate do
 
   defp decode_signature(_), do: {:error, :invalid_signature_format}
 
-  defp derive_address(<<0x04, rest::binary>>), do: derive_address(rest)
+  defp derive_address(<<0x04, rest::binary-size(64)>>), do: derive_address(rest)
 
   defp derive_address(pubkey_bytes) do
     hash = ExKeccak.hash_256(pubkey_bytes)
@@ -424,6 +536,11 @@ defmodule Raxol.Payments.Mandate do
   # `H(envelope)` agrees across implementations. Jason.encode! preserves
   # insertion order for keyword-list-like inputs; using a list of pairs
   # locks it in.
+  defp envelope_json(%__MODULE__{route: route} = m) when is_map(route) do
+    {_domain, _types, message} = typed_data(m)
+    Jason.encode!(%{version: 2, message: Route.wire_message(message), signature: m.signature})
+  end
+
   defp envelope_json(%__MODULE__{} = m) do
     message =
       Jason.OrderedObject.new([

@@ -15,6 +15,20 @@ defmodule Raxol.Payments.Req.CrossOrigin do
     Req.Request.prepend_response_steps(req, [{step_name, &strip(&1, headers)}])
   end
 
+  @doc false
+  @spec stop_redirects(Req.Request.t()) :: Req.Request.t()
+  def stop_redirects(req) do
+    req
+    |> Req.Request.delete_option(:follow_redirects)
+    |> Req.Request.put_option(:redirect, false)
+    |> Req.Request.prepend_response_steps(first_hop_redirect: &stop_redirect/1)
+  end
+
+  defp stop_redirect({req, %Req.Response{status: status} = response}) when status in @redirects,
+    do: Req.Request.halt(req, response)
+
+  defp stop_redirect(pair), do: pair
+
   defp strip({request, %Req.Response{status: status} = response}, headers)
        when status in @redirects do
     case Req.Response.get_header(response, "location") do

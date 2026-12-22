@@ -118,7 +118,8 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
   alias Raxol.Payments.Actions.SpendGate
   alias Raxol.Payments.{Assets, Checkpoint, DeliveryFloor, Failure, Relay, Router}
   alias Raxol.Payments.Protocols.Xochi
-  alias Raxol.Payments.Relay.Schemas.{QuoteRequest, QuoteResponse}
+  alias Raxol.Payments.Relay.Client, as: RelayClient
+  alias Raxol.Payments.Relay.Schemas.{ExecuteRequest, QuoteRequest, QuoteResponse}
   alias Raxol.Payments.Xochi.Client, as: XochiClient
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, Failure.t()}
@@ -154,17 +155,18 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
     with :ok <- assert_relay_route(request),
          {:ok, quote} <- fillable_quote(config, request),
          :ok <- assert_delivery_floor(quote, floor),
+         {:ok, transport} <- RelayClient.prepare_execution(config),
          {:ok, reserved} <- authorize(context, config, request, amount) do
       # Checkpoint the dispatched transfer before any funds move so a crash in the
       # funding step leaves a record a resume can poll instead of re-funding.
       Checkpoint.put(store, key, dispatched_record(quote))
-      fund(config, request, reserved, warnings, context, store, key, quote)
+      fund(transport, request, reserved, warnings, context, store, key, quote)
     end
   end
 
-  defp fund(config, request, amount, warnings, context, store, key, quote) do
+  defp fund(transport, request, amount, warnings, context, store, key, quote) do
     with {:ok, signature} <- maybe_sign_gasless(quote, request, context, amount),
-         {:ok, status} <- execute(config, quote, signature, context, amount),
+         {:ok, status} <- execute(transport, quote, signature, context, amount),
          {:ok, deposit_tx} <- maybe_broadcast(quote, request, signature, context, amount) do
       quote
       |> summary(to_string(status.status), warnings, funding_mode(signature, deposit_tx))
@@ -406,8 +408,8 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
 
   # Without a signature nothing has left this process that a solver could pull
   # with, so any execute failure releases. With one, only a clean rejection does.
-  defp execute(config, quote, signature, context, amount) do
-    case safe_execute(config, quote, signature) do
+  defp execute(transport, quote, signature, context, amount) do
+    case safe_execute(transport, quote, signature) do
       {:ok, status} ->
         {:ok, status}
 
@@ -421,8 +423,12 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
     end
   end
 
-  defp safe_execute(config, quote, signature) do
-    Relay.execute(config, quote.transfer_id, quote.quote_id, signature: signature)
+  defp safe_execute(transport, quote, signature) do
+    RelayClient.execute_request(transport, %ExecuteRequest{
+      transfer_id: quote.transfer_id,
+      quote_id: quote.quote_id,
+      signature: signature
+    })
   rescue
     exception -> {:error, {:exception, exception.__struct__}}
   catch
@@ -431,6 +437,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransfer do
 
   # The endpoint refused the request (4xx), or the connection never opened.
   defp clean_rejection?({:http, status, _body}) when status in 400..499, do: true
+  defp clean_rejection?(%Raxol.Payments.Req.Mandate.Refusal{after_response?: false}), do: true
   defp clean_rejection?(reason), do: XochiClient.definite_connect_failure?(reason)
 
   # B (broadcast): if not gasless, an injected broadcaster sends the deposit on an

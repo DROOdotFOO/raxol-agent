@@ -1,5 +1,5 @@
 defmodule Raxol.Payments.Relay.ClientTest do
-  use ExUnit.Case, async: true
+  use ExUnit.Case, async: false
 
   alias Raxol.Agent.Secret
   alias Raxol.Payments.Relay.Client
@@ -33,6 +33,93 @@ defmodule Raxol.Payments.Relay.ClientTest do
     }
   end
 
+  defmodule FixtureWallet do
+    def address, do: "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf"
+
+    def sign_hash(digest) do
+      {:ok, signature} = ExSecp256k1.sign(digest, <<1::256>>)
+      {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+    end
+  end
+
+  test "each Relay operation resolves and validates the request it sends once" do
+    alias Raxol.Payments.Mandate
+    original = Req.default_options()
+    on_exit(fn -> Req.default_options(original) end)
+
+    {:ok, mandate} =
+      Mandate.build(%{
+        human_wallet: FixtureWallet.address(),
+        agent_wallet: FixtureWallet.address(),
+        scopes: ["quote", "execute"],
+        max_amount_usd: 10,
+        max_calls: 2,
+        expires_at: 1_900_000_000
+      })
+
+    {:ok, signed} = Mandate.sign(mandate, FixtureWallet)
+    {:ok, envelope} = Mandate.to_envelope(signed)
+    parent = self()
+
+    plugin = fn req ->
+      send(parent, :plugin_attached)
+      req
+    end
+
+    Req.default_options(
+      headers: [{"x-xochi-delegation", envelope}, {"authorization", "Bearer default"}],
+      plugins: [plugin]
+    )
+
+    base = fn ->
+      send(parent, :base_resolved)
+      "https://relay.test"
+    end
+
+    cfg = update_in(config(), [:req_options], &Keyword.put(&1, :base_url, base))
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      assert conn.host == "relay.test"
+      assert Plug.Conn.get_req_header(conn, "authorization") == ["Bearer token"]
+      assert Plug.Conn.get_req_header(conn, "x-xochi-delegation") == []
+      send(parent, {:sent, conn.method, conn.request_path})
+      Req.Test.json(conn, %{"quote_id" => "q_1", "transfer_id" => "t_1", "status" => "pending"})
+    end)
+
+    transfer = %ExecuteRequest{transfer_id: "t_1", quote_id: "q_1"}
+
+    operations = [
+      {fn cfg -> Client.get_quote(cfg, request()) end, "POST", "/relay/quote"},
+      {fn cfg -> Client.execute(cfg, transfer) end, "POST", "/relay/execute"},
+      {fn cfg -> Client.get_status(cfg, "t_1") end, "GET", "/relay/status/t_1"}
+    ]
+
+    for {call, method, path} <- operations do
+      assert {:ok, _response} = call.(cfg)
+      assert_received :base_resolved
+      assert_received :plugin_attached
+      assert_received {:sent, ^method, ^path}
+      refute_received :base_resolved
+      refute_received :plugin_attached
+    end
+
+    Req.default_options(headers: [{"x-xochi-delegation", "! malformed"}], plugins: [plugin])
+
+    for {call, _method, _path} <- operations do
+      assert {:error, :invalid_explicit_delegation} = call.(cfg)
+      assert_received :base_resolved
+      assert_received :plugin_attached
+      refute_received {:sent, _, _}
+      refute_received :base_resolved
+      refute_received :plugin_attached
+    end
+
+    Req.default_options(original)
+    offsite = update_in(cfg.req_options, &Keyword.put(&1, :base_url, "https://other.test"))
+    assert {:error, :invalid_request_origin} = Client.get_status(offsite, "t_1")
+    refute_received {:sent, _, _}
+  end
+
   describe "auth header" do
     setup do
       parent = self()
@@ -55,6 +142,45 @@ defmodule Raxol.Payments.Relay.ClientTest do
       Client.get_status(%{config() | auth_token: nil}, "t_1")
       assert_received {:auth, []}
     end
+  end
+
+  test "only Relay-specific Authorization survives global Req credentials" do
+    original = Req.default_options()
+    on_exit(fn -> Req.default_options(original) end)
+
+    Req.default_options(
+      headers: [{"authorization", "Bearer global-header"}],
+      auth: "Bearer global-option"
+    )
+
+    parent = self()
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      send(parent, {:relay_auth, Plug.Conn.get_req_header(conn, "authorization")})
+      Req.Test.json(conn, %{"transfer_id" => "t_1", "status" => "pending"})
+    end)
+
+    anonymous = %{config() | auth_token: nil}
+    assert {:ok, _} = Client.get_status(anonymous, "t_1")
+    assert_received {:relay_auth, []}
+
+    explicit =
+      update_in(
+        anonymous.req_options,
+        &Keyword.put(&1, :headers, [{"Authorization", "Bearer explicit"}])
+      )
+
+    assert {:ok, _} = Client.get_status(explicit, "t_1")
+    assert_received {:relay_auth, ["Bearer explicit"]}
+
+    explicit_option =
+      update_in(anonymous.req_options, &Keyword.put(&1, :auth, "Bearer explicit-option"))
+
+    assert {:ok, _} = Client.get_status(explicit_option, "t_1")
+    assert_received {:relay_auth, ["Bearer explicit-option"]}
+
+    assert {:ok, _} = Client.get_status(config(), "t_1")
+    assert_received {:relay_auth, ["Bearer token"]}
   end
 
   describe "get_quote/2" do
