@@ -12,7 +12,7 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   alias Raxol.Payments.Assets.UsdcDomains
   alias Raxol.Payments.Protocols.Permit2
   alias Raxol.Payments.Protocols.Xochi.EIP712, as: Served
-  alias Raxol.Payments.Protocols.Xochi.{LongTail, SolverPin}
+  alias Raxol.Payments.Protocols.Xochi.{IntentValidation, LongTail, SolverPin}
   alias Raxol.Payments.Xochi.Client
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
 
@@ -60,7 +60,7 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
           :ok | {:error, term()}
   def validate(quote, request, wallet, config) do
     if LongTail.required?(quote, request) do
-      validate_sale(quote, request, config)
+      validate_sale(quote, request, wallet, config)
     else
       validate_legacy(quote, request, wallet)
     end
@@ -69,16 +69,29 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
   defp validate_sale(
          %QuoteResponse{pull_authorization: pull, payment_method: "permit2"} = quote,
          request,
+         wallet,
          config
        )
        when is_map(pull) do
     with :ok <- permit2_fields(pull, request.from_token, request.from_chain_id, ceiling(request)),
          :ok <- LongTail.validate(quote, request, config, System.system_time(:second)) do
-      first_mismatch(pull_expiry: valid_window?(pull["message"]["deadline"]))
+      first_mismatch(
+        pull_expiry: valid_window?(pull["message"]["deadline"]),
+        pull_from: owner?(wallet, request.wallet)
+      )
     end
   end
 
-  defp validate_sale(_, _, _), do: {:error, {:authorization_mismatch, :long_tail_terms}}
+  defp validate_sale(_, _, _, _), do: {:error, {:authorization_mismatch, :long_tail_terms}}
+
+  # IntentValidation has already bound the intent wallet to the request.
+  # Permit2 obtains the owner from the signer, not from its typed message.
+  defp owner?(wallet, expected) do
+    case IntentValidation.wallet_address(wallet) do
+      {:ok, owner} -> EIP712.address?(owner) and addr_match?(owner, expected)
+      {:error, _} -> false
+    end
+  end
 
   defp validate_legacy(%QuoteResponse{pull_authorization: nil}, _request, _wallet), do: :ok
 

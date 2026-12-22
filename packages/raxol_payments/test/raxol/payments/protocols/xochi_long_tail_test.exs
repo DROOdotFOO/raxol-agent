@@ -3,9 +3,11 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
   import Raxol.Payments.Test.XochiProtocolFixture
 
+  alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent
+  alias Raxol.Payments.{Assets, Failure}
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Protocols.Xochi.LongTail
-  alias Raxol.Payments.Test.XochiIntentFixture
+  alias Raxol.Payments.Test.{ExecuteXochiIntentCase, XochiIntentFixture}
   alias Raxol.Payments.Xochi.Schemas.QuoteResponse
 
   # Independent SDK conformance fixture, also used by NegotiatedCapabilitiesTest.
@@ -26,7 +28,30 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
   @order "0x10abcf4b78762f2f5865e37717e1a3e408c679b9d87cdba884da6c3ab634c5e8"
 
   defmodule NoSigning do
+    def address, do: anvil_addr()
     def sign_typed_data(_, _, _), do: raise("unexpected signature")
+  end
+
+  defmodule OtherWallet do
+    def address, do: "0x" <> String.duplicate("12", 20)
+    defdelegate sign_typed_data(domain, types, message), to: NoSigning
+  end
+
+  defmodule InvalidWallet do
+    def address, do: " " <> anvil_addr()
+  end
+
+  defmodule UnavailableWallet do
+    def address, do: raise("address unavailable")
+  end
+
+  defmodule RecordingWallet do
+    def address, do: anvil_addr()
+
+    def sign_typed_data(domain, _, _) do
+      send(self(), {:sign, domain.name})
+      {:ok, <<0::520>>}
+    end
   end
 
   setup do
@@ -80,6 +105,137 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
     config = Map.put(@config, :req_options, plug: fn _ -> raise "unexpected transport" end)
     %{request: req, wire: wire, config: config}
+  end
+
+  test "minimum proceeds are a canonical positive decimal string", %{
+    wire: w,
+    request: req,
+    config: config
+  } do
+    amount = w["min_sale_proceeds"]["amount"]
+    assert :ok = Xochi.validate_pull(QuoteResponse.from_json(w), req, NoSigning, config)
+
+    for invalid <- [String.to_integer(amount), "0" <> amount, "0", "+" <> amount, amount <> "\n"] do
+      q = w |> put_in(["min_sale_proceeds", "amount"], invalid) |> QuoteResponse.from_json()
+
+      assert {:error, {:authorization_mismatch, :long_tail_terms}} =
+               Xochi.validate_pull(q, req, NoSigning, config)
+
+      assert {:error, {:authorization_mismatch, :long_tail_terms}} =
+               Xochi.execute(config, q, NoSigning, req)
+    end
+  end
+
+  test "the wallet independently identifies the owner before either signature", %{
+    wire: w,
+    request: req,
+    config: config
+  } do
+    q = QuoteResponse.from_json(w)
+
+    for wallet <- [nil, __MODULE__, InvalidWallet, UnavailableWallet, OtherWallet] do
+      assert {:error, {:authorization_mismatch, :pull_from}} =
+               Xochi.validate_pull(q, req, wallet, config)
+
+      assert {:error, {:authorization_mismatch, :pull_from}} =
+               Xochi.sign_intent(q, wallet, req, config)
+
+      assert {:error, {:authorization_mismatch, :pull_from}} =
+               Xochi.execute(config, q, wallet, req)
+    end
+
+    for wallet <- [nil, InvalidWallet, UnavailableWallet] do
+      assert {:error, %Failure{reason: :invalid_request}} =
+               ExecuteXochiIntent.run(action_params(req), %{wallet: wallet, xochi_config: config})
+    end
+
+    refute_received {:sign, _}
+    assert {:ok, _} = Xochi.sign_intent(q, RecordingWallet, req, config)
+    assert_received {:sign, "Xochi"}
+    assert_received {:sign, "Permit2"}
+  end
+
+  test "action scales only the registered origin and checks the configured seller before signing",
+       %{wire: w, request: req, config: config} do
+    params = action_params(req)
+    # Both cases stop before signing. Only the pinned seller reaches the
+    # deliberately inconsistent composite order commitment.
+    invalid =
+      put_in(
+        w,
+        ["pull_authorization", "message", "witness", "orderId"],
+        "0x" <> String.duplicate("00", 32)
+      )
+
+    for {spender, reason} <- [{@seller, :pull_witness}, {permit2_spender(), :pull_spender}] do
+      wire = put_in(invalid, ["pull_authorization", "message", "spender"], spender)
+      ctx = action_context(config, wire)
+
+      assert {:error, %Failure{detail: {:authorization_mismatch, ^reason}}} =
+               ExecuteXochiIntent.run(params, ctx)
+
+      assert_received {:quoted, "1000000000000000000000"}
+    end
+
+    refute_received {:quoted, _}
+    refute_received :submitted
+    assert :error = Assets.fetch_decimals(42_161, req.from_token)
+
+    for wrong <- [
+          %{params | from_chain_id: 1},
+          %{params | from_token: OtherWallet.address()},
+          %{params | to_chain_id: 1},
+          Map.put(params, :swap_kind, "exact_output")
+        ] do
+      assert {:error, %Failure{reason: :route_unsupported}} =
+               ExecuteXochiIntent.run(wrong, %{wallet: NoSigning, xochi_config: config})
+    end
+
+    assert {:error, %Failure{detail: {:authorization_mismatch, :pull_spender}}} =
+             ExecuteXochiIntent.run(params, %{
+               wallet: NoSigning,
+               xochi_config: Map.delete(config, :long_tail_service)
+             })
+  end
+
+  defp action_params(request) do
+    ExecuteXochiIntentCase.base_params(%{
+      amount: "1000",
+      from_token: request.from_token,
+      to_token: request.to_token,
+      from_chain_id: request.from_chain_id,
+      to_chain_id: request.to_chain_id
+    })
+  end
+
+  defp action_context(config, wire) do
+    pid = self()
+
+    plug = fn conn ->
+      case conn.request_path do
+        "/api/intent/quote" ->
+          {body, conn} = XochiIntentFixture.quote_body(conn)
+          send(pid, {:quoted, body["from_amount"]})
+
+          response =
+            wire
+            |> put_in(["route", "settlement_type"], "stealth")
+            |> Map.put(
+              "eip712",
+              XochiIntentFixture.eip712(body, @output,
+                message: %{"deadline" => wire["expires_at"]}
+              )
+            )
+
+          Req.Test.json(conn, response)
+
+        _ ->
+          send(pid, :submitted)
+          raise "unexpected transport"
+      end
+    end
+
+    %{wallet: NoSigning, xochi_config: %{config | req_options: [plug: plug]}}
   end
 
   test "released seller is scoped to the configured deployment and chain", %{
@@ -223,6 +379,14 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       config
       | auth: {:route_mandate, %{"dest_network" => "eip155:8453", "recipient_mode" => 1}}
     }
+
+    assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+             Xochi.sign_intent(QuoteResponse.from_json(wire), RecordingWallet, req, config)
+
+    refute_received {:sign, _}
+
+    assert {:error, %Failure{reason: :route_mandate_transport_unavailable}} =
+             ExecuteXochiIntent.run(action_params(req), %{wallet: NoSigning, xochi_config: config})
 
     assert {:error, {:route_mandate_transport_unavailable, :quote}} =
              Xochi.quote_and_sign(config, req, NoSigning)

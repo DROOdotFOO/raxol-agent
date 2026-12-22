@@ -28,6 +28,19 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
 
   defp magic?(_), do: false
 
+  # Origin-only metadata from capability-routes-v2.json. Do not register
+  # MAGIC as a general solver asset or infer eligibility from discovery.
+  @spec source_decimals(map()) :: {:ok, 18} | :error
+  def source_decimals(%{to_chain_id: @base, to_token: token} = params) do
+    if magic?(params) and Assets.symbol_for(@base, token) == "WETH" and
+         Map.get(params, :swap_kind) in [nil, "exact_input"] and
+         Map.get(params, :settlement, "stealth") in ["public", "stealth"],
+       do: {:ok, 18},
+       else: :error
+  end
+
+  def source_decimals(_), do: :error
+
   # Reject a missing deployment before fetching a quote for a known sale.
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
   def preflight(config, request) do
@@ -95,7 +108,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
            request
        )
        when mode in ["public", "stealth"] do
-    minimum = Served.uint(amount)
+    minimum = proceeds_amount(amount)
     payout = Served.uint(guarantee)
 
     if Map.get(quote.sale, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
@@ -110,6 +123,14 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   end
 
   defp terms(_, _), do: {:error, {:authorization_mismatch, :long_tail_terms}}
+
+  # @xochi/signer requires a positive decimal string for this specific
+  # commitment. Other fields, including deadlines, can be JSON integers.
+  defp proceeds_amount(amount) when is_binary(amount) and byte_size(amount) <= 78 do
+    if Regex.match?(~r/\A[1-9][0-9]*\z/, amount), do: String.to_integer(amount)
+  end
+
+  defp proceeds_amount(_), do: nil
 
   defp bound?(quote, request, minimum, payout) do
     intent = quote.eip712_data["message"]

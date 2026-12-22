@@ -41,6 +41,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
   identifies the upstream deployment. All requests still target the Worker.
   Pass that config as the fourth argument to `validate_pull/4` or
   `sign_intent/4` for offline use. The three-argument forms refuse this sale.
+  The wallet module must identify the request owner via `address/0`.
   The seller window is pinned independently of discovery and the legacy solver
   list. This checks the Permit2 authorization, not settlement or deployed code.
 
@@ -417,7 +418,8 @@ defmodule Raxol.Payments.Protocols.Xochi do
   @spec sign_intent(QuoteResponse.t(), module(), QuoteRequest.t(), Client.config() | nil) ::
           {:ok, signed_intent()} | {:error, term()}
   def sign_intent(%QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request, config) do
-    with :ok <- validate_quote(quote_resp),
+    with :ok <- Client.validate_route_mode(config || %{}, :execute),
+         :ok <- validate_quote(quote_resp),
          :ok <- IntentValidation.validate(quote_resp, request),
          :ok <- PullAuthorization.validate(quote_resp, request, wallet, config),
          {:ok, signature} <- IntentValidation.sign(quote_resp, wallet),
