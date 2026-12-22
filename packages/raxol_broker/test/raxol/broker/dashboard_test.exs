@@ -6,6 +6,8 @@ defmodule Raxol.Broker.DashboardTest do
   """
   use ExUnit.Case, async: false
 
+  alias Raxol.Agent.BenchmarkProfile
+  alias Raxol.Broker.AgentTurn.Meter
   alias Raxol.Broker.{Dashboard, Executor, Heartbeat, Intent, Journal}
   alias Raxol.Broker.MCP.Fake
   alias Raxol.Broker.Policy.Context
@@ -145,6 +147,31 @@ defmodule Raxol.Broker.DashboardTest do
     {:ok, _model} = Raxol.Headless.get_model(id)
     :erlang.trace(dispatcher, false, [:receive])
     :ok
+  end
+
+  test "model usage and deterministic policy cost remain distinct", _ctx do
+    rates = %{"fixture" => %BenchmarkProfile{cost_per_mtok_in: 1.0, cost_per_mtok_out: 2.0}}
+    {:ok, meter} = Meter.start_link(rates: rates)
+
+    model = Dashboard.init(%{options: [dashboard: [meter: meter]]})
+
+    :ok =
+      Meter.record(meter, %{
+        model: "fixture",
+        usage: %{"prompt_tokens" => 100, "completion_tokens" => 50}
+      })
+
+    model = tick(model)
+    lines = Dashboard.lines(model)
+    assert Enum.any?(lines, &String.contains?(&1, "1 calls, 100 input tokens, 50 output tokens"))
+    assert Enum.any?(lines, &String.contains?(&1, "estimated USD 0.0002"))
+    assert "deterministic policy: $0.00 model cost" in lines
+
+    :ok = Meter.record(meter, %{model: "unpriced", usage: %{input_tokens: 0}})
+    lines = model |> tick() |> Dashboard.lines()
+    assert Enum.any?(lines, &String.contains?(&1, "100 input tokens, unknown output tokens"))
+    assert Enum.any?(lines, &String.contains?(&1, "estimated USD unknown"))
+    assert "deterministic policy: $0.00 model cost" in lines
   end
 
   test "headless shows an ASK within one frame, read-only: a sends nothing", ctx do

@@ -62,6 +62,7 @@ defmodule Raxol.Broker.Executor.Place do
   """
 
   alias Raxol.Agent.Secret
+  alias Raxol.Broker.AgentTurn.Lease
   alias Raxol.Broker.{Intent, Journal}
   alias Raxol.Broker.Executor.{Port, ProposalEvidence, Review, ReviewReceipt}
   alias Raxol.Broker.Executor.Port.ProposalSession
@@ -101,7 +102,8 @@ defmodule Raxol.Broker.Executor.Place do
   """
   @spec run(ReviewReceipt.t(), Intent.t(), String.t(), env()) :: outcome()
   def run(receipt, %Intent{} = intent, group_id, env) do
-    with :ok <- verify(receipt, env.key, intent, group_id),
+    with :ok <- Lease.check(env[:lease]),
+         :ok <- verify(receipt, env.key, intent, group_id),
          {:ok, tool, args} <- permitted_call(intent, env),
          :ok <- journal(group_id, placing_entry(env), env.journal) do
       {status, response} = guarded_send(tool, args, intent, env)
@@ -197,9 +199,16 @@ defmodule Raxol.Broker.Executor.Place do
        do: {:failed, %{"reason" => "proposal_session_changed", "not_sent" => true}}
 
   defp guarded_send(tool, args, intent, env) do
-    if is_integer(env[:deadline]) and System.monotonic_time(:millisecond) >= env.deadline,
-      do: {:failed, %{"reason" => "ask_timeout", "not_sent" => true}},
-      else: send_order(tool, args, intent, env)
+    cond do
+      Lease.check(env[:lease]) != :ok ->
+        {:failed, %{"reason" => "turn_deadline", "not_sent" => true}}
+
+      is_integer(env[:deadline]) and System.monotonic_time(:millisecond) >= env.deadline ->
+        {:failed, %{"reason" => "ask_timeout", "not_sent" => true}}
+
+      true ->
+        send_order(tool, args, intent, env)
+    end
   end
 
   defp order_outcome({:placed, response}, args, _intent, %{proposal_only: true}),
@@ -290,7 +299,9 @@ defmodule Raxol.Broker.Executor.Place do
   # `{:noproc, _}`: the client was already gone when the call was made
   # (`GenServer.call/3` exits `{:noproc, {GenServer, :call, _}}`), so no
   # request was written.
-  defp not_sent?(reason) when reason in [:proposal_session_changed, :ask_timeout], do: true
+  defp not_sent?(reason) when reason in [:proposal_session_changed, :ask_timeout, :turn_deadline],
+    do: true
+
   defp not_sent?({:port_down, {:noproc, _call}}), do: true
   defp not_sent?({:not_ready, _status}), do: true
   defp not_sent?({:connect_failed, _reason}), do: true

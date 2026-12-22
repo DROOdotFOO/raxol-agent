@@ -39,6 +39,16 @@ defmodule Raxol.Agent.Action.ToolConverter do
   # Max byte size for string argument values
   @max_arg_value_bytes 10_000
 
+  @doc false
+  def call_name(tool_call), do: Map.get(tool_call, "name") || Map.get(tool_call, :name)
+
+  @doc false
+  def call_args(tool_call),
+    do: Map.get(tool_call, "arguments") || Map.get(tool_call, :arguments, %{})
+
+  @doc false
+  def call_id(tool_call), do: Map.get(tool_call, "id") || Map.get(tool_call, :id)
+
   @doc """
   Dispatch an LLM tool call to the matching action module.
 
@@ -77,8 +87,8 @@ defmodule Raxol.Agent.Action.ToolConverter do
   @spec dispatch_tool_call(map(), [tool()], map()) ::
           {:ok, map()} | {:ok, map(), [effect()]} | {:error, term()}
   def dispatch_tool_call(tool_call, tools, context \\ %{}) do
-    name = Map.get(tool_call, "name") || Map.get(tool_call, :name)
-    raw_args = Map.get(tool_call, "arguments") || Map.get(tool_call, :arguments, %{})
+    name = call_name(tool_call)
+    raw_args = call_args(tool_call)
 
     with {:ok, tool} <- find_action(name, tools),
          {:ok, params} <- parse_arguments(raw_args, tool),
@@ -104,7 +114,7 @@ defmodule Raxol.Agent.Action.ToolConverter do
           action: tool,
           name: name,
           params: params,
-          call_id: Map.get(tool_call, "id") || Map.get(tool_call, :id)
+          call_id: call_id(tool_call)
         }
 
         hooks

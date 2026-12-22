@@ -569,6 +569,63 @@ The dashboard reads the processes registered under their default names;
 `config :raxol_broker, Raxol.Broker.Dashboard, executor: ..., journal: ...`
 names others.
 
+## Broker-hosted Agent turns
+
+Use `Raxol.Broker.AgentTurn.run/3` with the Broker read client and executor
+selected by the host. Pass a fresh prompt and a stable logical order ID to
+reuse across retries. The return value is the list of ordinary Agent stream
+events.
+
+```elixir
+events = Raxol.Broker.AgentTurn.run(
+  prompt,
+  %{client: read_client, executor: executor, account_number: account, intent_id: order_id},
+  backend: backend,
+  backend_opts: backend_opts,
+  meter: meter
+)
+```
+
+The hosted turn offers live, catalogued quote, filing, alert and scanner
+reads and the guarded equity proposal below. The host checks a fresh list
+on the authenticated HTTP session when advertising and sending reads. That
+request must return one successful, unambiguous catalog without a continuation
+cursor. A mixed read and proposal batch defers the proposal to the next model round
+so its provenance describes results already delivered to that model.
+
+Use an OpenAI-compatible configuration of `Raxol.Agent.Backend.HTTP` or
+a framework backend that accepts Agent function tool definitions and returns
+framework tool calls. The hosted entry point refuses built-in Anthropic,
+Kimi, Ollama and Lumo configurations before model invocation.
+
+The turn timeout bounds the initial proposal, including its connection
+setup. The live HTTP transport checks the turn and session after the TLS dial
+and before sending the request. A request already handed to the provider may
+have an unknown outcome and remains subject to Broker reconciliation.
+An ASK that has already parked starts the existing, separate human
+approval window.
+
+The frozen Robinhood catalog
+has no dedicated news read. News returned inside a supported external
+result, such as a filing exhibit, inherits that read’s source. A proposal
+after an external read requires Broker review or is denied by policy.
+The quote read exposes validated tickers and numeric last prices. The
+journal records a generated turn ID and ordered read IDs such as
+`get_sec_filing:1`. Repeated successful reads get distinct IDs.
+
+For dashboard metering, start `Raxol.Broker.AgentTurn.Meter` under the host’s
+supervision and supply the same process as `:meter` to the turn and the
+dashboard options. Optional `:rates` maps billed model names to Agent
+`BenchmarkProfile` input and output USD rates per million tokens. The
+dashboard shows in-memory model token totals and estimated cost separately
+from deterministic policy’s zero model cost. Each call represents one
+framework backend completion attempt, including an unresolved in-progress
+completion when its worker or host dies, even when the backend retries transport requests. Missing
+token counts or prices appear as unknown. Inclusive prompt counts already
+include cache hits, and separate cache counters add to the input total.
+The two-rate profile leaves cost unknown when actual usage includes cached
+tokens that need different rates.
+
 ## Equity proposals from an Agent turn
 
 Opt in to the sensitive proposal Action when the host has an authenticated

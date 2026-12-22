@@ -34,11 +34,13 @@ defmodule Raxol.Broker.Intent do
   Options common to every constructor:
 
     * `:provenance` (required) -- `:strategy`, `:llm`, `:human`, or
-      `{:untrusted, source}` with an atom or string source.
+      `{:untrusted, source}` with an atom or string source. The Broker-hosted
+      Agent supplies `{:model_turn, turn_id, sources}` from its read history.
     * `:strategy` -- the proposing strategy's name, an atom or string.
     * `:id` -- a caller-chosen identifier (string); random when omitted.
   """
 
+  alias Raxol.Broker.AgentTurn.Provenance
   alias Raxol.Broker.Plain
 
   @kinds [
@@ -68,7 +70,8 @@ defmodule Raxol.Broker.Intent do
           | :cancel
           | :decline
   @type side :: :buy | :sell
-  @type provenance :: :strategy | :llm | :human | {:untrusted, atom() | String.t()}
+  @type provenance ::
+          :strategy | :llm | :human | {:untrusted, atom() | String.t()} | Provenance.t()
   @type reason ::
           {:missing_option, :provenance}
           | {:invalid, atom(), term()}
@@ -279,8 +282,15 @@ defmodule Raxol.Broker.Intent do
       {:ok, value} when value in [:strategy, :llm, :human] -> {:ok, value}
       {:ok, {:untrusted, source} = value} when is_atom(source) -> {:ok, value}
       {:ok, {:untrusted, source} = value} when is_binary(source) -> {:ok, value}
-      {:ok, value} -> {:error, {:invalid, :provenance, value}}
+      {:ok, value} -> validate_model_turn(value)
       :error -> {:error, {:missing_option, :provenance}}
+    end
+  end
+
+  defp validate_model_turn(value) do
+    case Provenance.validate(value) do
+      {:ok, _turn} = valid -> valid
+      :error -> {:error, {:invalid, :provenance, value}}
     end
   end
 
