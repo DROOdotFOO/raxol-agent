@@ -3,7 +3,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
 
   alias Raxol.Payments.{Assets, EIP712}
   alias Raxol.Payments.Protocols.Xochi.EIP712, as: Served
-  alias Raxol.Payments.Protocols.Xochi.IntentValidation
+  alias Raxol.Payments.Protocols.Xochi.{IntentValidation, LongTailPayout}
   alias Raxol.Payments.Xochi.Client
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
 
@@ -44,9 +44,19 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   # Reject a missing deployment before fetching a quote for a known sale.
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
   def preflight(config, request) do
-    if magic?(request) and not trusted_service?(config),
-      do: {:error, {:authorization_mismatch, :pull_spender}},
-      else: :ok
+    cond do
+      magic?(request) and not trusted_service?(config) ->
+        {:error, {:authorization_mismatch, :pull_spender}}
+
+      match?(%{long_tail_payout: _}, config) ->
+        case source_decimals(request) do
+          {:ok, 18} -> LongTailPayout.preflight(config, request)
+          :error -> {:error, {:authorization_mismatch, :long_tail_payout}}
+        end
+
+      true ->
+        :ok
+    end
   end
 
   defp trusted_service?(%{base_url: "https://api.xochi.fi", long_tail_service: @service}),
@@ -76,8 +86,9 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
          :ok <- IntentValidation.validate(quote, request),
          {:ok, minimum} <- terms(quote, request),
          true <- pinned?(config, request.from_chain_id, pull["spender"], now, deadline),
-         :ok <- expiry(quote, request, now, deadline) do
-      witness(quote.intent_id, minimum, pull["witness"]["orderId"])
+         :ok <- expiry(quote, request, now, deadline),
+         :ok <- witness(quote.intent_id, minimum, pull["witness"]["orderId"]) do
+      LongTailPayout.validate(config, request, quote, minimum, now)
     else
       false -> {:error, {:authorization_mismatch, :pull_spender}}
       {:error, _} = error -> error

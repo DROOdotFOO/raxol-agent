@@ -56,7 +56,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   """
   @spec execute(t(), QuoteResponse.t()) :: result()
   def execute(payment, %QuoteResponse{} = quote) do
-    case Client.prepare_execution(payment.config) do
+    case Client.prepare_local_execution(payment.config) do
       {:ok, req} -> execute_allowed(payment, quote, req)
       {:error, reason} -> refuse_before_dispatch(payment, reason)
     end
@@ -95,7 +95,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   # The re-quote is held to the same method and floor checks. A refusal
   # releases the reservation and reports itself, not as an execute failure.
   defp retry(payment) do
-    with {:ok, req} <- Client.prepare_execution(payment.config),
+    with {:ok, req} <- Client.prepare_local_execution(payment.config),
          {:ok, quote} <- solvable_quote(payment.config, payment.request),
          :ok <-
            quote

@@ -86,6 +86,8 @@ defmodule Raxol.Payments.Xochi.Client do
   @type config :: %{
           :base_url => String.t(),
           optional(:auth) => auth(),
+          optional(:long_tail_payout) =>
+            :standard_stealth | {:standard_stealth, Raxol.Payments.Mandate.t()},
           optional(:long_tail_service) => {:riddler, String.t()},
           optional(:auth_token) => String.t() | Secret.t(),
           optional(:req_options) => keyword()
@@ -140,13 +142,31 @@ defmodule Raxol.Payments.Xochi.Client do
   tokens.
   """
   @spec execute(config(), ExecuteRequest.t()) :: {:ok, ExecuteResponse.t()} | error()
+  # A bare relay submission has no original request or quote to check.
+  # Local sign-and-execute callers dispatch their preflighted prepared request.
   def execute(config, %ExecuteRequest{} = request) do
-    with {:ok, req} <- prepare_execute_transport(config), do: execute_request(req, request)
+    with :ok <- allow_relay(config),
+         {:ok, req} <- prepare_execute_transport(config),
+         do: execute_request(req, request)
   end
+
+  defp allow_relay(%{long_tail_payout: _} = config) do
+    with :ok <- validate_route_mode(config, :execute),
+         do: {:error, {:authorization_mismatch, :long_tail_payout}}
+  end
+
+  defp allow_relay(_), do: :ok
 
   @doc false
   @spec prepare_execution(config()) :: {:ok, Req.Request.t()} | error()
   def prepare_execution(config) do
+    with :ok <- allow_relay(config), do: prepare_local_execution(config)
+  end
+
+  # Only for callers that subsequently run sign_intent/4 with this config.
+  @doc false
+  @spec prepare_local_execution(config()) :: {:ok, Req.Request.t()} | error()
+  def prepare_local_execution(config) do
     with {:ok, req} <- prepare_execute_transport(config),
          :ok <- Mandate.validate_preflight_steps(req),
          do: {:ok, req}

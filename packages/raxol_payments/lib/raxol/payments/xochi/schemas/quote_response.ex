@@ -72,7 +72,7 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
       can_solve: pick(json, ["can_solve", "canSolve"]) || false,
       to_amount: pick(json, ["to_amount", "toAmount"]),
       min_to_amount: pick(json, ["min_to_amount", "minToAmount"]),
-      xochi_fee: pick(json, ["xochi_fee", "xochiFee"]) || get_in(json, ["fee", "fee_amount"]),
+      xochi_fee: pick(json, ["xochi_fee", "xochiFee"]) || legacy_fee(json["fee"]),
       xochi_fee_rate: pick(json, ["xochi_fee_rate", "xochiFeeRate"]),
       estimated_gas_cost:
         pick(json, ["estimated_gas_cost", "estimatedGasCost", "estimated_gas_cost_usd"]),
@@ -91,6 +91,27 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
     }
   end
 
+  defp legacy_fee(%{"fee_amount" => amount}), do: amount
+  defp legacy_fee(_), do: nil
+
+  # The opt-in profile recognizes one Worker contract. Unknown fields (including
+  # extra deductions and conflicting aliases) must not disappear during parsing.
+  @standard_fields ~w(success can_solve intent_id quote_id from_amount to_amount min_to_amount
+    quote_kind execution_order payment_method expected_to_amount guaranteed_to_amount
+    delivery min_sale_proceeds recipient_address gasless settlement route expires_at expiry
+    expiry_basis eip712 pull_authorization claim_info settlement_options stream_topic
+    estimated_gas_cost market_impact route_cost xochi_fee xochi_fee_rate)
+
+  defp standard_wire?(%{"route" => route, "min_sale_proceeds" => proceeds} = json)
+       when is_map(route) and is_map(proceeds) do
+    Map.get(json, "success", true) == true and map_size(proceeds) == 4 and
+      Map.keys(route) --
+        ~w(from_chain_id to_chain_id settlement_type settlement expected_fill_seconds) == [] and
+      Map.keys(json) -- @standard_fields == []
+  end
+
+  defp standard_wire?(_), do: false
+
   # Preserve the presence of sale markers, even null or malformed ones.
   # Only the producer's canonical shape can pass long-tail validation.
   defp sale(json) do
@@ -100,10 +121,11 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
     if Enum.any?(markers, &Map.has_key?(json, &1)) or
          json["settlement"] == "liquidate_then_pay" or
          (is_map(route) and route["settlement"] == "liquidate_then_pay") do
-      Map.take(
-        json,
-        ~w(quote_kind execution_order min_sale_proceeds guaranteed_to_amount route expires_at settlement)
-      )
+      json
+      |> Map.take(~w(quote_kind execution_order min_sale_proceeds guaranteed_to_amount
+                     expected_to_amount delivery from_amount recipient_address gasless
+                     route expires_at settlement))
+      |> Map.put("standard_wire", standard_wire?(json))
     end
   end
 end

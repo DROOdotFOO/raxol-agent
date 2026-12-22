@@ -45,6 +45,18 @@ defmodule Raxol.Payments.Protocols.Xochi do
   The seller window is pinned independently of discovery and the legacy solver
   list. This checks the Permit2 authorization, not settlement or deployed code.
 
+  For the standard, non-gasless, exact-input stealth route only, opt in with
+  `long_tail_payout: :standard_stealth` in the same trusted config (the action's
+  `:xochi_config`). This requires the Worker's exact delivery and checks both
+  net amounts against the witnessed sale minimum after the included 35 bps.
+  It cannot prove fee completeness, execution enforcement or actual delivery.
+
+  Use `long_tail_payout: {:standard_stealth, mandate}` to also require a
+  host-selected human v2 mandate for this agent and recipient. The mandate is
+  verified locally and never sent. This does not reserve a call, authorize
+  delegation or change transport. Use `execute/4` for local execution. A
+  relay-only submission using this policy lacks the required quote and fails.
+
   ## Legacy origin-pull solver allowlist
 
   The origin pull authorizes the solver to collect funds from the agent wallet.
@@ -394,7 +406,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
           {:ok, Raxol.Payments.Xochi.Schemas.ExecuteResponse.t()}
           | {:error, term()}
   def execute(config, %QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
-    with {:ok, req} <- Client.prepare_execution(config),
+    with {:ok, req} <- Client.prepare_local_execution(config),
          {:ok, bundle} <- sign_intent(quote_resp, wallet, request, config) do
       execute_signed(req, bundle)
     end
@@ -432,6 +444,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
     do: {:error, {:cannot_solve, err || "no solver available"}}
 
   defp validate_quote(%QuoteResponse{can_solve: true}), do: :ok
+  defp validate_quote(%QuoteResponse{}), do: {:error, {:cannot_solve, "invalid quote"}}
 
   @doc """
   Buyer-side one-shot: `get_quote/2` then `sign_intent/3`.
