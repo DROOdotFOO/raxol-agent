@@ -54,6 +54,11 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     end
   end
 
+  defmodule ExitingWallet do
+    def address, do: exit({:noproc, :private_wallet_detail})
+    defdelegate sign_typed_data(domain, types, message), to: RecordingWallet
+  end
+
   setup do
     req =
       request(anvil_addr(),
@@ -124,6 +129,35 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert {:error, {:authorization_mismatch, :long_tail_terms}} =
                Xochi.execute(config, q, NoSigning, req)
     end
+  end
+
+  test "address callback exits are redacted before signing or transport", %{
+    wire: wire,
+    request: request,
+    config: config
+  } do
+    quote = QuoteResponse.from_json(wire)
+    pid = self()
+
+    plug = fn _ ->
+      send(pid, :transport_called)
+      raise "unexpected transport"
+    end
+
+    config = %{config | req_options: [plug: plug]}
+    refusal = {:error, {:authorization_mismatch, :pull_from}}
+
+    assert Xochi.validate_pull(quote, request, ExitingWallet, config) == refusal
+    assert Xochi.sign_intent(quote, ExitingWallet, request, config) == refusal
+    assert Xochi.execute(config, quote, ExitingWallet, request) == refusal
+
+    context = %{wallet: ExitingWallet, xochi_config: config}
+
+    assert ExecuteXochiIntent.run(action_params(request), context) ==
+             {:error, Failure.from({:invalid_wallet, :address})}
+
+    refute_received {:sign, _}
+    refute_received :transport_called
   end
 
   test "the wallet independently identifies the owner before either signature", %{

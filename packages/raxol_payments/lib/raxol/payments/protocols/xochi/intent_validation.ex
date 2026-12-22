@@ -48,17 +48,23 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
   @spec kind() :: TypedData.kind()
   def kind, do: @intent_kind
 
-  # Wallet implementations may raise when the identity is unavailable.
-  # Never include their exception or returned material in a refusal.
   @spec wallet_address(module()) :: {:ok, String.t()} | {:error, {:invalid_wallet, :address}}
   def wallet_address(wallet) do
-    address = wallet.address()
+    address = read_address(wallet)
 
     if Schemas.validate_eth_address(address) == :ok,
       do: {:ok, address},
       else: {:error, {:invalid_wallet, :address}}
+  end
+
+  # Wallets can raise or exit on a failed synchronous lookup. Keep callback
+  # failures private and leave validation outside this boundary.
+  defp read_address(wallet) do
+    wallet.address()
   rescue
-    _ -> {:error, {:invalid_wallet, :address}}
+    _ -> nil
+  catch
+    :exit, _ -> nil
   end
 
   @spec validate(QuoteResponse.t(), QuoteRequest.t()) :: :ok | {:error, term()}
