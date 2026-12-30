@@ -46,6 +46,9 @@ plugin = AgentPlugin.auto_pay(
 
 ## Wallet funding previews
 
+Wallet funding previews require a source checkout of `main`. Hex release 0.3.0
+does not include this feature.
+
 Call `Raxol.Payments.preview_wallet_funding/3` with `:trustware` for the
 optional Trustware REST estimate or `:xochi` for the public Xochi comparison
 preview. Both take a `Raxol.Payments.FundingPreview.Request` with the exact
@@ -126,6 +129,9 @@ runs from `preflight.exs` (local echo server, no funds) to
 `scripts/run_live_gates.sh` at the repository root (live settlement with real funds).
 
 ## Peer ramps
+
+Peer ramps require a source checkout of `main`. Hex release 0.3.0
+does not include this feature.
 
 `Raxol.Payments.Ramps.discover/2` and `preview/4` accept a validated snake_case
 `ramp/1` intent and trusted runtime context. The `payment_discover_ramps` and
