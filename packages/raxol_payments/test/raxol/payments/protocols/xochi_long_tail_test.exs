@@ -483,7 +483,12 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     config: config
   } do
     pid = self()
-    plug = fn _ -> send(pid, :transport_called) && raise "unexpected transport" end
+
+    plug = fn _ ->
+      send(pid, :transport_called)
+      raise "unexpected transport"
+    end
+
     untrusted = config |> Map.delete(:long_tail_service) |> Map.put(:req_options, plug: plug)
     refusal = {:error, {:authorization_mismatch, :pull_spender}}
 

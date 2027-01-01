@@ -11,7 +11,11 @@ defmodule Raxol.Payments.Protocols.XochiPullBindingTest do
 
   defmodule RaisingWallet do
     def address, do: raise("private wallet detail")
-    def sign_typed_data(_, _, _), do: send(self(), :signed) && {:ok, <<0::520>>}
+
+    def sign_typed_data(_, _, _) do
+      send(self(), :signed)
+      {:ok, <<0::520>>}
+    end
   end
 
   defmodule ExitingWallet do
@@ -21,6 +25,11 @@ defmodule Raxol.Payments.Protocols.XochiPullBindingTest do
 
   defmodule ThrowingWallet do
     def address, do: throw({:lookup_failed, :private_wallet_detail})
+    defdelegate sign_typed_data(domain, types, message), to: RaisingWallet
+  end
+
+  defmodule PaddedWallet do
+    def address, do: " " <> anvil_addr() <> "\n"
     defdelegate sign_typed_data(domain, types, message), to: RaisingWallet
   end
 
@@ -42,19 +51,31 @@ defmodule Raxol.Payments.Protocols.XochiPullBindingTest do
       }
 
       pid = self()
-      plug = fn _ -> send(pid, :transport_called) && raise "unexpected transport" end
+
+      plug = fn _ ->
+        send(pid, :transport_called)
+        raise "unexpected transport"
+      end
+
       config = %{base_url: "https://api.xochi.fi", auth: :none, req_options: [plug: plug]}
       request = request(anvil_addr())
       refusal = {:error, {:authorization_mismatch, :pull_from}}
 
       for wallet <- [AbsentWallet, RaisingWallet, ExitingWallet, ThrowingWallet] do
         assert Xochi.validate_pull(quote, request, wallet) == refusal
+        assert Xochi.validate_pull(quote, request, wallet, config) == refusal
         assert Xochi.sign_intent(quote, wallet, request) == refusal
+        assert Xochi.sign_intent(quote, wallet, request, config) == refusal
         assert Xochi.execute(config, quote, wallet, request) == refusal
       end
 
       refute_received :signed
       refute_received :transport_called
+
+      assert :ok = Xochi.validate_pull(quote, request, PaddedWallet, config)
+      assert {:ok, _} = Xochi.sign_intent(quote, PaddedWallet, request, config)
+      assert_received :signed
+      assert_received :signed
     end
   end
 
