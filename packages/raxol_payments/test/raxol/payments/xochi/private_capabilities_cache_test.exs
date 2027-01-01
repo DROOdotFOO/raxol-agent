@@ -225,6 +225,29 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     assert {nil, :miss} = PrivateCache.fetch(table, key)
   end
 
+  for {label, options, policy} <- [
+        {"a keyed caller", [headers: [{"x-api-key", "key"}]], "max-age=0"},
+        {"an anonymous caller refused with no-store", [], "private, no-store"}
+      ] do
+    @tag options: options, policy: policy
+    test "#{label} parks a cold outage", ctx do
+      Agent.update(ctx.mode, fn _ -> :down end)
+      config = ctx |> failing_server() |> Map.put(:req_options, ctx.options)
+
+      for _ <- 1..5, do: assert(Capabilities.get(config) == Capabilities.fallback())
+      assert :counters.get(ctx.fetches, 1) == 1
+      assert holders() == []
+
+      assert Capabilities.get(config, failure_ttl_ms: 0) == Capabilities.fallback()
+      assert :counters.get(ctx.fetches, 1) == 2
+
+      Agent.update(ctx.mode, fn _ -> :up end)
+      assert Capabilities.get(config).source == :fallback
+      assert %{source: :live} = Capabilities.get(config, failure_ttl_ms: 0)
+      assert :counters.get(ctx.fetches, 1) == 3
+    end
+  end
+
   test "requests that never repeat cannot grow the table without bound", ctx do
     config = server(ctx, fn _conn -> {"private, no-store", @legacy} end)
 
@@ -244,6 +267,22 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
       case Agent.get(ctx.mode, & &1) do
         :up -> reply(conn, respond.(conn))
         :down -> outage(conn)
+      end
+    end)
+  end
+
+  defp failing_server(ctx) do
+    CapabilitiesHTTP.start(fn conn ->
+      :counters.add(ctx.fetches, 1, 1)
+
+      case Agent.get(ctx.mode, & &1) do
+        :up ->
+          reply(conn, {"private, no-store", @legacy})
+
+        :down ->
+          conn
+          |> Plug.Conn.put_resp_header("cache-control", ctx.policy)
+          |> Plug.Conn.send_resp(503, "{}")
       end
     end)
   end

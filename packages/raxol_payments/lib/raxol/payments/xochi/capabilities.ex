@@ -308,7 +308,9 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   same TTL. Only an identical request reads it: another base URL, credential,
   header or option gets its own. While a refresh fails, that copy is served
   without its routes and the failure parks for the failure TTL. Negotiated
-  requests keep no private copy.
+  requests keep no private copy. A default request that fails with nothing
+  held, and that the shared cache did not park, parks privately for the
+  failure TTL.
   """
   @spec get(map() | nil, keyword()) :: t()
   def get(config, opts \\ [])
@@ -363,6 +365,11 @@ defmodule Raxol.Payments.Xochi.Capabilities do
        when outcome in [:failed, :unparked, :superseded] do
     caps = %{caps | routes: []}
     PrivateCache.put(slot, :failed, caps)
+    caps
+  end
+
+  defp settle_private({:unparked, caps}, :none, slot) do
+    PrivateCache.put(slot, :unavailable, caps)
     caps
   end
 

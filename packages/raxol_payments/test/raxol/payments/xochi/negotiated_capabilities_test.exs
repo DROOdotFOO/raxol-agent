@@ -404,7 +404,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
     send(adapter, :respond)
     assert_static_fallback(Task.await(restricted))
-    assert Capabilities.get(config) == live
+    assert Capabilities.get(config, failure_ttl_ms: 0) == live
     assert :counters.get(fetches, 1) == 4
   end
 
@@ -503,7 +503,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
       initial = Capabilities.get(config)
       assert {:error, %Jason.DecodeError{}} = Capabilities.fetch(config)
       assert_static_fallback(Capabilities.get(config, ttl_ms: 0))
-      assert Capabilities.get(config) == initial
+      assert Capabilities.get(config, failure_ttl_ms: 0) == initial
       assert Capabilities.get(config) == initial
       assert :counters.get(fetches, 1) == 4
     end
@@ -555,7 +555,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
   for failure <- [:partial_body, :corrupt_gzip] do
     @tag capture_log: true, failure: failure
-    test "a restricted #{failure} response refuses discovery and allows immediate recovery",
+    test "a restricted #{failure} response refuses discovery and parks nothing shared",
          %{failure: failure} do
       fetches = :counters.new(1, [])
 
@@ -596,7 +596,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
       end
 
       assert_static_fallback(Capabilities.get(config, ttl_ms: 0))
-      assert Capabilities.get(config) == live
+      assert Capabilities.get(config, failure_ttl_ms: 0) == live
       assert Capabilities.get(config) == live
       assert :counters.get(fetches, 1) == 4
     end
@@ -779,7 +779,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     end
   end
 
-  test "a refresh failure with unkeyed Vary discards stale legs and does not park" do
+  test "a refresh failure with unkeyed Vary discards stale legs and parks nothing shared" do
     test = self()
     {:ok, status} = start_supervised({Agent, fn -> 200 end})
 
@@ -804,7 +804,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
     Agent.update(status, fn _ -> 503 end)
     assert %{source: :fallback} = Capabilities.get(config, ttl_ms: 0)
     Agent.update(status, fn _ -> 200 end)
-    assert %{spec_version: "0.14.0"} = Capabilities.get(config)
+    assert %{spec_version: "0.14.0"} = Capabilities.get(config, failure_ttl_ms: 0)
     assert_received {:http, 200}
     assert_received {:http, 503}
     assert_received {:http, 200}
