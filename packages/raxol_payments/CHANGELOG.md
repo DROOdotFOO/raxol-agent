@@ -111,6 +111,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Relay client and Xochi agent-stream refuse a base_url by its parsed
   host, so `http://localhost@evil.example` is no longer accepted as local,
   and the refusal names the URL's origin only.
+- **Breaking: `Mandate.Store.put/2` verifies what it stores.** A mandate
+  whose signature does not recover to its `human_wallet`
+  (`:invalid_signature`, `:unauthorized_signer`), or whose `envelope_hash`
+  is not the hash of its own envelope (`:invalid_envelope_hash`), is refused
+  and nothing is written. It returned `:ok` for any signed struct.
+- **Breaking: a persisted mandate that fails the same check is dropped when
+  the Store replays its DETS file.** It is skipped without a log line and is
+  absent from `get/2` and both wallet indices. A record written by an earlier
+  release with a valid signature is replayed, completed with the fields this
+  release adds, and `put/2` completes one the same way.
+- **Breaking: `Mandate.from_envelope/1` decodes a legacy envelope strictly.**
+  The envelope must be an object with exactly `message` and `signature`, the
+  message must hold exactly the seven legacy fields, and no key may repeat.
+  Surplus or repeated keys were ignored. New refusals:
+  `:invalid_envelope_object`, `:duplicate_keys`,
+  `:invalid_legacy_message_fields` and, for an envelope naming a `version`
+  other than 2, `:unsupported_envelope`.
+- A caller-supplied `x-xochi-delegation` header is checked before the request
+  leaves: it must be one valid legacy envelope sent to the configured Xochi
+  origin, or the request stops with `:invalid_explicit_delegation` or
+  `:invalid_explicit_delegation_origin`.
+- `Xochi.Client.execute/2` does not follow a redirect. A 3xx answer to a
+  signed execute is reported as in doubt and reconciled by status, never sent
+  again.
+- **`Xochi.Capabilities.get/2` caches by endpoint and by who may read the
+  answer.** It kept one entry for every caller. A response is now shared
+  between callers only when the request is anonymous and unmodified and the
+  response says `Cache-Control: public` with no `Set-Cookie` and no `Vary`
+  beyond `authorization`, `x-api-key` and `x-xochi-spec`. Any other response
+  to a default (0.14) request is kept as a private copy that only an
+  identical request reads: another base URL, credential, header or Req option
+  gets its own. Both last five minutes (`:ttl_ms`). While a refresh fails, a
+  private copy is served without its routes and the failure parks for
+  `:failure_ttl_ms`. A shared entry is served stale only when the failing
+  response could itself be shared; an error marked `private` or `no-store`,
+  or one cut off mid-response, evicts it and yields the static registry. A
+  default request that fails with nothing held parks for `:failure_ttl_ms`,
+  shared when the failure could be and otherwise for that request alone. A
+  request served from the shared entry drops its older private copy.
+- `Xochi.Capabilities.parse/1`, and `get/2` and `fetch/2` without
+  `spec_version: "0.15"`, refuse a document whose `spec_version` is
+  `"0.15.0"` (`:error`, `:unparseable_capabilities`, the static registry from
+  `get/2`). Its chains and tokens were read before.
+- `Xochi.Capabilities.t()` gains `spec_version` and `routes`. A caller that
+  builds the map by hand must supply both.
 
 ### Added
 
@@ -138,6 +183,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `:refund_pending` stay non-terminal even when the server flags them
   terminal: `PollXochiStatus` keeps polling and keeps the reservation through
   `refund_pending`, and releases it at `refunded`.
+- Offline route mandates. `Raxol.Payments.Mandate.RouteIssuer.issue/3` signs
+  and stores a v2 mandate bound to one origin amount, destination asset,
+  recipient and payout floor, and is off unless
+  `config :raxol_payments, route_mandate_issuance: true`.
+  `Mandate.Check.select_for_route/4` selects one for an exact route and
+  `Mandate.RoutePayout.validate/4` checks a quote's integer payout against its
+  signed bounds. `payment_create_mandate` still issues legacy mandates only
+  and answers route fields with `:route_mandate_requires_local_issuer`.
+- Route mandates have no transport. A client config with
+  `auth: {:route_mandate, route}` is refused before any request with
+  `{:route_mandate_transport_unavailable, operation}`, and a v2 envelope in
+  `x-xochi-delegation` is refused the same way. No option enables it.
+- Xochi 0.15 route discovery, opt-in. `Xochi.Capabilities.fetch/2`, `get/2`
+  and `parse/2` take `spec_version: "0.15"`, sent as a query parameter or,
+  with `negotiation: :header`, as `x-xochi-spec`. Without it the request is
+  the 0.14 one sent before. `route_eligibility/4` answers, for an exact origin
+  asset, destination asset and privacy mode, whether a live document
+  advertises a preview quote, a firm quote or execution
+  (`t:Raxol.Payments.Xochi.Capabilities.route_outcome/0`). A 0.14 document
+  yields the routes that version implies. Two asset ids for one chain and
+  symbol disqualify every row that uses the pair. Discovery performs no quote
+  or execute request and enables none. Negotiated answers are cached only in
+  the shared form above, per negotiation form, and never as a private copy.
 
 ### Changed
 
