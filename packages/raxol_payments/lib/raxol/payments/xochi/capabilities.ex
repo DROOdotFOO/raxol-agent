@@ -412,25 +412,32 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         evict(snapshot)
         {:private, caps}
 
-      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, true} ->
-        if stale == :miss, do: discard_miss(snapshot)
-        {:refused, unavailable(negotiation != :default)}
-
-      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, false} ->
-        evict(snapshot)
-        {:refused, unavailable(negotiation != :default)}
-
-      {:error, _reason, false} ->
-        outcome = if evict(snapshot) == 1, do: :unparked, else: :superseded
-        {outcome, unavailable(negotiation != :default)}
-
-      {:error, _reason, true} ->
-        caps = degrade(stale, negotiation)
-
-        if store(snapshot, :failed, caps),
-          do: {:failed, caps},
-          else: {:superseded, unavailable(negotiation != :default)}
+      {:error, reason, shareable?} ->
+        failed_refresh(reason, shareable?, snapshot, stale, negotiation)
     end
+  end
+
+  defp failed_refresh(%Raxol.Payments.Req.Mandate.Refusal{}, true, snapshot, stale, form) do
+    if stale == :miss, do: discard_miss(snapshot)
+    {:refused, unavailable(form != :default)}
+  end
+
+  defp failed_refresh(%Raxol.Payments.Req.Mandate.Refusal{}, false, snapshot, _stale, form) do
+    evict(snapshot)
+    {:refused, unavailable(form != :default)}
+  end
+
+  defp failed_refresh(_reason, false, snapshot, _stale, form) do
+    outcome = if evict(snapshot) == 1, do: :unparked, else: :superseded
+    {outcome, unavailable(form != :default)}
+  end
+
+  defp failed_refresh(_reason, true, snapshot, stale, form) do
+    caps = degrade(stale, form)
+
+    if store(snapshot, :failed, caps),
+      do: {:failed, caps},
+      else: {:superseded, unavailable(form != :default)}
   end
 
   defp degrade({_state, caps, _at}, :default), do: %{caps | routes: []}
