@@ -71,7 +71,11 @@ defmodule Raxol.Broker.Intent do
           | :decline
   @type side :: :buy | :sell
   @type provenance ::
-          :strategy | :llm | :human | {:untrusted, atom() | String.t()} | Provenance.t()
+          :strategy
+          | :llm
+          | :human
+          | {:untrusted, atom() | String.t()}
+          | {:model_turn, String.t(), [String.t()]}
   @type reason ::
           {:missing_option, :provenance}
           | {:invalid, atom(), term()}
