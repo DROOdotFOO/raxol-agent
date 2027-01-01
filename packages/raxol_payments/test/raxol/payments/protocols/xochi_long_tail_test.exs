@@ -450,7 +450,12 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
           %{from_token: req.from_token <> " "},
           %{from_token: " " <> req.from_token},
           %{from_token: bare},
+          %{from_token: "0X" <> String.upcase(bare)},
+          %{from_token: String.upcase(bare)},
+          %{from_token: "\u00A0" <> req.from_token <> "\u2003"},
           %{from_chain_id: "42161"},
+          %{from_chain_id: "+42161"},
+          %{from_chain_id: "\u2003" <> "42161" <> "\u00A0"},
           %{from_chain_id: " 42161 ", from_token: "\n" <> req.from_token}
         ] do
       request = struct!(req, origin)
@@ -469,6 +474,30 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert {:error, _} = Xochi.execute(config, stripped, RecordingWallet, request)
     end
 
+    refute_received {:sign, _}
+  end
+
+  test "a respelled MAGIC origin without the trusted deployment stops before any quote", %{
+    request: req,
+    config: config
+  } do
+    pid = self()
+    plug = fn _ -> send(pid, :transport_called) && raise "unexpected transport" end
+    untrusted = config |> Map.delete(:long_tail_service) |> Map.put(:req_options, plug: plug)
+    refusal = {:error, {:authorization_mismatch, :pull_spender}}
+
+    for origin <- [
+          %{from_token: req.from_token <> " "},
+          %{from_token: "0X" <> String.upcase(String.slice(req.from_token, 2..-1//1))},
+          %{from_chain_id: "42161"},
+          %{from_chain_id: "+42161"}
+        ] do
+      request = struct!(req, origin)
+      assert LongTail.preflight(untrusted, request) == refusal
+      assert Xochi.quote_and_sign(untrusted, request, RecordingWallet) == refusal
+    end
+
+    refute_received :transport_called
     refute_received {:sign, _}
   end
 

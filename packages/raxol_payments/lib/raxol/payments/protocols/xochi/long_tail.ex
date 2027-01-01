@@ -20,26 +20,28 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   # Conversely a server cannot opt a different request into this seller policy.
   @spec required?(QuoteResponse.t(), QuoteRequest.t()) :: boolean()
   def required?(quote, request) do
-    not is_nil(quote.sale) or magic_origin?(request)
+    not is_nil(quote.sale) or magic_in_any_spelling?(request)
   end
 
-  # The legacy pull check trims and re-prefixes the origin before comparing it.
-  # Recognize every spelling it would accept, so none of them selects that path.
-  defp magic_origin?(%{from_chain_id: chain, from_token: token}) when is_binary(token),
+  # The legacy pull check trims and re-prefixes the origin token and reads the
+  # chain id from an integer or a decimal string. Recognize every spelling it
+  # would accept, of either half, so none of them selects that path.
+  defp magic_in_any_spelling?(%{from_chain_id: chain, from_token: token}) when is_binary(token),
     do: Served.uint(chain) == @arb and "0x" <> EIP712.normalize_address(token) == @magic
 
-  defp magic_origin?(_), do: false
+  defp magic_in_any_spelling?(_), do: false
 
-  defp magic?(%{from_chain_id: @arb, from_token: token}) when is_binary(token),
+  # The only spelling the sale itself accepts: integer chain id, 0x-prefixed token.
+  defp canonical_magic?(%{from_chain_id: @arb, from_token: token}) when is_binary(token),
     do: String.downcase(token) == @magic
 
-  defp magic?(_), do: false
+  defp canonical_magic?(_), do: false
 
   # Origin-only metadata from capability-routes-v2.json. Do not register
   # MAGIC as a general solver asset or infer eligibility from discovery.
   @spec source_decimals(map()) :: {:ok, 18} | :error
   def source_decimals(%{to_chain_id: @base, to_token: token} = params) do
-    if magic?(params) and Assets.symbol_for(@base, token) == "WETH" and
+    if canonical_magic?(params) and Assets.symbol_for(@base, token) == "WETH" and
          Map.get(params, :swap_kind) in [nil, "exact_input"] and
          Map.get(params, :settlement, "stealth") in ["public", "stealth"],
        do: {:ok, 18},
@@ -51,7 +53,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   # Reject a missing deployment before fetching a quote for a known sale.
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
   def preflight(config, request) do
-    if magic_origin?(request) and not trusted_service?(config),
+    if magic_in_any_spelling?(request) and not trusted_service?(config),
       do: {:error, {:authorization_mismatch, :pull_spender}},
       else: :ok
   end
@@ -119,7 +121,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
     payout = Served.uint(guarantee)
 
     if Map.get(quote.sale, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
-         magic?(request) and Assets.symbol_for(@base, request.to_token) == "WETH" and
+         canonical_magic?(request) and Assets.symbol_for(@base, request.to_token) == "WETH" and
          Assets.symbol_for(@arb, asset) == "WETH" and
          Map.get(route, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
          bound?(quote, request, minimum, payout) do
