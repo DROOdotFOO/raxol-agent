@@ -8,6 +8,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
   alias Raxol.Payments.Xochi.Schemas.{QuoteRequest, QuoteResponse}
 
   @refusal {:error, {:authorization_mismatch, :long_tail_payout}}
+  @over {:error, {:authorization_mismatch, :long_tail_max_fee}}
   @network "eip155:8453"
   @bps 10_000
 
@@ -21,9 +22,18 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
     total_usd surplus_share_pct)
 
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
-  def preflight(%{long_tail_payout: policy}, request) do
-    if policy?(policy) and standard?(request), do: :ok, else: @refusal
+  def preflight(%{long_tail_payout: policy} = config, request) do
+    cond do
+      not (policy?(policy) and standard?(request)) -> @refusal
+      max_fee_bps(config) == :error -> @over
+      true -> :ok
+    end
   end
+
+  defp max_fee_bps(%{long_tail_max_fee_bps: max}) when is_integer(max) and max in 0..@bps,
+    do: {:ok, max}
+
+  defp max_fee_bps(_), do: :error
 
   defp policy?(:standard_stealth), do: true
   defp policy?({:standard_stealth, %Mandate{}}), do: true
@@ -66,9 +76,13 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
          {:ok, gross, net} <- amounts(quote, request),
          {:ok, fee} <- fee(gross, quote.sale),
          true <- net == div(minimum * (gross - fee), gross),
+         {:ok, max} <- max_fee_bps(config),
+         {:fee, true} <- {:fee, fee * @bps <= max * gross},
          true <- authorized?(policy, request, recipient, net, quote, now) do
       :ok
     else
+      @over -> @over
+      {:fee, false} -> @over
       _ -> @refusal
     end
   end
@@ -140,8 +154,8 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
 
   defp fee(_, _), do: :error
 
-  # The gas floor is the producer's own figure with no ceiling of its own, so
-  # the origin amount is the only limit on the whole fee.
+  # The gas floor is the producer's own figure with no ceiling of its own. The
+  # caller's maximum total fee is what caps it.
   defp chargeable?(total, gross), do: total in 1..(gross - 1)//1
 
   defp gas_floor(%{"amount" => amount} = floor) when map_size(floor) == 2 do

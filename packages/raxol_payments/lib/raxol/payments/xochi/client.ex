@@ -88,6 +88,7 @@ defmodule Raxol.Payments.Xochi.Client do
           optional(:auth) => auth(),
           optional(:long_tail_payout) =>
             :standard_stealth | {:standard_stealth, Raxol.Payments.Mandate.t()},
+          optional(:long_tail_max_fee_bps) => 0..10_000,
           optional(:long_tail_service) => {:riddler, String.t()},
           optional(:auth_token) => String.t() | Secret.t(),
           optional(:req_options) => keyword()

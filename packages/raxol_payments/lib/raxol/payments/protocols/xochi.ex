@@ -47,7 +47,19 @@ defmodule Raxol.Payments.Protocols.Xochi do
 
   For the standard, non-gasless, exact-input stealth route only, opt in with
   `long_tail_payout: :standard_stealth` in the same trusted config (the action's
-  `:xochi_config`). This requires the Worker's exact delivery and a served
+  `:xochi_config`), together with `long_tail_max_fee_bps`, the largest total
+  fee you accept in basis points of the origin amount (an integer from 0 to
+  10000, no default):
+
+      %{long_tail_payout: :standard_stealth, long_tail_max_fee_bps: 40}
+
+  A missing or malformed maximum refuses with
+  `{:authorization_mismatch, :long_tail_max_fee}` before any quote is fetched,
+  and a quote whose total fee exceeds it refuses with the same reason before
+  any signature. The fee and the maximum are compared as integers in origin
+  units, so a fee one unit over is refused.
+
+  The profile also requires the Worker's exact delivery and a served
   `fee_breakdown` in origin units on the Standard tier: the solver, venue and
   routing rates must be exactly 18, 10 and 12 bps, price impact at most 150 bps,
   each layer the floored share of the origin amount at its rate, and the total
@@ -56,12 +68,12 @@ defmodule Raxol.Payments.Protocols.Xochi do
   leaves of the origin amount, rounded down. A breakdown for another tier or
   with a promo discount is refused.
 
-  The gas floor is the solver's own figure and is not independently verified
-  or capped: a quote whose gas floor takes most of the origin amount is
-  consistent and passes, and only the resulting guaranteed amount, which a
-  mandate's `min_net_out` can bound, limits it. `xochi_fee`, `xochi_fee_rate`,
-  `cost_bps` and `min_to_amount` are not checked. This cannot prove execution
-  enforcement or actual delivery.
+  The Standard schedule alone is 40 bps, so a lower maximum refuses every
+  quote. The gas floor is the solver's own figure and is not independently
+  verified: only `long_tail_max_fee_bps` limits it, and a small sale whose gas
+  floor exceeds the layered fee needs a higher maximum to pass. `xochi_fee`,
+  `xochi_fee_rate`, `cost_bps` and `min_to_amount` are not checked. This
+  cannot prove execution enforcement or actual delivery.
 
   Use `long_tail_payout: {:standard_stealth, mandate}` to also require a
   host-selected human v2 mandate for this agent and recipient. The mandate is

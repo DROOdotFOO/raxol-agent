@@ -569,7 +569,10 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
         })
         |> priced(@net)
 
-      %{req: req, w: w, strict: Map.put(config, :long_tail_payout, :standard_stealth)}
+      strict =
+        Map.merge(config, %{long_tail_payout: :standard_stealth, long_tail_max_fee_bps: 40})
+
+      %{req: req, w: w, strict: strict}
     end
 
     test "exact net agrees before both signatures and bare relay lacks proof", %{
@@ -706,16 +709,8 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       fee = w["fee_breakdown"]
       assert fee["total_fee"] == Integer.to_string(div(gross * 40, 10_000))
 
-      repriced = fn breakdown ->
-        total =
-          case breakdown do
-            %{"total_fee" => <<_, _::binary>> = total} -> String.to_integer(total)
-            _ -> div(gross * 40, 10_000)
-          end
-
-        net = div(24_450_000_000_000_000 * (gross - total), gross)
-        w |> Map.put("fee_breakdown", breakdown) |> priced(Integer.to_string(net))
-      end
+      repriced = &with_fee(w, req, &1)
+      c = %{c | long_tail_max_fee_bps: 10_000}
 
       assert :ok = Xochi.validate_pull(QuoteResponse.from_json(repriced.(fee)), req, NoSigning, c)
 
@@ -788,6 +783,71 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       refuse(priced(w, Integer.to_string(flat)), req, c)
     end
 
+    test "the caller's maximum total fee is required and caps the whole fee", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      over = {:error, {:authorization_mismatch, :long_tail_max_fee}}
+      quote = QuoteResponse.from_json(w)
+      echo = [plug: echo_plug(self())]
+
+      unset = Map.delete(c, :long_tail_max_fee_bps)
+
+      for config <- [
+            unset
+            | Enum.map(
+                [nil, -1, 10_001, 40.0, "40", :none],
+                &Map.put(c, :long_tail_max_fee_bps, &1)
+              )
+          ] do
+        assert LongTail.preflight(config, req) == over
+
+        assert Xochi.quote_and_sign(Map.put(config, :req_options, echo), req, RecordingWallet) ==
+                 over
+
+        assert Xochi.validate_pull(quote, req, RecordingWallet, config) == over
+        assert Xochi.sign_intent(quote, RecordingWallet, req, config) == over
+      end
+
+      refute_received {:req, _, _, _, _}
+
+      verdict = fn breakdown, cap ->
+        q = QuoteResponse.from_json(with_fee(w, req, breakdown))
+        config = %{c | long_tail_max_fee_bps: cap}
+        verdict = Xochi.validate_pull(q, req, RecordingWallet, config)
+
+        if verdict != :ok,
+          do: assert({:error, _} = Xochi.execute(config, q, RecordingWallet, req))
+
+        verdict
+      end
+
+      standard = w["fee_breakdown"]
+      assert verdict.(standard, 40) == :ok
+      assert verdict.(standard, 39) == over
+      assert verdict.(standard, 0) == over
+
+      at_fifty = fees(req.from_amount, %{"gas_floor" => "5000000000000000000"})
+      assert verdict.(at_fifty, 50) == :ok
+      one_wei_over = fees(req.from_amount, %{"gas_floor" => "5000000000000000001"})
+      assert verdict.(one_wei_over, 50) == over
+      assert verdict.(one_wei_over, 51) == :ok
+
+      most_of_it = fees(req.from_amount, %{"gas_floor" => "900000000000000000000"})
+      assert verdict.(most_of_it, 40) == over
+      assert verdict.(most_of_it, 8999) == over
+      assert verdict.(most_of_it, 9000) == :ok
+
+      impact = fees(req.from_amount, %{"price_impact_bps" => 9000})
+
+      for cap <- [40, 10_000] do
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} = verdict.(impact, cap)
+      end
+
+      refute_received {:sign, _}
+    end
+
     test "the captured producer quote passes in the stealth profile and its edits refuse", %{
       req: req,
       strict: c
@@ -814,6 +874,14 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert_received {:req, "POST", "/api/intent/execute", _, _}
       assert_received :wallet_signed
       assert_received :wallet_signed
+
+      below = %{c | long_tail_max_fee_bps: 39}
+
+      assert {:error, {:authorization_mismatch, :long_tail_max_fee}} =
+               Xochi.validate_pull(quote, request, SpyWallet, below)
+
+      assert {:error, {:authorization_mismatch, :long_tail_max_fee}} =
+               Xochi.sign_intent(quote, SpyWallet, request, below)
 
       for bad <- [
             priced(served, "24282467550000001"),
@@ -1290,6 +1358,19 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     }
     |> Map.merge(rates)
     |> Map.merge(Map.take(change, ~w(tier asset_class)))
+  end
+
+  defp with_fee(w, req, breakdown) do
+    gross = String.to_integer(req.from_amount)
+
+    total =
+      case breakdown do
+        %{"total_fee" => <<_, _::binary>> = total} -> String.to_integer(total)
+        _ -> div(gross * 40, 10_000)
+      end
+
+    net = div(24_450_000_000_000_000 * (gross - total), gross)
+    w |> Map.put("fee_breakdown", breakdown) |> priced(Integer.to_string(net))
   end
 
   defp priced(w, n) do
