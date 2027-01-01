@@ -42,7 +42,7 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
   @doc "Write only over the revision the caller read, so a late result cannot replace a newer one."
   @spec put(slot(), state(), map()) :: boolean()
   def put({table, key, nil}, state, caps) do
-    prune(table, state in @copies)
+    prune(table, key, state in @copies)
     :ets.insert_new(table, {key, make_ref(), entry(state, caps)})
   rescue
     ArgumentError -> false
@@ -51,10 +51,14 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
   def put({table, key, revision}, state, caps) do
     next = if state == :ok, do: make_ref(), else: revision
 
-    :ets.select_replace(table, [
-      {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}],
-       [{{:"$1", {:const, next}, {:const, entry(state, caps)}}}]}
-    ]) == 1
+    written? =
+      :ets.select_replace(table, [
+        {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}],
+         [{{:"$1", {:const, next}, {:const, entry(state, caps)}}}]}
+      ]) == 1
+
+    if written?, do: prune(table, key, state in @copies)
+    written?
   rescue
     ArgumentError -> false
   end
@@ -74,11 +78,15 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
 
   # A request that differs on every call never finds its row again. Copies
   # and parked failures are bounded apart, so failing callers cannot push out
-  # a copy another caller needs in the same outage.
-  defp prune(table, copies?) do
+  # a copy another caller needs in the same outage. A row can change class
+  # when it is rewritten, so every write bounds the class it lands in and
+  # leaves room for the row being written.
+  defp prune(table, {:private, writing}, copies?) do
     table
     |> :ets.select([{{{:private, :"$1"}, :_, {:"$2", :_, :"$3"}}, [], [{{:"$1", :"$2", :"$3"}}]}])
-    |> Enum.filter(fn {_digest, state, _at} -> state in @copies == copies? end)
+    |> Enum.filter(fn {digest, state, _at} ->
+      digest != writing and state in @copies == copies?
+    end)
     |> Enum.sort_by(&elem(&1, 2), :desc)
     |> Enum.drop(@limit - 1)
     |> Enum.each(fn {digest, _state, _at} -> :ets.delete(table, {:private, digest}) end)

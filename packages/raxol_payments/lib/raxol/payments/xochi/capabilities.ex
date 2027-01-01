@@ -367,7 +367,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     caps
   end
 
-  defp settle_private({:superseded, _caps} = result, {:ok, _held} = copy, slot, shared),
+  defp settle_private({:superseded, _caps} = result, copy, slot, shared),
     do: serve_shared(shared, slot, fn -> hold(result, copy, slot) end)
 
   defp settle_private(result, copy, slot, _shared), do: hold(result, copy, slot)
@@ -386,19 +386,30 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
   defp hold({_outcome, caps}, _copy, _slot), do: caps
 
-  defp serve_shared({table, key, {ttl, _failure_ttl, _started}}, slot, otherwise) do
-    now = System.monotonic_time(:millisecond)
-
-    case key && :ets.lookup(table, key) do
-      [{^key, _revision, {:ok, caps, at}}] when now - at < ttl ->
+  defp serve_shared(shared, slot, otherwise) do
+    case shared_document(shared) do
+      {:ok, caps} ->
         PrivateCache.delete(slot)
         caps
 
-      _ ->
+      :none ->
         otherwise.()
     end
+  end
+
+  # A document stored after the request began is newer than anything the
+  # request holds, whatever lifetime the caller asked for.
+  defp shared_document({_table, nil, _ttls}), do: :none
+
+  defp shared_document({table, key, {ttl, _failure_ttl, started}}) do
+    now = System.monotonic_time(:millisecond)
+
+    case :ets.lookup(table, key) do
+      [{^key, _revision, {:ok, caps, at}}] when at >= started or now - at < ttl -> {:ok, caps}
+      _ -> :none
+    end
   rescue
-    ArgumentError -> otherwise.()
+    ArgumentError -> :none
   end
 
   defp uncached(req, negotiation) do

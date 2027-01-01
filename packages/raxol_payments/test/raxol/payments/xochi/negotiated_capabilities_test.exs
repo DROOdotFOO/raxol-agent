@@ -307,7 +307,8 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
       assert Capabilities.get(config, ttl_ms: 0) == initial
       send(adapter, :respond)
-      assert_static_fallback(Task.await(task))
+      late = Task.await(task)
+      if newer == :public, do: assert(late == initial), else: assert_static_fallback(late)
 
       assert Capabilities.get(config) == initial
       assert Capabilities.get(config) == initial
