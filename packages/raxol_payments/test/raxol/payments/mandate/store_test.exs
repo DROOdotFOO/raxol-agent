@@ -2,7 +2,7 @@ defmodule Raxol.Payments.Mandate.StoreTest do
   use ExUnit.Case, async: false
 
   alias Raxol.Payments.Mandate
-  alias Raxol.Payments.Mandate.Store
+  alias Raxol.Payments.Mandate.{Check, Store}
 
   @test_privkey "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
 
@@ -217,6 +217,32 @@ defmodule Raxol.Payments.Mandate.StoreTest do
         assert [_one] = Store.list_for_member(m.human_wallet)
       after
         Application.delete_env(:raxol_payments, :mandate_store_path)
+        safe_stop_store()
+      end
+    end
+
+    @tag :tmp_dir
+    test "replays and presents a record persisted without the route field", %{tmp_dir: tmp} do
+      path = Path.join(tmp, "mandates.dets")
+      m = signed_mandate()
+      {:ok, envelope} = Mandate.to_envelope(m)
+
+      GenServer.stop(Store, :normal, 1_000)
+      {:ok, table} = :dets.open_file(:pre_route_mandates, type: :set, file: to_charlist(path))
+      :ok = :dets.insert(table, {m.envelope_hash, Map.delete(m, :route)})
+      :ok = :dets.close(table)
+
+      try do
+        {:ok, _} = Store.start_link(dets_path: path)
+
+        assert {:ok, persisted} = Store.get(m.envelope_hash)
+        assert [^persisted] = Store.list_for_agent(m.agent_wallet)
+        assert {:ok, ^persisted} = Check.select_for_scope("execute", m.agent_wallet)
+        assert Mandate.route(persisted) == nil
+        assert :ok = Mandate.verify(persisted)
+        assert {:ok, ^envelope} = Mandate.to_envelope(persisted)
+        assert :ok = Store.put(persisted)
+      after
         safe_stop_store()
       end
     end
