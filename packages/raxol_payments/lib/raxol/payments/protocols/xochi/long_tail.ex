@@ -20,8 +20,15 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   # Conversely a server cannot opt a different request into this seller policy.
   @spec required?(QuoteResponse.t(), QuoteRequest.t()) :: boolean()
   def required?(quote, request) do
-    not is_nil(quote.sale) or magic?(request)
+    not is_nil(quote.sale) or magic_origin?(request)
   end
+
+  # The legacy pull check trims and re-prefixes the origin before comparing it.
+  # Recognize every spelling it would accept, so none of them selects that path.
+  defp magic_origin?(%{from_chain_id: chain, from_token: token}) when is_binary(token),
+    do: Served.uint(chain) == @arb and "0x" <> EIP712.normalize_address(token) == @magic
+
+  defp magic_origin?(_), do: false
 
   defp magic?(%{from_chain_id: @arb, from_token: token}) when is_binary(token),
     do: String.downcase(token) == @magic
@@ -44,7 +51,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   # Reject a missing deployment before fetching a quote for a known sale.
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
   def preflight(config, request) do
-    if magic?(request) and not trusted_service?(config),
+    if magic_origin?(request) and not trusted_service?(config),
       do: {:error, {:authorization_mismatch, :pull_spender}},
       else: :ok
   end

@@ -404,6 +404,49 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
              Xochi.validate_pull(QuoteResponse.from_json(pin_only), legacy, NoSigning, config)
   end
 
+  test "a padded or retyped MAGIC origin cannot reach the legacy pin", %{
+    wire: w,
+    request: req,
+    config: config
+  } do
+    old = Application.fetch_env(:raxol_payments, :pull_solver_allowlist)
+    Application.put_env(:raxol_payments, :pull_solver_allowlist, [permit2_spender()])
+
+    on_exit(fn ->
+      case old do
+        {:ok, list} -> Application.put_env(:raxol_payments, :pull_solver_allowlist, list)
+        :error -> Application.delete_env(:raxol_payments, :pull_solver_allowlist)
+      end
+    end)
+
+    "0x" <> bare = req.from_token
+
+    for origin <- [
+          %{from_token: req.from_token <> " "},
+          %{from_token: " " <> req.from_token},
+          %{from_token: bare},
+          %{from_chain_id: "42161"},
+          %{from_chain_id: " 42161 ", from_token: "\n" <> req.from_token}
+        ] do
+      request = struct!(req, origin)
+
+      stripped =
+        w
+        |> Map.drop(~w(route execution_order min_sale_proceeds quote_kind))
+        |> Map.put("eip712", XochiIntentFixture.eip712(request, @output))
+        |> put_in(["pull_authorization", "message", "spender"], permit2_spender())
+        |> QuoteResponse.from_json()
+
+      assert {:error, _} = Xochi.validate_pull(stripped, request, RecordingWallet, config)
+      assert {:error, _} = Xochi.validate_pull(stripped, request, RecordingWallet)
+      assert {:error, _} = Xochi.sign_intent(stripped, RecordingWallet, request, config)
+      assert {:error, _} = Xochi.sign_intent(stripped, RecordingWallet, request)
+      assert {:error, _} = Xochi.execute(config, stripped, RecordingWallet, request)
+    end
+
+    refute_received {:sign, _}
+  end
+
   test "both delegated transports stop before adapter and wallet", %{
     wire: wire,
     request: req,
