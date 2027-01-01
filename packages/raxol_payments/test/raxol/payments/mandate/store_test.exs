@@ -84,6 +84,21 @@ defmodule Raxol.Payments.Mandate.StoreTest do
     end
   end
 
+  describe "put/2 with a mandate from an earlier release" do
+    test "completes the missing route field and hides its signature" do
+      m = signed_mandate()
+
+      earlier = m |> Map.delete(:route) |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+
+      assert :ok = Store.put(earlier)
+      assert {:ok, ^m} = Store.get(m.envelope_hash)
+
+      shown = inspect(Store.list_for_agent(m.agent_wallet))
+      assert shown =~ m.agent_wallet
+      refute shown =~ m.signature
+    end
+  end
+
   describe "get/1" do
     test "returns :error for unknown hash" do
       assert :error = Store.get(:crypto.strong_rand_bytes(32))
@@ -242,6 +257,31 @@ defmodule Raxol.Payments.Mandate.StoreTest do
         assert :ok = Mandate.verify(persisted)
         assert {:ok, ^envelope} = Mandate.to_envelope(persisted)
         assert :ok = Store.put(persisted)
+      after
+        safe_stop_store()
+      end
+    end
+
+    @tag :tmp_dir
+    test "completes a record persisted without the route field and hides its signature",
+         %{tmp_dir: tmp} do
+      path = Path.join(tmp, "mandates.dets")
+      m = signed_mandate()
+
+      GenServer.stop(Store, :normal, 1_000)
+      {:ok, table} = :dets.open_file(:pre_route_signature, type: :set, file: to_charlist(path))
+      :ok = :dets.insert(table, {m.envelope_hash, Map.delete(m, :route)})
+      :ok = :dets.close(table)
+
+      try do
+        {:ok, _} = Store.start_link(dets_path: path)
+
+        assert {:ok, ^m} = Store.get(m.envelope_hash)
+        assert [^m] = Store.list_for_agent(m.agent_wallet)
+
+        shown = inspect(Store.list_for_member(m.human_wallet))
+        assert shown =~ m.agent_wallet
+        refute shown =~ m.signature
       after
         safe_stop_store()
       end

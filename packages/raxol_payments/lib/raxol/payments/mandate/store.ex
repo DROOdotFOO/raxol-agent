@@ -173,7 +173,9 @@ defmodule Raxol.Payments.Mandate.Store do
   end
 
   @impl Raxol.Core.Behaviours.BaseManager
-  def handle_manager_call({:put, %Mandate{} = m}, _from, state) do
+  def handle_manager_call({:put, %Mandate{} = given}, _from, state) do
+    m = complete(given)
+
     case validate_record(m, m.envelope_hash) do
       :ok ->
         put_record(state, m)
@@ -228,6 +230,9 @@ defmodule Raxol.Payments.Mandate.Store do
     Dets.put(state.dets, hash, mandate)
   end
 
+  # A mandate built by an earlier release lacks the fields added since.
+  defp complete(%Mandate{} = mandate), do: struct(Mandate, Map.from_struct(mandate))
+
   # Private: secondary index maintenance
 
   defp drop_secondary_indices(tables, hash) do
@@ -246,7 +251,9 @@ defmodule Raxol.Payments.Mandate.Store do
   # Re-insert a record read back from disk into all three live ETS
   # tables, rebuilding the secondary indices. Passed to
   # `Raxol.Core.Stores.Dets.open!/3` as the per-record replay closure.
-  defp replay_record(tables, {hash, %Mandate{} = m}) do
+  defp replay_record(tables, {hash, %Mandate{} = persisted}) do
+    m = complete(persisted)
+
     if validate_record(m, hash) === :ok do
       :ets.insert(tables.primary, {hash, m})
       :ets.insert(tables.by_agent, {m.agent_wallet, hash})
