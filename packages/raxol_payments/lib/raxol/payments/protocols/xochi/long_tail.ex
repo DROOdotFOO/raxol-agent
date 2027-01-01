@@ -168,12 +168,13 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   defp id?(_, _), do: false
 
   # The Worker serves the integer `expires_at` and repeats it as an ISO 8601
-  # `expiry`. The integer is the term; the repeat may only agree with it.
+  # `expiry` in one form: UTC, millisecond precision, zero milliseconds. The
+  # integer is the term; the repeat may only be that rendering of it.
   defp same_instant?(expiry, expiry), do: true
 
-  defp same_instant?(iso, expiry) when is_binary(iso) do
-    case DateTime.from_iso8601(iso) do
-      {:ok, %DateTime{microsecond: {0, _}} = at, _offset} -> DateTime.to_unix(at) == expiry
+  defp same_instant?(iso, expiry) when is_binary(iso) and is_integer(expiry) do
+    case DateTime.from_unix(expiry) do
+      {:ok, at} -> iso == DateTime.to_iso8601(%{at | microsecond: {0, 3}})
       _ -> false
     end
   end

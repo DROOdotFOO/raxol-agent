@@ -253,5 +253,15 @@
       "bps": 189,
       "prices_observed_at": 1798409908
     }
+  },
+  "synthesized_worker_envelope": {
+    "_source": "Not captured. Fields the Worker quote handler adds around the producer reply, written from its builder at xochi eba5806a. xochi_fee and cost_bps repeat the captured fee_breakdown total_fee and total_bps.",
+    "success": true,
+    "xochi_fee": "3960000000000000000",
+    "xochi_fee_rate": "0.40%",
+    "cost_bps": 40,
+    "fee_denomination": "origin",
+    "gasless": false,
+    "stream_topic": "topic"
   }
 }
