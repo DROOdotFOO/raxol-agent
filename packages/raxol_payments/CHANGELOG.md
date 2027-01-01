@@ -146,7 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   private copy is served without its routes and the failure parks for
   `:failure_ttl_ms`. A shared entry is served stale only when the failing
   response could itself be shared; an error marked `private` or `no-store`,
-  or one cut off mid-response, evicts it and yields the static registry.
+  or one cut off mid-response, evicts it and yields the static registry. A
+  default request that fails with nothing held parks for `:failure_ttl_ms`,
+  shared when the failure could be and otherwise for that request alone. A
+  request served from the shared entry drops its older private copy.
 - `Xochi.Capabilities.parse/1`, and `get/2` and `fetch/2` without
   `spec_version: "0.15"`, refuse a document whose `spec_version` is
   `"0.15.0"` (`:error`, `:unparseable_capabilities`, the static registry from
