@@ -839,6 +839,21 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert verdict.(most_of_it, 8999) == over
       assert verdict.(most_of_it, 9000) == :ok
 
+      honest = with_fee(w, req, standard)
+      roomy = %{c | long_tail_max_fee_bps: 9000}
+
+      for larger <- [one_wei_over, most_of_it] do
+        short = with_fee(w, req, larger)["to_amount"]
+        assert String.to_integer(short) < String.to_integer(honest["to_amount"])
+        understated = QuoteResponse.from_json(priced(honest, short))
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.validate_pull(understated, req, RecordingWallet, roomy)
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.sign_intent(understated, RecordingWallet, req, roomy)
+      end
+
       impact = fees(req.from_amount, %{"price_impact_bps" => 9000})
 
       for cap <- [40, 10_000] do

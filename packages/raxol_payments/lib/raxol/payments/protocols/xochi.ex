@@ -57,7 +57,13 @@ defmodule Raxol.Payments.Protocols.Xochi do
   `{:authorization_mismatch, :long_tail_max_fee}` before any quote is fetched,
   and a quote whose total fee exceeds it refuses with the same reason before
   any signature. The fee and the maximum are compared as integers in origin
-  units, so a fee one unit over is refused.
+  units, so a fee one unit over is refused. The comparison is on the origin
+  side: the fee is the breakdown's `total_fee` against `from_amount`. The
+  guaranteed amount is separately held to the witnessed minimum times
+  `from_amount` less that same `total_fee`, over `from_amount`, rounded down,
+  so a quote cannot state a fee under the maximum while paying out as if a
+  larger one applied. That rounding can leave the payout up to one unit of
+  the destination token below the maximum's exact share.
 
   The profile also requires the Worker's exact delivery and a served
   `fee_breakdown` in origin units on the Standard tier: the solver, venue and
