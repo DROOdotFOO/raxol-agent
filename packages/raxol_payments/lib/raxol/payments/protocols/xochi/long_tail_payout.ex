@@ -11,17 +11,11 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
   @network "eip155:8453"
   @bps 10_000
 
-  # Volatile totals of the layered schedule, by the tier the breakdown names.
-  # The solver spread is never discounted. Only Standard is accepted here.
-  @tier_bps %{
-    "standard" => 40,
-    "trusted" => 35,
-    "verified" => 29,
-    "premium" => 25,
-    "institutional" => 22
-  }
-  @accepted_tiers ["standard"]
-  @solver_bps 18
+  # The Standard volatile schedule. Solver, venue and routing are fixed rates
+  # and price impact is whatever the producer states up to its cap.
+  @tier "standard"
+  @rates %{"solver" => 18, "venue" => 10, "routing" => 12}
+  @impact_cap_bps 150
   @breakdown_fields ~w(tier asset_class gas_floor solver_fee_bps solver_fee price_impact_bps
     price_impact venue_fee_bps venue_fee routing_fee_bps routing_fee total_bps total_fee
     total_usd surplus_share_pct)
@@ -120,20 +114,24 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
   defp canonical?(_), do: false
 
   # The fee comes from the served breakdown, in origin units. Each layer is
-  # the floored share of the gross at its rate, the rates are the tier's, and
-  # the total is the layers or the gas floor, whichever is larger. A breakdown
-  # carrying anything else, such as a promo discount, is not recognized.
+  # the floored share of the gross at its rate and the total is the layers or
+  # the gas floor, whichever is larger. A breakdown carrying anything else,
+  # such as another tier or a promo discount, is not recognized.
   defp fee(gross, %{"fee_denomination" => "origin", "fee_breakdown" => %{} = breakdown}) do
     with true <- Enum.sort(Map.keys(breakdown)) == Enum.sort(@breakdown_fields),
-         %{"tier" => tier, "asset_class" => "volatile", "gas_floor" => gas_floor} <- breakdown,
-         true <- tier in @accepted_tiers,
+         %{
+           "tier" => @tier,
+           "asset_class" => "volatile",
+           "gas_floor" => gas_floor,
+           "price_impact_bps" => impact
+         } <- breakdown,
+         true <- is_integer(impact) and impact in 0..@impact_cap_bps,
+         rates = Map.put(@rates, "price_impact", impact),
+         {:ok, layers} <- layers(gross, breakdown, rates),
          {:ok, floor} <- gas_floor(gas_floor),
-         {:ok, rates, layers} <- layers(gross, breakdown),
-         true <- rates.solver == @solver_bps,
-         true <- rates.solver + rates.venue + rates.routing == Map.fetch!(@tier_bps, tier),
          true <- breakdown["total_bps"] === Enum.sum(Map.values(rates)),
-         total = max(Enum.sum(layers), floor),
-         true <- units(breakdown["total_fee"]) == total and total in 1..(gross - 1)//1 do
+         total = max(layers, floor),
+         true <- units(breakdown["total_fee"]) == total and chargeable?(total, gross) do
       {:ok, total}
     else
       _ -> :error
@@ -141,6 +139,10 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
   end
 
   defp fee(_, _), do: :error
+
+  # The gas floor is the producer's own figure with no ceiling of its own, so
+  # the origin amount is the only limit on the whole fee.
+  defp chargeable?(total, gross), do: total in 1..(gross - 1)//1
 
   defp gas_floor(%{"amount" => amount} = floor) when map_size(floor) == 2 do
     case {units(amount), floor} do
@@ -151,22 +153,14 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
 
   defp gas_floor(_), do: :error
 
-  defp layers(gross, breakdown) do
-    read =
-      for name <- ~w(solver venue routing) ++ ["price_impact"] do
-        rate = breakdown[rate_field(name)]
-        {name, rate, units(breakdown[amount_field(name)])}
-      end
+  defp layers(gross, breakdown, rates) do
+    Enum.reduce_while(rates, {:ok, 0}, fn {name, rate}, {:ok, sum} ->
+      amount = div(gross * rate, @bps)
 
-    if Enum.all?(read, fn {_, rate, amount} ->
-         is_integer(rate) and rate in 0..@bps and amount == div(gross * rate, @bps)
-       end) do
-      [solver, venue, routing, impact] = Enum.map(read, &elem(&1, 1))
-      rates = %{solver: solver, venue: venue, routing: routing, impact: impact}
-      {:ok, rates, Enum.map(read, &elem(&1, 2))}
-    else
-      :error
-    end
+      if breakdown[rate_field(name)] === rate and units(breakdown[amount_field(name)]) == amount,
+        do: {:cont, {:ok, sum + amount}},
+        else: {:halt, :error}
+    end)
   end
 
   defp rate_field("price_impact"), do: "price_impact_bps"

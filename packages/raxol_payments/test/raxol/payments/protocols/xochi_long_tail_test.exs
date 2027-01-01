@@ -726,11 +726,18 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert :ok =
                Xochi.validate_pull(QuoteResponse.from_json(repriced.(floored)), req, NoSigning, c)
 
-      impact = fees(req.from_amount, %{"price_impact_bps" => 7})
-      assert impact["total_bps"] == 47
+      for {bps, total} <- [{7, 47}, {150, 190}] do
+        impact = fees(req.from_amount, %{"price_impact_bps" => bps})
+        assert impact["total_bps"] == total
 
-      assert :ok =
-               Xochi.validate_pull(QuoteResponse.from_json(repriced.(impact)), req, NoSigning, c)
+        assert :ok =
+                 Xochi.validate_pull(
+                   QuoteResponse.from_json(repriced.(impact)),
+                   req,
+                   NoSigning,
+                   c
+                 )
+      end
 
       for breakdown <- [
             fees(req.from_amount, %{
@@ -740,6 +747,11 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
             }),
             fees(req.from_amount, %{"venue_fee_bps" => 8, "routing_fee_bps" => 9}),
             fees(req.from_amount, %{"venue_fee_bps" => 11}),
+            fees(req.from_amount, %{"venue_fee_bps" => 12, "routing_fee_bps" => 10}),
+            fees(req.from_amount, %{"venue_fee_bps" => 0, "routing_fee_bps" => 22}),
+            fees(req.from_amount, %{"price_impact_bps" => 151}),
+            fees(req.from_amount, %{"price_impact_bps" => 9000}),
+            fees(req.from_amount, %{"price_impact_bps" => -1}),
             fees(req.from_amount, %{"solver_fee_bps" => 17, "venue_fee_bps" => 11}),
             fees(req.from_amount, %{"routing_fee_bps" => 0}),
             fees(req.from_amount, %{"asset_class" => "stable"}),
@@ -772,9 +784,8 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       refuse(Map.delete(w, "fee_denomination"), req, c)
       refuse(Map.delete(w, "fee_breakdown"), req, c)
 
-      # The fixed 35 bps a breakdown-less quote used to be held to is no longer a fee.
-      old = div(24_450_000_000_000_000 * 9965, 10_000)
-      refuse(priced(w, Integer.to_string(old)), req, c)
+      flat = div(24_450_000_000_000_000 * 9965, 10_000)
+      refuse(priced(w, Integer.to_string(flat)), req, c)
     end
 
     test "the captured producer quote passes in the stealth profile and its edits refuse", %{

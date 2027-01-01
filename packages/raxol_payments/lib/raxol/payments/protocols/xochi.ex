@@ -48,15 +48,20 @@ defmodule Raxol.Payments.Protocols.Xochi do
   For the standard, non-gasless, exact-input stealth route only, opt in with
   `long_tail_payout: :standard_stealth` in the same trusted config (the action's
   `:xochi_config`). This requires the Worker's exact delivery and a served
-  `fee_breakdown` in origin units on the Standard tier: each layer must be the
-  floored share of the origin amount at its rate, the solver, venue and routing
-  rates must add up to the tier's 40 bps, and the total must be those layers
-  plus any price impact, or the stated gas floor when that is larger. The
-  guaranteed amount must then equal the witnessed sale minimum scaled by what
-  the fee leaves of the origin amount, rounded down. A breakdown for another
-  tier or with a promo discount is refused. Fields outside the breakdown, such
-  as `xochi_fee` and `cost_bps`, are not compared with it. This cannot prove
-  execution enforcement or actual delivery.
+  `fee_breakdown` in origin units on the Standard tier: the solver, venue and
+  routing rates must be exactly 18, 10 and 12 bps, price impact at most 150 bps,
+  each layer the floored share of the origin amount at its rate, and the total
+  those layers, or the stated gas floor when that is larger. The guaranteed
+  amount must then equal the witnessed sale minimum scaled by what the fee
+  leaves of the origin amount, rounded down. A breakdown for another tier or
+  with a promo discount is refused.
+
+  The gas floor is the solver's own figure and is not independently verified
+  or capped: a quote whose gas floor takes most of the origin amount is
+  consistent and passes, and only the resulting guaranteed amount, which a
+  mandate's `min_net_out` can bound, limits it. `xochi_fee`, `xochi_fee_rate`,
+  `cost_bps` and `min_to_amount` are not checked. This cannot prove execution
+  enforcement or actual delivery.
 
   Use `long_tail_payout: {:standard_stealth, mandate}` to also require a
   host-selected human v2 mandate for this agent and recipient. The mandate is
