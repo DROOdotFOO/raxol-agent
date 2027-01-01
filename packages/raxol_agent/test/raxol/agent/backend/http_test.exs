@@ -34,6 +34,19 @@ defmodule Raxol.Agent.Backend.HTTPTest do
   end
 
   describe "complete/2" do
+    test "a billed HTTP failure preserves the public error and exposes reported usage" do
+      usage = %{"prompt_tokens" => 12, "completion_tokens" => 2}
+      body = %{"usage" => usage, "model" => "recorded-model", "error" => %{}}
+      plugin = fn req -> %{req | adapter: &{&1, Req.Response.new(status: 400, body: body)}} end
+      opts = [base_url: "http://offline.invalid", req_plugins: [plugin]]
+      messages = [%{role: :user, content: "Recorded failure"}]
+
+      assert {:error, {:http_error, 400, ^body} = error} = HTTP.complete(messages, opts)
+
+      assert {:error, ^error, %{usage: ^usage, model: "recorded-model"}} =
+               HTTP.complete_with_usage(messages, opts)
+    end
+
     test "accepts req_plugins option" do
       # Plugin that records it was called
       test_pid = self()

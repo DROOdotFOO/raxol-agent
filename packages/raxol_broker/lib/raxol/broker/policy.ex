@@ -22,8 +22,8 @@ defmodule Raxol.Broker.Policy do
   | `:daily_notional_cap` | DENY when today's notional plus this order is above the cap |
   | `:max_position_weight` | DENY a buy that would leave the position above that share of the portfolio |
   | `:review_warning` | ASK when the order's review returned any warning |
-  | `:untrusted_provenance` | ASK for every intent with `{:untrusted, source}` provenance |
-  | `:llm_ask_above` | ASK for an `:llm` or untrusted intent above `llm_ask_above`, or for every one when it is `:unset` |
+  | `:untrusted_provenance` | ASK for an intent with untrusted provenance or a hosted model turn with an external read |
+  | `:llm_ask_above` | ASK for a model or untrusted intent above `llm_ask_above`, or for every one when it is `:unset` |
 
   Caps are inclusive: an order exactly at a cap is allowed. Notional counts
   both buys and sells. Rules whose policy key is `:unset` abstain. A rule that
@@ -46,6 +46,7 @@ defmodule Raxol.Broker.Policy do
 
   alias Raxol.Agent.Authorization.{Engine, Verdict}
   alias Raxol.Agent.Authorization.Policy, as: Rule
+  alias Raxol.Broker.AgentTurn.Provenance
   alias Raxol.Broker.{Intent, PolicyFile}
   alias Raxol.Broker.Policy.Context
 
@@ -366,11 +367,17 @@ defmodule Raxol.Broker.Policy do
        when is_atom(source),
        do: Verdict.ask("Intent derived from untrusted input (" <> Atom.to_string(source) <> ").")
 
+  defp untrusted_provenance(%{intent: %Intent{provenance: {:model_turn, _turn, sources}}}) do
+    if Provenance.untrusted?(sources),
+      do: Verdict.ask("Intent follows a read with untrusted external content."),
+      else: Verdict.allow()
+  end
+
   defp untrusted_provenance(_input), do: Verdict.allow()
 
   defp llm_ask_above(%{intent: %Intent{provenance: provenance}} = input)
        when provenance == :llm or
-              (is_tuple(provenance) and elem(provenance, 0) == :untrusted) do
+              (is_tuple(provenance) and elem(provenance, 0) in [:untrusted, :model_turn]) do
     %{notional: {:ok, notional}, policy: %{llm_ask_above: threshold}} = input
     model_order(notional, threshold)
   end

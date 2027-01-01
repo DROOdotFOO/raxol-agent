@@ -81,15 +81,38 @@ defmodule Raxol.Agent.Backend.HTTP do
   # assistant prose.
   @impl true
   def complete(messages, opts \\ []) do
+    case complete_with_usage(messages, opts) do
+      {:error, reason, _usage} -> {:error, reason}
+      result -> result
+    end
+  end
+
+  @doc false
+  def complete_with_usage(messages, opts) do
     provider = detect_provider(opts)
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     plugins = Keyword.get(opts, :req_plugins, [])
     {url, headers, body} = build_request(provider, messages, opts)
 
-    with {:ok, response_body} <- do_request(url, headers, body, timeout, plugins) do
-      parse_response(provider, response_body)
+    case do_request(url, headers, body, timeout, plugins) do
+      {:ok, response_body} ->
+        case parse_response(provider, response_body) do
+          {:error, reason} -> failure_with_usage(reason, response_body)
+          result -> result
+        end
+
+      {:error, {:http_error, _status, response_body} = reason} ->
+        failure_with_usage(reason, response_body)
+
+      error ->
+        error
     end
   end
+
+  defp failure_with_usage(reason, %{"usage" => usage} = body) when is_map(usage),
+    do: {:error, reason, %{usage: usage, model: body["model"]}}
+
+  defp failure_with_usage(reason, _body), do: {:error, reason}
 
   # Precedence: explicit `:max_tokens` > `AI_MAX_TOKENS` > `@default_max_tokens`.
   defp default_max_tokens do
@@ -551,6 +574,9 @@ defmodule Raxol.Agent.Backend.HTTP do
 
   defp apply_plugins(req, plugins),
     do: Enum.reduce(plugins, req, fn plugin, acc -> plugin.(acc) end)
+
+  @doc false
+  def framework_tools?(opts), do: detect_provider(opts) == :openai
 
   defp detect_provider(opts) do
     case Keyword.get(opts, :provider) do

@@ -50,11 +50,13 @@ defmodule Raxol.Broker.Dashboard do
   It runs in the VM the broker runs in. It reads the processes registered
   under their default names; `config :raxol_broker, Raxol.Broker.Dashboard`
   (or a `:dashboard` keyword in the surface's options) names others:
-  `:executor`, `:journal`, `:strategies`, `:client`, `:heartbeat`.
+  `:executor`, `:journal`, `:strategies`, `:client`, `:heartbeat`. An
+  optional `:meter` names the hosted Agent turn's model usage process.
   """
 
   use Raxol.Core.Runtime.Application
 
+  alias Raxol.Broker.AgentTurn.Meter
   alias Raxol.Broker.{Executor, Halt, Heartbeat, Journal, Mode, Response, Snapshot}
   alias Raxol.Broker.MCP.Client
   alias Raxol.Broker.Strategy
@@ -75,6 +77,8 @@ defmodule Raxol.Broker.Dashboard do
       client: Keyword.get(config, :client, Client),
       operator: operator(environment, options),
       heartbeat: Keyword.get(config, :heartbeat, Heartbeat),
+      meter: Keyword.get(config, :meter),
+      usage: if(Keyword.has_key?(config, :meter), do: :unavailable),
       confirming_kill: false,
       in_flight: %{},
       errors: %{},
@@ -204,6 +208,7 @@ defmodule Raxol.Broker.Dashboard do
       ask_lines(model),
       ["", "recent decisions:"],
       decision_lines(model.decisions),
+      Meter.lines(model.usage),
       Enum.map(
         Enum.sort(Map.keys(model.errors)),
         fn operation ->
@@ -361,11 +366,17 @@ defmodule Raxol.Broker.Dashboard do
          Enum.map(Strategy.Supervisor.running(model.strategies), &elem(&1, 1))
        end}
     ]
+    |> with_meter(model.meter)
     |> Enum.reduce({model, []}, fn {operation, fun}, {model, effects} ->
       {model, next} = launch(model, operation, fun)
       {model, effects ++ next}
     end)
   end
+
+  defp with_meter(operations, nil), do: operations
+
+  defp with_meter(operations, meter),
+    do: operations ++ [{:meter, fn -> Meter.snapshot(meter) end}]
 
   defp launch_account(model),
     do: launch(model, :account, fn -> read_account(model).account end)
@@ -397,6 +408,12 @@ defmodule Raxol.Broker.Dashboard do
 
   defp complete(:journal, {:ok, mode, decisions}, model),
     do: {clear_error(%{model | mode: mode, decisions: decisions}, :journal), []}
+
+  defp complete(:meter, usage, model) when is_map(usage),
+    do: {clear_error(%{model | usage: usage}, :meter), []}
+
+  defp complete(:meter, {:error, _reason}, model),
+    do: {%{model | usage: :unavailable}, []}
 
   defp complete(:strategies, runners, model) when is_list(runners),
     do: {clear_error(%{model | runners: runners}, :strategies), []}

@@ -55,6 +55,8 @@ defmodule Raxol.Agent.Stream do
 
   - `:actions` -- list of Action modules available as tools
   - `:context` -- map handed to every tool call (default: `%{}`)
+  - `:deadline` -- optional absolute monotonic millisecond deadline for the
+    framework stream. Its consumer stops the worker when the stream closes.
   - `:max_iterations` -- loop guard (default: 10)
 
   With neither an executor nor a `:backend`, the stream is the single event
@@ -216,6 +218,7 @@ defmodule Raxol.Agent.Stream do
       actions: actions,
       context: context,
       max_iterations: max_iterations,
+      deadline: opts[:deadline],
       caller: caller,
       ref: ref
     }
@@ -227,10 +230,11 @@ defmodule Raxol.Agent.Stream do
       end)
 
     Stream.resource(
-      fn -> %{ref: ref, pid: pid, done: false} end,
+      fn -> %{ref: ref, pid: pid, done: false, deadline: config.deadline} end,
       &receive_react_event/1,
-      fn %{pid: p} ->
-        if Process.alive?(p), do: Process.exit(p, :normal)
+      fn %{pid: pid} ->
+        Process.unlink(pid)
+        Process.exit(pid, :kill)
       end
     )
   end
@@ -410,6 +414,8 @@ defmodule Raxol.Agent.Stream do
   defp receive_react_event(%{done: true} = state), do: {:halt, state}
 
   defp receive_react_event(%{ref: ref} = state) do
+    timeout = react_wait(state.deadline)
+
     receive do
       {:react_event, ^ref, event} ->
         case event do
@@ -421,9 +427,14 @@ defmodule Raxol.Agent.Stream do
       {:react_done, ^ref} ->
         {:halt, state}
     after
-      @react_timeout_ms -> {[{:error, :timeout}], %{state | done: true}}
+      timeout -> {[{:error, :timeout}], %{state | done: true}}
     end
   end
+
+  defp react_wait(deadline) when is_integer(deadline),
+    do: min(@react_timeout_ms, max(0, deadline - System.monotonic_time(:millisecond)))
+
+  defp react_wait(_deadline), do: @react_timeout_ms
 
   defp react_loop(_messages, iteration, %{max_iterations: max} = config)
        when iteration >= max do
@@ -431,7 +442,13 @@ defmodule Raxol.Agent.Stream do
   end
 
   defp react_loop(messages, iteration, config) do
-    case config.backend.complete(messages, config.opts) do
+    if react_wait(config.deadline) == 0,
+      do: emit(config, {:error, :timeout}),
+      else: react_iteration(messages, iteration, config)
+  end
+
+  defp react_iteration(messages, iteration, config) do
+    case completion(messages, config) do
       {:ok, %{tool_calls: tool_calls} = response}
       when is_list(tool_calls) and tool_calls != [] ->
         handle_tool_turn(messages, iteration, config, response, tool_calls)
@@ -461,6 +478,34 @@ defmodule Raxol.Agent.Stream do
     end
   end
 
+  # Observe attempts at the backend boundary, independently of public events.
+  defp completion(messages, %{context: %{completion_observer: observe}} = config)
+       when is_function(observe, 1) do
+    observe.(:started)
+
+    case complete_with_usage(config.backend, messages, config.opts) do
+      {:ok, response} = result ->
+        observe.({:finished, %{usage: Map.get(response, :usage), model: billed_model(response)}})
+        result
+
+      {:error, reason, usage} ->
+        observe.({:finished, usage})
+        {:error, reason}
+
+      {:error, _reason} = error ->
+        observe.({:finished, %{}})
+        error
+    end
+  end
+
+  defp completion(messages, config), do: config.backend.complete(messages, config.opts)
+
+  defp complete_with_usage(backend, messages, opts) do
+    if function_exported?(backend, :complete_with_usage, 2),
+      do: backend.complete_with_usage(messages, opts),
+      else: backend.complete(messages, opts)
+  end
+
   defp handle_tool_turn(messages, iteration, config, response, tool_calls) do
     turn_info = %{
       content: Map.get(response, :content, ""),
@@ -476,14 +521,15 @@ defmodule Raxol.Agent.Stream do
         config,
         {:tool_use,
          %{
-           name: Map.get(tc, "name"),
-           arguments: Map.get(tc, "arguments", %{}),
-           id: Map.get(tc, "id")
+           name: ToolConverter.call_name(tc),
+           arguments: ToolConverter.call_args(tc),
+           id: ToolConverter.call_id(tc)
          }}
       )
     end)
 
-    tool_messages = execute_tools(tool_calls, config)
+    tool_context = batch_context(config.context, tool_calls)
+    tool_messages = execute_tools(tool_calls, %{config | context: tool_context})
     emit(config, {:turn_complete, turn_info})
 
     assistant_msg = %{role: :assistant, content: format_tool_text(tool_calls)}
@@ -513,11 +559,17 @@ defmodule Raxol.Agent.Stream do
     send(caller, {:react_event, ref, event})
   end
 
+  defp batch_context(%{tool_batch_context: batch} = context, calls)
+       when is_function(batch, 2),
+       do: batch.(context, calls)
+
+  defp batch_context(context, _calls), do: context
+
   defp execute_tools(tool_calls, config) do
     Enum.map(tool_calls, fn tc ->
-      name = Map.get(tc, "name")
+      name = ToolConverter.call_name(tc)
       {result_map, msg} = dispatch_tool(name, tc, config)
-      emit(config, {:tool_result, Map.put(result_map, :id, Map.get(tc, "id"))})
+      emit(config, {:tool_result, Map.put(result_map, :id, ToolConverter.call_id(tc))})
       msg
     end)
   end
@@ -690,7 +742,7 @@ defmodule Raxol.Agent.Stream do
   defp format_tool_text(tool_calls) do
     names =
       Enum.map_join(tool_calls, ", ", fn tc ->
-        Map.get(tc, "name", "unknown")
+        ToolConverter.call_name(tc) || "unknown"
       end)
 
     "[Calling tools: #{names}]"
