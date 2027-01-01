@@ -59,6 +59,11 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     defdelegate sign_typed_data(domain, types, message), to: RecordingWallet
   end
 
+  defmodule ThrowingWallet do
+    def address, do: throw({:lookup_failed, :private_wallet_detail})
+    defdelegate sign_typed_data(domain, types, message), to: RecordingWallet
+  end
+
   setup do
     req =
       request(anvil_addr(),
@@ -158,6 +163,26 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
     refute_received {:sign, _}
     refute_received :transport_called
+  end
+
+  test "a throwing address callback is refused like any other unavailable wallet", %{
+    wire: wire,
+    request: request,
+    config: config
+  } do
+    quote = QuoteResponse.from_json(wire)
+    refusal = {:error, {:authorization_mismatch, :pull_from}}
+
+    assert Xochi.validate_pull(quote, request, ThrowingWallet, config) == refusal
+    assert Xochi.sign_intent(quote, ThrowingWallet, request, config) == refusal
+    assert Xochi.execute(config, quote, ThrowingWallet, request) == refusal
+
+    assert ExecuteXochiIntent.run(action_params(request), %{
+             wallet: ThrowingWallet,
+             xochi_config: config
+           }) == {:error, Failure.from({:invalid_wallet, :address})}
+
+    refute_received {:sign, _}
   end
 
   test "the wallet independently identifies the owner before either signature", %{

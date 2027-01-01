@@ -57,14 +57,12 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
       else: {:error, {:invalid_wallet, :address}}
   end
 
-  # Wallets can raise or exit on a failed synchronous lookup. Keep callback
-  # failures private and leave validation outside this boundary.
+  # Wallets can raise, exit or throw on a failed synchronous lookup. Keep
+  # callback failures private and leave validation outside this boundary.
   defp read_address(wallet) do
     wallet.address()
-  rescue
-    _ -> nil
   catch
-    :exit, _ -> nil
+    _kind, _reason -> nil
   end
 
   @spec validate(QuoteResponse.t(), QuoteRequest.t()) :: :ok | {:error, term()}
