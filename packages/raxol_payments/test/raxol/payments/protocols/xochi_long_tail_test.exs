@@ -59,6 +59,11 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     defdelegate sign_typed_data(domain, types, message), to: RecordingWallet
   end
 
+  defmodule ThrowingWallet do
+    def address, do: throw({:lookup_failed, :private_wallet_detail})
+    defdelegate sign_typed_data(domain, types, message), to: RecordingWallet
+  end
+
   setup do
     req =
       request(anvil_addr(),
@@ -158,6 +163,26 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
     refute_received {:sign, _}
     refute_received :transport_called
+  end
+
+  test "a throwing address callback is refused like any other unavailable wallet", %{
+    wire: wire,
+    request: request,
+    config: config
+  } do
+    quote = QuoteResponse.from_json(wire)
+    refusal = {:error, {:authorization_mismatch, :pull_from}}
+
+    assert Xochi.validate_pull(quote, request, ThrowingWallet, config) == refusal
+    assert Xochi.sign_intent(quote, ThrowingWallet, request, config) == refusal
+    assert Xochi.execute(config, quote, ThrowingWallet, request) == refusal
+
+    assert ExecuteXochiIntent.run(action_params(request), %{
+             wallet: ThrowingWallet,
+             xochi_config: config
+           }) == {:error, Failure.from({:invalid_wallet, :address})}
+
+    refute_received {:sign, _}
   end
 
   test "the wallet independently identifies the owner before either signature", %{
@@ -402,6 +427,78 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
     assert {:error, {:authorization_mismatch, :pull_spender}} =
              Xochi.validate_pull(QuoteResponse.from_json(pin_only), legacy, NoSigning, config)
+  end
+
+  test "a padded or retyped MAGIC origin cannot reach the legacy pin", %{
+    wire: w,
+    request: req,
+    config: config
+  } do
+    old = Application.fetch_env(:raxol_payments, :pull_solver_allowlist)
+    Application.put_env(:raxol_payments, :pull_solver_allowlist, [permit2_spender()])
+
+    on_exit(fn ->
+      case old do
+        {:ok, list} -> Application.put_env(:raxol_payments, :pull_solver_allowlist, list)
+        :error -> Application.delete_env(:raxol_payments, :pull_solver_allowlist)
+      end
+    end)
+
+    "0x" <> bare = req.from_token
+
+    for origin <- [
+          %{from_token: req.from_token <> " "},
+          %{from_token: " " <> req.from_token},
+          %{from_token: bare},
+          %{from_token: "0X" <> String.upcase(bare)},
+          %{from_token: String.upcase(bare)},
+          %{from_token: "\u00A0" <> req.from_token <> "\u2003"},
+          %{from_chain_id: "42161"},
+          %{from_chain_id: "+42161"},
+          %{from_chain_id: "\u2003" <> "42161" <> "\u00A0"},
+          %{from_chain_id: " 42161 ", from_token: "\n" <> req.from_token}
+        ] do
+      request = struct!(req, origin)
+
+      stripped =
+        w
+        |> Map.drop(~w(route execution_order min_sale_proceeds quote_kind))
+        |> Map.put("eip712", XochiIntentFixture.eip712(request, @output))
+        |> put_in(["pull_authorization", "message", "spender"], permit2_spender())
+        |> QuoteResponse.from_json()
+
+      assert {:error, _} = Xochi.validate_pull(stripped, request, RecordingWallet, config)
+      assert {:error, _} = Xochi.validate_pull(stripped, request, RecordingWallet)
+      assert {:error, _} = Xochi.sign_intent(stripped, RecordingWallet, request, config)
+      assert {:error, _} = Xochi.sign_intent(stripped, RecordingWallet, request)
+      assert {:error, _} = Xochi.execute(config, stripped, RecordingWallet, request)
+    end
+
+    refute_received {:sign, _}
+  end
+
+  test "a respelled MAGIC origin without the trusted deployment stops before any quote", %{
+    request: req,
+    config: config
+  } do
+    pid = self()
+    plug = fn _ -> send(pid, :transport_called) && raise "unexpected transport" end
+    untrusted = config |> Map.delete(:long_tail_service) |> Map.put(:req_options, plug: plug)
+    refusal = {:error, {:authorization_mismatch, :pull_spender}}
+
+    for origin <- [
+          %{from_token: req.from_token <> " "},
+          %{from_token: "0X" <> String.upcase(String.slice(req.from_token, 2..-1//1))},
+          %{from_chain_id: "42161"},
+          %{from_chain_id: "+42161"}
+        ] do
+      request = struct!(req, origin)
+      assert LongTail.preflight(untrusted, request) == refusal
+      assert Xochi.quote_and_sign(untrusted, request, RecordingWallet) == refusal
+    end
+
+    refute_received :transport_called
+    refute_received {:sign, _}
   end
 
   test "both delegated transports stop before adapter and wallet", %{

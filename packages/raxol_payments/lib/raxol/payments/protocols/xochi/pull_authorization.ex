@@ -102,7 +102,7 @@ defmodule Raxol.Payments.Protocols.Xochi.PullAuthorization do
        ) do
     case method do
       "erc3009" ->
-        validate_erc3009(pull, request, wallet.address())
+        validate_erc3009(pull, request, IntentValidation.lookup_address(wallet))
 
       "permit2" ->
         validate_permit2(pull, request.from_token, request.from_chain_id, ceiling(request))
