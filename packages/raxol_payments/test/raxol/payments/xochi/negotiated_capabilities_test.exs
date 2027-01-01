@@ -108,7 +108,9 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
         end
 
         expected_fetches =
-          if cache_control == "private, no-store", do: order, else: Enum.uniq(order)
+          if cache_control == "private, no-store",
+            do: private_fetches(order),
+            else: Enum.uniq(order)
 
         for name <- expected_fetches do
           assert_received {:request, actual}
@@ -294,9 +296,6 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
             3 ->
               refresh_response(conn, newer)
-
-            4 ->
-              producer_response(conn, @legacy)
           end
         end)
 
@@ -312,7 +311,7 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
 
       assert Capabilities.get(config) == initial
       assert Capabilities.get(config) == initial
-      assert :counters.get(fetches, 1) == if(newer == :private, do: 4, else: 3)
+      assert :counters.get(fetches, 1) == 3
     end
   end
 
@@ -881,6 +880,17 @@ defmodule Raxol.Payments.Xochi.NegotiatedCapabilitiesTest do
   defp compose(document) do
     endpoints = if document["spec_version"] == "0.15.0", do: @expanded, else: @legacy
     Map.merge(Map.take(endpoints, ["chains", "tokens"]), document)
+  end
+
+  defp private_fetches(order) do
+    {fetches, _seen} =
+      Enum.flat_map_reduce(order, false, fn
+        "default", true -> {[], true}
+        "default", false -> {["default"], true}
+        name, seen -> {[name], seen}
+      end)
+
+    fetches
   end
 
   defp options("default"), do: []

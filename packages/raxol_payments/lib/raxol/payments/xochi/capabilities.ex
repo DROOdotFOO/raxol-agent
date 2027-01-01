@@ -14,7 +14,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
   alias Raxol.Payments.{Assets, EIP712}
   alias Raxol.Payments.Tron.Address
-  alias Raxol.Payments.Xochi.Capabilities.Routes
+  alias Raxol.Payments.Xochi.Capabilities.{PrivateCache, Routes}
 
   @type vm_type :: :evm | :tvm | :svm
   @type role :: :origin | :destination
@@ -303,38 +303,87 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   window. Route eligibility expires with the successful response. A
   failed 0.15 request, including an explicit opt-in with no worker
   configured, yields an empty discovery matrix.
+
+  A default request whose response is not shared keeps a private copy for the
+  same TTL. Only an identical request reads it: another base URL, credential,
+  header or option gets its own. While a refresh fails, that copy is served
+  without its routes and the failure parks for the failure TTL. Negotiated
+  requests keep no private copy.
   """
   @spec get(map() | nil, keyword()) :: t()
   def get(config, opts \\ [])
 
   def get(%{base_url: _} = config, opts) do
     case prepare_fetch(config, opts) do
-      {:ok, req, negotiation, nil} ->
-        case get_capabilities(req, negotiation) do
-          {:ok, caps, _cacheable?} -> caps
-          {:error, _reason, _shareable?} -> unavailable(negotiation != :default)
-        end
-
-      {:ok, req, negotiation, key} ->
-        cached_or_refresh(key, req, negotiation, opts)
-
-      {:error, _} ->
-        unavailable(Keyword.get(opts, :spec_version) == "0.15")
+      {:ok, req, :default, key} -> default_get(req, key, ttls(opts))
+      {:ok, req, negotiation, nil} -> elem(uncached(req, negotiation), 1)
+      {:ok, req, negotiation, key} -> elem(shared_get(key, req, negotiation, ttls(opts)), 1)
+      {:error, _} -> unavailable(Keyword.get(opts, :spec_version) == "0.15")
     end
   end
 
   def get(_config, opts), do: unavailable(Keyword.get(opts, :spec_version) == "0.15")
 
-  defp cached_or_refresh(key, req, negotiation, opts) do
-    ttl = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
-    failure_ttl = Keyword.get(opts, :failure_ttl_ms, @default_failure_ttl_ms)
-    now = System.monotonic_time(:millisecond)
+  defp ttls(opts) do
+    {Keyword.get(opts, :ttl_ms, @default_ttl_ms),
+     Keyword.get(opts, :failure_ttl_ms, @default_failure_ttl_ms),
+     System.monotonic_time(:millisecond)}
+  end
 
+  # The default form keeps a private copy of a response the shared cache must
+  # not hold. Only the request that produced it can read that copy.
+  defp default_get(req, key, ttls) do
+    table = ensure_table()
+    private = PrivateCache.key(req)
+    {revision, held} = PrivateCache.fetch(table, private)
+
+    case PrivateCache.fresh(held, ttls) do
+      {:ok, caps} ->
+        caps
+
+      :stale ->
+        result = if key, do: shared_get(key, req, :default, ttls), else: uncached(req, :default)
+        settle_private(result, held, {table, private, revision})
+    end
+  end
+
+  defp settle_private({:public, caps}, _held, {table, private, _revision}) do
+    PrivateCache.delete(table, private)
+    caps
+  end
+
+  defp settle_private({:private, caps}, _held, slot) do
+    PrivateCache.put(slot, :ok, caps)
+    caps
+  end
+
+  defp settle_private({:failed, _caps}, {_state, caps, _at}, slot) do
+    caps = %{caps | routes: []}
+    PrivateCache.put(slot, :failed, caps)
+    caps
+  end
+
+  defp settle_private({_outcome, caps}, _held, _slot), do: caps
+
+  defp uncached(req, negotiation) do
+    case get_capabilities(req, negotiation) do
+      {:ok, caps, _cacheable?} ->
+        {:private, caps}
+
+      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, _} ->
+        {:refused, unavailable(negotiation != :default)}
+
+      {:error, _reason, _shareable?} ->
+        {:failed, unavailable(negotiation != :default)}
+    end
+  end
+
+  defp shared_get(key, req, negotiation, {ttl, failure_ttl, now}) do
     {table, revision, entry} = lookup(key)
 
     case entry do
-      {:ok, caps, fetched_at} when now - fetched_at < ttl -> caps
-      {:failed, caps, failed_at} when now - failed_at < failure_ttl -> caps
+      {:ok, caps, fetched_at} when now - fetched_at < ttl -> {:shared, caps}
+      {:failed, caps, failed_at} when now - failed_at < failure_ttl -> {:failed, caps}
       stale -> refresh(req, negotiation, {table, key, revision}, stale)
     end
   end
@@ -348,26 +397,30 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     case get_capabilities(req, negotiation) do
       {:ok, caps, true} ->
         store(snapshot, :ok, caps)
-        caps
+        {:public, caps}
 
       {:ok, caps, false} ->
         evict(snapshot)
-        caps
+        {:private, caps}
 
       {:error, %Raxol.Payments.Req.Mandate.Refusal{}, true} ->
         if stale == :miss, do: discard_miss(snapshot)
-        unavailable(negotiation != :default)
+        {:refused, unavailable(negotiation != :default)}
+
+      {:error, %Raxol.Payments.Req.Mandate.Refusal{}, false} ->
+        evict(snapshot)
+        {:refused, unavailable(negotiation != :default)}
 
       {:error, _reason, false} ->
         evict(snapshot)
-        unavailable(negotiation != :default)
+        {:failed, unavailable(negotiation != :default)}
 
       {:error, _reason, true} ->
         caps = degrade(stale, negotiation)
 
         if store(snapshot, :failed, caps),
-          do: caps,
-          else: unavailable(negotiation != :default)
+          do: {:failed, caps},
+          else: {:failed, unavailable(negotiation != :default)}
     end
   end
 
