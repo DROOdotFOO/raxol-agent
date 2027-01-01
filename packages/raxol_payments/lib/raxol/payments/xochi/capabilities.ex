@@ -343,27 +343,30 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
       :stale ->
         result = if key, do: shared_get(key, req, :default, ttls), else: uncached(req, :default)
-        settle_private(result, held, {table, private, revision})
+        settle_private(result, PrivateCache.copy(held), {table, private, revision})
     end
   end
 
-  defp settle_private({:public, caps}, _held, {table, private, _revision}) do
-    PrivateCache.delete(table, private)
+  # A read served from the shared entry supersedes the private copy, which
+  # would otherwise come back, older, in the next outage.
+  defp settle_private({outcome, caps}, _copy, slot) when outcome in [:shared, :public] do
+    PrivateCache.delete(slot)
     caps
   end
 
-  defp settle_private({:private, caps}, _held, slot) do
+  defp settle_private({:private, caps}, _copy, slot) do
     PrivateCache.put(slot, :ok, caps)
     caps
   end
 
-  defp settle_private({:failed, _caps}, {_state, caps, _at}, slot) do
+  defp settle_private({outcome, _caps}, {:ok, caps}, slot)
+       when outcome in [:failed, :unparked, :superseded] do
     caps = %{caps | routes: []}
     PrivateCache.put(slot, :failed, caps)
     caps
   end
 
-  defp settle_private({_outcome, caps}, _held, _slot), do: caps
+  defp settle_private({_outcome, caps}, _copy, _slot), do: caps
 
   defp uncached(req, negotiation) do
     case get_capabilities(req, negotiation) do
@@ -374,7 +377,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         {:refused, unavailable(negotiation != :default)}
 
       {:error, _reason, _shareable?} ->
-        {:failed, unavailable(negotiation != :default)}
+        {:unparked, unavailable(negotiation != :default)}
     end
   end
 
@@ -396,8 +399,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
     case get_capabilities(req, negotiation) do
       {:ok, caps, true} ->
-        store(snapshot, :ok, caps)
-        {:public, caps}
+        if store(snapshot, :ok, caps), do: {:public, caps}, else: {:private, caps}
 
       {:ok, caps, false} ->
         evict(snapshot)
@@ -412,15 +414,15 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         {:refused, unavailable(negotiation != :default)}
 
       {:error, _reason, false} ->
-        evict(snapshot)
-        {:failed, unavailable(negotiation != :default)}
+        outcome = if evict(snapshot) == 1, do: :unparked, else: :superseded
+        {outcome, unavailable(negotiation != :default)}
 
       {:error, _reason, true} ->
         caps = degrade(stale, negotiation)
 
         if store(snapshot, :failed, caps),
           do: {:failed, caps},
-          else: {:failed, unavailable(negotiation != :default)}
+          else: {:superseded, unavailable(negotiation != :default)}
     end
   end
 
@@ -706,7 +708,7 @@ defmodule Raxol.Payments.Xochi.Capabilities do
       {{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}], [true]}
     ])
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> 0
   end
 
   defp discard_miss({table, key, revision}) do

@@ -3,6 +3,7 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
 
   alias Raxol.Payments.Test.CapabilitiesHTTP
   alias Raxol.Payments.Xochi.Capabilities
+  alias Raxol.Payments.Xochi.Capabilities.PrivateCache
 
   @fixtures Path.expand("../../../fixtures/capabilities", __DIR__)
   @attestation "xochi-deposit-attestation:v3"
@@ -145,6 +146,83 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
 
     assert Capabilities.get(config) == newer
     assert :counters.get(ctx.fetches, 1) == 3
+  end
+
+  test "a read served from the shared entry retires the older private copy", ctx do
+    {:ok, answer} = Agent.start_link(fn -> {"private, no-store", "older"} end)
+
+    config =
+      server(ctx, fn _conn ->
+        {policy, version} = Agent.get(answer, & &1)
+        {policy, Map.put(@legacy, "deposit_attestation_version", version)}
+      end)
+
+    tuned = Map.put(config, :req_options, receive_timeout: 5_000)
+    assert Capabilities.get(tuned).deposit_attestation_version == "older"
+    Process.sleep(600)
+
+    Agent.update(answer, fn _ -> {"public, max-age=300", "newer"} end)
+    assert Capabilities.get(config).deposit_attestation_version == "newer"
+    assert Capabilities.get(tuned, ttl_ms: 500).deposit_attestation_version == "newer"
+    assert :counters.get(ctx.fetches, 1) == 2
+    assert holders() == [:shared]
+
+    Agent.update(ctx.mode, fn _ -> :down end)
+    stale = Capabilities.get(config, ttl_ms: 0)
+    assert stale.deposit_attestation_version == "newer"
+    assert Capabilities.get(tuned, ttl_ms: 0) == stale
+  end
+
+  test "a public answer that loses the shared entry is kept privately", ctx do
+    test = self()
+
+    config =
+      server(ctx, fn _conn ->
+        case :counters.get(ctx.fetches, 1) do
+          1 ->
+            {"public, max-age=300", @legacy}
+
+          2 ->
+            send(test, {:held, self()})
+
+            receive do
+              :respond ->
+                {"public, max-age=300", Map.put(@legacy, "deposit_attestation_version", "late")}
+            end
+
+          3 ->
+            {"public, max-age=300", Map.put(@legacy, "deposit_attestation_version", "first")}
+        end
+      end)
+
+    tuned = Map.put(config, :req_options, receive_timeout: 5_000)
+    Capabilities.get(config)
+    late = Task.async(fn -> Capabilities.get(config, ttl_ms: 0) end)
+    assert_receive {:held, handler}, 2_000
+
+    assert Capabilities.get(tuned, ttl_ms: 0).deposit_attestation_version == "first"
+    send(handler, :respond)
+    assert Task.await(late).deposit_attestation_version == "late"
+
+    assert Enum.sort(holders()) == [:private, :shared]
+    assert Capabilities.get(config).deposit_attestation_version == "late"
+    assert Capabilities.get(tuned).deposit_attestation_version == "first"
+    assert :counters.get(ctx.fetches, 1) == 3
+  end
+
+  test "a private copy is dropped only at the revision that was read" do
+    table = :ets.new(:private_copies, [:set, :public])
+    key = PrivateCache.key(Req.new(url: "https://api.xochi.fi/api/capabilities"))
+
+    assert PrivateCache.put({table, key, nil}, :ok, %{routes: []})
+    {read, {:ok, _, _}} = PrivateCache.fetch(table, key)
+    assert PrivateCache.put({table, key, read}, :ok, %{routes: [:newer]})
+
+    assert :ok = PrivateCache.delete({table, key, read})
+    assert {written, {:ok, %{routes: [:newer]}, _}} = PrivateCache.fetch(table, key)
+
+    assert :ok = PrivateCache.delete({table, key, written})
+    assert {nil, :miss} = PrivateCache.fetch(table, key)
   end
 
   test "requests that never repeat cannot grow the table without bound", ctx do

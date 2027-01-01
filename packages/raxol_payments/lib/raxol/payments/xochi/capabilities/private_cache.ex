@@ -4,7 +4,8 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
   @limit 64
 
   @type key :: {:private, <<_::256>>}
-  @type entry :: {:ok | :failed, map(), integer()}
+  @type state :: :ok | :failed | :unavailable
+  @type entry :: {state(), map(), integer()}
   @type slot :: {:ets.table(), key(), reference() | nil}
 
   @doc "Identify the effective request, including credentials, headers and steps."
@@ -25,13 +26,19 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
   @spec fresh(entry() | :miss, {integer(), integer(), integer()}) :: {:ok, map()} | :stale
   def fresh({:ok, caps, at}, {ttl, _failure_ttl, now}) when now - at < ttl, do: {:ok, caps}
 
-  def fresh({:failed, caps, at}, {_ttl, failure_ttl, now}) when now - at < failure_ttl,
-    do: {:ok, caps}
+  def fresh({state, caps, at}, {_ttl, failure_ttl, now})
+      when state in [:failed, :unavailable] and now - at < failure_ttl,
+      do: {:ok, caps}
 
   def fresh(_entry, _ttls), do: :stale
 
+  @doc "The last live document held, whether fresh, expired or parked behind a failure."
+  @spec copy(entry() | :miss) :: {:ok, map()} | :none
+  def copy({state, caps, _at}) when state in [:ok, :failed], do: {:ok, caps}
+  def copy(_entry), do: :none
+
   @doc "Write only over the revision the caller read, so a late result cannot replace a newer one."
-  @spec put(slot(), :ok | :failed, map()) :: boolean()
+  @spec put(slot(), state(), map()) :: boolean()
   def put({table, key, nil}, state, caps) do
     prune(table)
     :ets.insert_new(table, {key, make_ref(), entry(state, caps)})
@@ -50,9 +57,12 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
     ArgumentError -> false
   end
 
-  @spec delete(:ets.table(), key()) :: :ok
-  def delete(table, key) do
-    :ets.delete(table, key)
+  @doc "Drop the row the caller read and leave one written since."
+  @spec delete(slot()) :: :ok
+  def delete({_table, _key, nil}), do: :ok
+
+  def delete({table, key, revision}) do
+    :ets.select_delete(table, [{{:"$1", revision, :_}, [{:"=:=", :"$1", {:const, key}}], [true]}])
     :ok
   rescue
     ArgumentError -> :ok
