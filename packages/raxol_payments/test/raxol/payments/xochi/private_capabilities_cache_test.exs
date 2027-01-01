@@ -347,6 +347,29 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     assert :counters.get(ctx.fetches, 1) == 70
   end
 
+  test "outages and recoveries of changing callers keep both bounds", ctx do
+    config = server(ctx, fn _conn -> {"private, no-store", @legacy} end)
+    keyed = fn key -> Map.put(config, :req_options, headers: [{"x-api-key", "#{key}"}]) end
+
+    for cycle <- 1..3 do
+      callers = Enum.map(1..70, &keyed.({cycle, &1} |> inspect()))
+
+      Agent.update(ctx.mode, fn _ -> :down end)
+      for caller <- callers, do: assert(Capabilities.get(caller).source == :fallback)
+      assert_bounded()
+
+      Agent.update(ctx.mode, fn _ -> :up end)
+
+      for caller <- callers do
+        assert Capabilities.get(caller, failure_ttl_ms: 0).source == :live
+        assert_bounded()
+      end
+    end
+
+    assert %{copies: 64} = private_rows()
+    assert :counters.get(ctx.fetches, 1) == 420
+  end
+
   defp server(ctx, respond) do
     CapabilitiesHTTP.start(fn conn ->
       :counters.add(ctx.fetches, 1, 1)
@@ -393,6 +416,22 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     conn
     |> Plug.Conn.put_resp_content_type("application/json")
     |> Plug.Conn.send_resp(200, Jason.encode!(%{"source" => "live", "capabilities" => document}))
+  end
+
+  defp private_rows do
+    states =
+      for {{:private, _}, _revision, {state, _caps, _at}} <- :ets.tab2list(Capabilities),
+          do: state
+
+    parked = Enum.count(states, &(&1 == :unavailable))
+    %{copies: length(states) - parked, parked: parked}
+  end
+
+  defp assert_bounded do
+    %{copies: copies, parked: parked} = private_rows()
+    assert copies <= 64
+    assert parked <= 64
+    assert :ets.info(Capabilities, :size) <= 128
   end
 
   # Where a live document is held: the shared table rows or a private copy.
