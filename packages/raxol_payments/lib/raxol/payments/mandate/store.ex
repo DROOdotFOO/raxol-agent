@@ -246,7 +246,9 @@ defmodule Raxol.Payments.Mandate.Store do
   # Re-insert a record read back from disk into all three live ETS
   # tables, rebuilding the secondary indices. Passed to
   # `Raxol.Core.Stores.Dets.open!/3` as the per-record replay closure.
-  defp replay_record(tables, {hash, %Mandate{} = m}) do
+  defp replay_record(tables, {hash, %Mandate{} = persisted}) do
+    m = struct(Mandate, Map.from_struct(persisted))
+
     if validate_record(m, hash) === :ok do
       :ets.insert(tables.primary, {hash, m})
       :ets.insert(tables.by_agent, {m.agent_wallet, hash})

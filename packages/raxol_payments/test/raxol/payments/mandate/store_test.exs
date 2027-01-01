@@ -220,5 +220,30 @@ defmodule Raxol.Payments.Mandate.StoreTest do
         safe_stop_store()
       end
     end
+
+    @tag :tmp_dir
+    test "completes a record persisted without the route field and hides its signature",
+         %{tmp_dir: tmp} do
+      path = Path.join(tmp, "mandates.dets")
+      m = signed_mandate()
+
+      GenServer.stop(Store, :normal, 1_000)
+      {:ok, table} = :dets.open_file(:pre_route_signature, type: :set, file: to_charlist(path))
+      :ok = :dets.insert(table, {m.envelope_hash, Map.delete(m, :route)})
+      :ok = :dets.close(table)
+
+      try do
+        {:ok, _} = Store.start_link(dets_path: path)
+
+        assert {:ok, ^m} = Store.get(m.envelope_hash)
+        assert [^m] = Store.list_for_agent(m.agent_wallet)
+
+        shown = inspect(Store.list_for_member(m.human_wallet))
+        assert shown =~ m.agent_wallet
+        refute shown =~ m.signature
+      after
+        safe_stop_store()
+      end
+    end
   end
 end
