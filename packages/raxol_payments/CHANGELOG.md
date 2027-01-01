@@ -111,6 +111,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The Relay client and Xochi agent-stream refuse a base_url by its parsed
   host, so `http://localhost@evil.example` is no longer accepted as local,
   and the refusal names the URL's origin only.
+- **Breaking: `Mandate.Store.put/2` verifies what it stores.** A mandate
+  whose signature does not recover to its `human_wallet`
+  (`:invalid_signature`, `:unauthorized_signer`), or whose `envelope_hash`
+  is not the hash of its own envelope (`:invalid_envelope_hash`), is refused
+  and nothing is written. It returned `:ok` for any signed struct.
+- **Breaking: a persisted mandate that fails the same check is dropped when
+  the Store replays its DETS file.** It is skipped without a log line and is
+  absent from `get/2` and both wallet indices. A record written by an earlier
+  release with a valid signature is replayed, completed with the fields this
+  release adds.
+- **Breaking: `Mandate.from_envelope/1` decodes a legacy envelope strictly.**
+  The envelope must be an object with exactly `message` and `signature`, the
+  message must hold exactly the seven legacy fields, and no key may repeat.
+  Surplus or repeated keys were ignored. New refusals:
+  `:invalid_envelope_object`, `:duplicate_keys`,
+  `:invalid_legacy_message_fields` and, for an envelope naming a `version`
+  other than 2, `:unsupported_envelope`.
+- A caller-supplied `x-xochi-delegation` header is checked before the request
+  leaves: it must be one valid legacy envelope sent to the configured Xochi
+  origin, or the request stops with `:invalid_explicit_delegation` or
+  `:invalid_explicit_delegation_origin`.
+- `Xochi.Client.execute/2` does not follow a redirect. A 3xx answer to a
+  signed execute is reported as in doubt and reconciled by status, never sent
+  again.
 
 ### Added
 
@@ -138,6 +162,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `:refund_pending` stay non-terminal even when the server flags them
   terminal: `PollXochiStatus` keeps polling and keeps the reservation through
   `refund_pending`, and releases it at `refunded`.
+- Offline route mandates. `Raxol.Payments.Mandate.RouteIssuer.issue/3` signs
+  and stores a v2 mandate bound to one origin amount, destination asset,
+  recipient and payout floor, and is off unless
+  `config :raxol_payments, route_mandate_issuance: true`.
+  `Mandate.Check.select_for_route/4` selects one for an exact route and
+  `Mandate.RoutePayout.validate/4` checks a quote's integer payout against its
+  signed bounds. `payment_create_mandate` still issues legacy mandates only
+  and answers route fields with `:route_mandate_requires_local_issuer`.
+- Route mandates have no transport. A client config with
+  `auth: {:route_mandate, route}` is refused before any request with
+  `{:route_mandate_transport_unavailable, operation}`, and a v2 envelope in
+  `x-xochi-delegation` is refused the same way. No option enables it.
 
 ### Changed
 
