@@ -10,7 +10,21 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
   @refusal {:error, {:authorization_mismatch, :long_tail_payout}}
   @network "eip155:8453"
   @bps 10_000
-  @fee 35
+
+  # Volatile totals of the layered schedule, by the tier the breakdown names.
+  # The solver spread is never discounted. Only Standard is accepted here.
+  @tier_bps %{
+    "standard" => 40,
+    "trusted" => 35,
+    "verified" => 29,
+    "premium" => 25,
+    "institutional" => 22
+  }
+  @accepted_tiers ["standard"]
+  @solver_bps 18
+  @breakdown_fields ~w(tier asset_class gas_floor solver_fee_bps solver_fee price_impact_bps
+    price_impact venue_fee_bps venue_fee routing_fee_bps routing_fee total_bps total_fee
+    total_usd surplus_share_pct)
 
   @spec preflight(Client.config(), QuoteRequest.t()) :: :ok | {:error, term()}
   def preflight(%{long_tail_payout: policy}, request) do
@@ -56,7 +70,8 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
     with :ok <- preflight(config, request),
          {:ok, recipient} <- recipient(request),
          {:ok, gross, net} <- amounts(quote, request),
-         true <- consistent?(gross, minimum, net),
+         {:ok, fee} <- fee(gross, quote.sale),
+         true <- net == div(minimum * (gross - fee), gross),
          true <- authorized?(policy, request, recipient, net, quote, now) do
       :ok
     else
@@ -104,15 +119,67 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTailPayout do
 
   defp canonical?(_), do: false
 
-  # Producer rounds the fee in MAGIC first. Worker applies the proportion
-  # directly to the minimum WETH proceeds. Reject dust if the two disagree.
-  defp consistent?(gross, minimum, net) do
-    fee = div(gross * @fee, @bps)
-    retained = gross - fee
-
-    fee > 0 and net == div(minimum * retained, gross) and
-      net == div(minimum * (@bps - @fee), @bps)
+  # The fee comes from the served breakdown, in origin units. Each layer is
+  # the floored share of the gross at its rate, the rates are the tier's, and
+  # the total is the layers or the gas floor, whichever is larger. A breakdown
+  # carrying anything else, such as a promo discount, is not recognized.
+  defp fee(gross, %{"fee_denomination" => "origin", "fee_breakdown" => %{} = breakdown}) do
+    with true <- Enum.sort(Map.keys(breakdown)) == Enum.sort(@breakdown_fields),
+         %{"tier" => tier, "asset_class" => "volatile", "gas_floor" => gas_floor} <- breakdown,
+         true <- tier in @accepted_tiers,
+         {:ok, floor} <- gas_floor(gas_floor),
+         {:ok, rates, layers} <- layers(gross, breakdown),
+         true <- rates.solver == @solver_bps,
+         true <- rates.solver + rates.venue + rates.routing == Map.fetch!(@tier_bps, tier),
+         true <- breakdown["total_bps"] === Enum.sum(Map.values(rates)),
+         total = max(Enum.sum(layers), floor),
+         true <- units(breakdown["total_fee"]) == total and total in 1..(gross - 1)//1 do
+      {:ok, total}
+    else
+      _ -> :error
+    end
   end
+
+  defp fee(_, _), do: :error
+
+  defp gas_floor(%{"amount" => amount} = floor) when map_size(floor) == 2 do
+    case {units(amount), floor} do
+      {units, %{"usd" => usd}} when is_integer(units) and is_binary(usd) -> {:ok, units}
+      _ -> :error
+    end
+  end
+
+  defp gas_floor(_), do: :error
+
+  defp layers(gross, breakdown) do
+    read =
+      for name <- ~w(solver venue routing) ++ ["price_impact"] do
+        rate = breakdown[rate_field(name)]
+        {name, rate, units(breakdown[amount_field(name)])}
+      end
+
+    if Enum.all?(read, fn {_, rate, amount} ->
+         is_integer(rate) and rate in 0..@bps and amount == div(gross * rate, @bps)
+       end) do
+      [solver, venue, routing, impact] = Enum.map(read, &elem(&1, 1))
+      rates = %{solver: solver, venue: venue, routing: routing, impact: impact}
+      {:ok, rates, Enum.map(read, &elem(&1, 2))}
+    else
+      :error
+    end
+  end
+
+  defp rate_field("price_impact"), do: "price_impact_bps"
+  defp rate_field(name), do: name <> "_fee_bps"
+
+  defp amount_field("price_impact"), do: "price_impact"
+  defp amount_field(name), do: name <> "_fee"
+
+  defp units(s) when is_binary(s) and byte_size(s) <= 78 do
+    if Regex.match?(~r/\A(0|[1-9][0-9]*)\z/, s), do: String.to_integer(s)
+  end
+
+  defp units(_), do: nil
 
   defp authorized?(:standard_stealth, _, _, _, _, _), do: true
 

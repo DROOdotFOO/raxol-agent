@@ -100,7 +100,8 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
     quote_kind execution_order payment_method expected_to_amount guaranteed_to_amount
     delivery min_sale_proceeds recipient_address gasless settlement route expires_at expiry
     expiry_basis eip712 pull_authorization claim_info settlement_options stream_topic
-    estimated_gas_cost market_impact route_cost xochi_fee xochi_fee_rate)
+    estimated_gas_cost market_impact route_cost xochi_fee xochi_fee_rate cost_bps
+    fee_breakdown fee_denomination)
 
   defp standard_wire?(%{"route" => route, "min_sale_proceeds" => proceeds} = json)
        when is_map(route) and is_map(proceeds) do
@@ -124,7 +125,7 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
       json
       |> Map.take(~w(quote_kind execution_order min_sale_proceeds guaranteed_to_amount
                      expected_to_amount delivery from_amount recipient_address gasless
-                     route expires_at settlement))
+                     route expires_at settlement fee_breakdown fee_denomination))
       |> Map.put("standard_wire", standard_wire?(json))
     end
   end

@@ -47,9 +47,16 @@ defmodule Raxol.Payments.Protocols.Xochi do
 
   For the standard, non-gasless, exact-input stealth route only, opt in with
   `long_tail_payout: :standard_stealth` in the same trusted config (the action's
-  `:xochi_config`). This requires the Worker's exact delivery and checks both
-  net amounts against the witnessed sale minimum after the included 35 bps.
-  It cannot prove fee completeness, execution enforcement or actual delivery.
+  `:xochi_config`). This requires the Worker's exact delivery and a served
+  `fee_breakdown` in origin units on the Standard tier: each layer must be the
+  floored share of the origin amount at its rate, the solver, venue and routing
+  rates must add up to the tier's 40 bps, and the total must be those layers
+  plus any price impact, or the stated gas floor when that is larger. The
+  guaranteed amount must then equal the witnessed sale minimum scaled by what
+  the fee leaves of the origin amount, rounded down. A breakdown for another
+  tier or with a promo discount is refused. Fields outside the breakdown, such
+  as `xochi_fee` and `cost_bps`, are not compared with it. This cannot prove
+  execution enforcement or actual delivery.
 
   Use `long_tail_payout: {:standard_stealth, mandate}` to also require a
   host-selected human v2 mandate for this agent and recipient. The mandate is
