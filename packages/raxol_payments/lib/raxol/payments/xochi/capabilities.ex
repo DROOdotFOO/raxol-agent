@@ -338,42 +338,68 @@ defmodule Raxol.Payments.Xochi.Capabilities do
     table = ensure_table()
     private = PrivateCache.key(req)
     {revision, held} = PrivateCache.fetch(table, private)
+    slot = {table, private, revision}
+    shared = {table, key, ttls}
 
     case PrivateCache.fresh(held, ttls) do
       {:ok, caps} ->
         caps
 
+      {:parked, caps} ->
+        serve_shared(shared, slot, fn -> caps end)
+
       :stale ->
         result = if key, do: shared_get(key, req, :default, ttls), else: uncached(req, :default)
-        settle_private(result, PrivateCache.copy(held), {table, private, revision})
+        settle_private(result, PrivateCache.copy(held), slot, shared)
     end
   end
 
-  # A read served from the shared entry supersedes the private copy, which
-  # would otherwise come back, older, in the next outage.
-  defp settle_private({outcome, caps}, _copy, slot) when outcome in [:shared, :public] do
+  # A shared entry newer than the private slot governs: the slot is retired so
+  # its older copy cannot come back in the next outage.
+  defp settle_private({outcome, caps}, _copy, slot, _shared)
+       when outcome in [:shared, :public, :late] do
     PrivateCache.delete(slot)
     caps
   end
 
-  defp settle_private({:private, caps}, _copy, slot) do
+  defp settle_private({:private, caps}, _copy, slot, _shared) do
     PrivateCache.put(slot, :ok, caps)
     caps
   end
 
-  defp settle_private({outcome, _caps}, {:ok, caps}, slot)
+  defp settle_private({:superseded, _caps} = result, {:ok, _held} = copy, slot, shared),
+    do: serve_shared(shared, slot, fn -> hold(result, copy, slot) end)
+
+  defp settle_private(result, copy, slot, _shared), do: hold(result, copy, slot)
+
+  defp hold({outcome, _caps}, {:ok, caps}, slot)
        when outcome in [:failed, :unparked, :superseded] do
     caps = %{caps | routes: []}
     PrivateCache.put(slot, :failed, caps)
     caps
   end
 
-  defp settle_private({:unparked, caps}, :none, slot) do
+  defp hold({:unparked, caps}, :none, slot) do
     PrivateCache.put(slot, :unavailable, caps)
     caps
   end
 
-  defp settle_private({_outcome, caps}, _copy, _slot), do: caps
+  defp hold({_outcome, caps}, _copy, _slot), do: caps
+
+  defp serve_shared({table, key, {ttl, _failure_ttl, _started}}, slot, otherwise) do
+    now = System.monotonic_time(:millisecond)
+
+    case key && :ets.lookup(table, key) do
+      [{^key, _revision, {:ok, caps, at}}] when now - at < ttl ->
+        PrivateCache.delete(slot)
+        caps
+
+      _ ->
+        otherwise.()
+    end
+  rescue
+    ArgumentError -> otherwise.()
+  end
 
   defp uncached(req, negotiation) do
     case get_capabilities(req, negotiation) do
@@ -406,11 +432,10 @@ defmodule Raxol.Payments.Xochi.Capabilities do
 
     case get_capabilities(req, negotiation) do
       {:ok, caps, true} ->
-        if store(snapshot, :ok, caps), do: {:public, caps}, else: {:private, caps}
+        if store(snapshot, :ok, caps), do: {:public, caps}, else: {:late, caps}
 
       {:ok, caps, false} ->
-        evict(snapshot)
-        {:private, caps}
+        if evict(snapshot) == 1, do: {:private, caps}, else: {:late, caps}
 
       {:error, reason, shareable?} ->
         failed_refresh(reason, shareable?, snapshot, stale, negotiation)

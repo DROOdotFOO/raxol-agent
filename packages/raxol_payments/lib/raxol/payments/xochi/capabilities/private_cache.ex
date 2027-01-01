@@ -24,12 +24,13 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
     ArgumentError -> {nil, :miss}
   end
 
-  @spec fresh(entry() | :miss, {integer(), integer(), integer()}) :: {:ok, map()} | :stale
+  @spec fresh(entry() | :miss, {integer(), integer(), integer()}) ::
+          {:ok, map()} | {:parked, map()} | :stale
   def fresh({:ok, caps, at}, {ttl, _failure_ttl, now}) when now - at < ttl, do: {:ok, caps}
 
   def fresh({state, caps, at}, {_ttl, failure_ttl, now})
       when state in [:failed, :unavailable] and now - at < failure_ttl,
-      do: {:ok, caps}
+      do: {:parked, caps}
 
   def fresh(_entry, _ttls), do: :stale
 

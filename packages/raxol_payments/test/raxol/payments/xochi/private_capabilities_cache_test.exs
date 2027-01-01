@@ -173,7 +173,7 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     assert Capabilities.get(tuned, ttl_ms: 0) == stale
   end
 
-  test "a public answer that loses the shared entry is kept privately", ctx do
+  test "a public answer that loses the shared entry is returned and not kept", ctx do
     test = self()
 
     config =
@@ -186,12 +186,11 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
             send(test, {:held, self()})
 
             receive do
-              :respond ->
-                {"public, max-age=300", Map.put(@legacy, "deposit_attestation_version", "late")}
+              :respond -> {"public, max-age=300", versioned("late")}
             end
 
           3 ->
-            {"public, max-age=300", Map.put(@legacy, "deposit_attestation_version", "first")}
+            {"public, max-age=300", versioned("first")}
         end
       end)
 
@@ -204,9 +203,82 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     send(handler, :respond)
     assert Task.await(late).deposit_attestation_version == "late"
 
-    assert Enum.sort(holders()) == [:private, :shared]
-    assert Capabilities.get(config).deposit_attestation_version == "late"
+    assert holders() == [:shared]
+    assert Capabilities.get(config).deposit_attestation_version == "first"
     assert Capabilities.get(tuned).deposit_attestation_version == "first"
+    assert :counters.get(ctx.fetches, 1) == 3
+  end
+
+  for {late, first, holder} <- [
+        {"private, no-store", "public, max-age=300", :shared},
+        {"public, max-age=300", "private, no-store", :private}
+      ] do
+    @tag late: late, first: first, holder: holder
+    test "a late #{late} answer does not sit beside the #{first} one that beat it", ctx do
+      test = self()
+
+      config =
+        server(ctx, fn _conn ->
+          case :counters.get(ctx.fetches, 1) do
+            1 ->
+              send(test, {:held, self()})
+
+              receive do
+                :respond -> {ctx.late, versioned("late")}
+              end
+
+            2 ->
+              {ctx.first, versioned("first")}
+          end
+        end)
+
+      late = Task.async(fn -> Capabilities.get(config) end)
+      assert_receive {:held, handler}, 2_000
+
+      assert Capabilities.get(config).deposit_attestation_version == "first"
+      send(handler, :respond)
+      assert Task.await(late).deposit_attestation_version == "late"
+
+      assert holders() == [ctx.holder]
+      assert Capabilities.get(config).deposit_attestation_version == "first"
+      assert :counters.get(ctx.fetches, 1) == 2
+    end
+  end
+
+  test "a failure that lost its shared entry serves the newer shared document", ctx do
+    test = self()
+
+    config =
+      server(ctx, fn conn ->
+        case :counters.get(ctx.fetches, 1) do
+          1 ->
+            {"private, no-store", versioned("older")}
+
+          2 ->
+            send(test, {:held, self()})
+
+            receive do
+              :respond -> outage(conn)
+            end
+
+          3 ->
+            {"public, max-age=300", versioned("newer")}
+        end
+      end)
+
+    tuned = Map.put(config, :req_options, receive_timeout: 5_000)
+    assert Capabilities.get(tuned).deposit_attestation_version == "older"
+    Process.sleep(600)
+
+    failing = Task.async(fn -> Capabilities.get(tuned, ttl_ms: 500) end)
+    assert_receive {:held, handler}, 2_000
+    newer = Capabilities.get(config)
+    assert newer.deposit_attestation_version == "newer"
+
+    send(handler, :respond)
+    assert Task.await(failing) == newer
+    assert holders() == [:shared]
+    assert Capabilities.get(tuned) == newer
     assert :counters.get(ctx.fetches, 1) == 3
   end
 
@@ -285,6 +357,8 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
       end
     end)
   end
+
+  defp versioned(version), do: Map.put(@legacy, "deposit_attestation_version", version)
 
   defp failing_server(ctx) do
     CapabilitiesHTTP.start(fn conn ->
