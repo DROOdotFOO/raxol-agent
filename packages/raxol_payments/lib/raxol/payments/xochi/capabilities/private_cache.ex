@@ -2,6 +2,7 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
   @moduledoc false
 
   @limit 64
+  @copies [:ok, :failed]
 
   @type key :: {:private, <<_::256>>}
   @type state :: :ok | :failed | :unavailable
@@ -34,13 +35,13 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
 
   @doc "The last live document held, whether fresh, expired or parked behind a failure."
   @spec copy(entry() | :miss) :: {:ok, map()} | :none
-  def copy({state, caps, _at}) when state in [:ok, :failed], do: {:ok, caps}
+  def copy({state, caps, _at}) when state in @copies, do: {:ok, caps}
   def copy(_entry), do: :none
 
   @doc "Write only over the revision the caller read, so a late result cannot replace a newer one."
   @spec put(slot(), state(), map()) :: boolean()
   def put({table, key, nil}, state, caps) do
-    prune(table)
+    prune(table, state in @copies)
     :ets.insert_new(table, {key, make_ref(), entry(state, caps)})
   rescue
     ArgumentError -> false
@@ -70,14 +71,15 @@ defmodule Raxol.Payments.Xochi.Capabilities.PrivateCache do
 
   defp entry(state, caps), do: {state, caps, System.monotonic_time(:millisecond)}
 
-  # A request that differs on every call never finds its copy again.
-  defp prune(table) do
-    held =
-      :ets.select(table, [{{{:private, :"$1"}, :_, {:_, :_, :"$2"}}, [], [{{:"$1", :"$2"}}]}])
-
-    held
-    |> Enum.sort_by(&elem(&1, 1), :desc)
+  # A request that differs on every call never finds its row again. Copies
+  # and parked failures are bounded apart, so failing callers cannot push out
+  # a copy another caller needs in the same outage.
+  defp prune(table, copies?) do
+    table
+    |> :ets.select([{{{:private, :"$1"}, :_, {:"$2", :_, :"$3"}}, [], [{{:"$1", :"$2", :"$3"}}]}])
+    |> Enum.filter(fn {_digest, state, _at} -> state in @copies == copies? end)
+    |> Enum.sort_by(&elem(&1, 2), :desc)
     |> Enum.drop(@limit - 1)
-    |> Enum.each(fn {digest, _at} -> :ets.delete(table, {:private, digest}) end)
+    |> Enum.each(fn {digest, _state, _at} -> :ets.delete(table, {:private, digest}) end)
   end
 end

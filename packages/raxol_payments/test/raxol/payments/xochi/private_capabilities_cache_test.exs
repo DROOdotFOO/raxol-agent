@@ -210,6 +210,21 @@ defmodule Raxol.Payments.Xochi.PrivateCapabilitiesCacheTest do
     assert :counters.get(ctx.fetches, 1) == 3
   end
 
+  test "failing callers cannot push out a copy held for the same outage", ctx do
+    config = server(ctx, fn _conn -> {"private, no-store", @legacy} end)
+    keyed = fn key -> Map.put(config, :req_options, headers: [{"x-api-key", "#{key}"}]) end
+
+    live = Capabilities.get(config)
+    Agent.update(ctx.mode, fn _ -> :down end)
+
+    for caller <- 1..70, do: assert(Capabilities.get(keyed.(caller)).source == :fallback)
+    assert :counters.get(ctx.fetches, 1) == 71
+
+    assert Capabilities.get(config, ttl_ms: 0) == %{live | routes: []}
+    assert holders() == [:private]
+    assert :ets.info(Capabilities, :size) <= 66
+  end
+
   test "a private copy is dropped only at the revision that was read" do
     table = :ets.new(:private_copies, [:set, :public])
     key = PrivateCache.key(Req.new(url: "https://api.xochi.fi/api/capabilities"))
