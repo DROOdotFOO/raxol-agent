@@ -551,7 +551,8 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       served: served,
       config: config
     } do
-      assert is_binary(served["expiry"]) and is_integer(served["expires_at"])
+      assert is_integer(served["expires_at"])
+      assert served["expiry"] =~ ~r/\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.000Z\z/
       quote = QuoteResponse.from_json(served)
 
       assert :ok = Xochi.validate_pull(quote, request, SpyWallet, config)
@@ -569,12 +570,17 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       config: config
     } do
       at = served["expires_at"]
-      iso = fn unix -> unix |> DateTime.from_unix!() |> DateTime.to_iso8601() end
 
       for expiry <- [
-            iso.(at + 1),
-            iso.(at - 1),
-            String.replace(iso.(at), "Z", ".500Z"),
+            iso(at + 1),
+            iso(at - 1),
+            String.replace(iso(at), ".000Z", ".500Z"),
+            String.replace(iso(at), ".000Z", "Z"),
+            String.replace(iso(at), ".000Z", ".000000Z"),
+            String.replace(iso(at), "Z", "+00:00"),
+            String.replace(iso(at + 3600), "Z", "+01:00"),
+            String.downcase(iso(at)),
+            iso(at) <> " ",
             at + 1,
             Integer.to_string(at),
             "soon",
@@ -590,7 +596,7 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
                  Xochi.sign_intent(quote, SpyWallet, request, config)
       end
 
-      for expires_at <- [nil, Integer.to_string(at), iso.(at), at + 0.0] do
+      for expires_at <- [nil, Integer.to_string(at), iso(at), at + 0.0] do
         quote = QuoteResponse.from_json(Map.put(served, "expires_at", expires_at))
         assert {:error, _} = Xochi.validate_pull(quote, request, SpyWallet, config)
       end
@@ -607,15 +613,14 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
   @capture Path.expand("../../../fixtures/xochi/firm_magic_base_weth.json", __DIR__)
   @external_resource @capture
 
-  defp captured, do: @capture |> File.read!() |> Jason.decode!() |> Map.fetch!("quote")
+  defp captured(part \\ "quote"),
+    do: @capture |> File.read!() |> Jason.decode!() |> Map.fetch!(part)
 
-  # The producer reply as the Worker's quote handler forwards it: its payout and
-  # sale terms verbatim inside the Worker's own envelope. The capture names a
-  # test seller and a past clock, so the pull is rebound to the pinned seller
-  # and every time moves by one offset. Amounts and fees stay as captured.
+  # The capture names a test seller and a past clock: the pull is rebound to
+  # the pinned seller and every time moves by one offset.
   defp served(quote, now \\ System.system_time(:second)) do
     shift = now + 120 - quote["expires_at"]
-    fee = quote["fee_breakdown"]
+    envelope = "synthesized_worker_envelope" |> captured() |> Map.delete("_source")
 
     quote
     |> Map.take(~w(intent_id quote_id can_solve quote_kind expected_to_amount
@@ -623,16 +628,10 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
                    execution_order min_sale_proceeds from_amount to_amount min_to_amount
                    fee_breakdown estimated_gas_cost payment_method route eip712
                    pull_authorization recipient_address settlement_options))
+    |> Map.merge(envelope)
     |> Map.merge(%{
-      "success" => true,
-      "xochi_fee" => fee["total_fee"],
-      "xochi_fee_rate" => "0.40%",
-      "cost_bps" => fee["total_bps"],
-      "fee_denomination" => "origin",
-      "gasless" => false,
-      "stream_topic" => "topic",
       "expires_at" => quote["expires_at"] + shift,
-      "expiry" => DateTime.to_iso8601(DateTime.from_unix!(quote["expires_at"] + shift))
+      "expiry" => iso(quote["expires_at"] + shift)
     })
     |> update_in(["eip712", "message", "deadline"], &(&1 + shift))
     |> update_in(["pull_authorization", "message", "deadline"], &(&1 + shift))
@@ -642,6 +641,8 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       order_id(quote["intent_id"], quote["min_sale_proceeds"])
     )
   end
+
+  defp iso(unix), do: DateTime.to_iso8601(DateTime.from_unix!(unix * 1000, :millisecond))
 
   defp order_id(intent_id, %{"asset_id" => "0x" <> token, "amount" => amount}) do
     "0x" <> seller = @seller
