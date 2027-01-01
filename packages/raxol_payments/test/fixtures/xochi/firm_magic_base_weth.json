@@ -1,0 +1,257 @@
+{
+  "_source": "Riddler firm quote for 990 MAGIC on Arbitrum to WETH on Base, captured through its quote router in a test run. Wallet, seller and clock are test values. Body unedited apart from the removed single-use release_token.",
+  "quote": {
+    "intent_id": "xi_15236ecf492e6d0425176f385e95fe2a",
+    "from_amount": "990000000000000000000",
+    "quote_id": "xq_05c9988af3efad721c1b96da426ed535",
+    "to_amount": "24282467550000000",
+    "can_solve": true,
+    "expires_at": 1798410208,
+    "gas_cost_usd": 0.0342620712,
+    "fee": {
+      "fee_amount": "3960000000000000000",
+      "tier": "standard",
+      "privacy_bps": 0,
+      "total_bps": 40,
+      "trading_bps": 10
+    },
+    "recipient_address": "0x1111111111111111111111111111111111111111",
+    "route": {
+      "from_chain_id": 42161,
+      "to_chain_id": 8453,
+      "settlement_type": "public",
+      "expected_fill_seconds": 30
+    },
+    "fee_amount_usd": 0.297,
+    "fee_bps": 40,
+    "fee_breakdown": {
+      "gas_floor": {
+        "amount": "593875900800000128",
+        "usd": "0.044541"
+      },
+      "price_impact_bps": 0,
+      "routing_fee_bps": 12,
+      "solver_fee_bps": 18,
+      "venue_fee_bps": 10,
+      "tier": "standard",
+      "total_bps": 40,
+      "venue_fee": "990000000000000000",
+      "routing_fee": "1188000000000000000",
+      "total_fee": "3960000000000000000",
+      "total_usd": "0.297000",
+      "asset_class": "volatile",
+      "price_impact": "0",
+      "solver_fee": "1782000000000000000",
+      "surplus_share_pct": 15
+    },
+    "min_to_amount": "24161055212250000",
+    "delivery": "exact",
+    "guaranteed_to_amount": "24282467550000000",
+    "settlement_options": [
+      {
+        "type": "public",
+        "available": true
+      },
+      {
+        "type": "stealth",
+        "available": true
+      },
+      {
+        "reason": "not offered by this solver",
+        "type": "shielded",
+        "available": false
+      }
+    ],
+    "min_fee_applied": false,
+    "eip712": {
+      "message": {
+        "deadline": 1798410208,
+        "recipient": "0x1111111111111111111111111111111111111111",
+        "wallet": "0x1111111111111111111111111111111111111111",
+        "fromChainId": 42161,
+        "toChainId": 8453,
+        "intentId": "xi_15236ecf492e6d0425176f385e95fe2a",
+        "fromAmount": "990000000000000000000",
+        "fromToken": "0x539bde0d7dbd336b79148aa742883198bbf60342",
+        "quoteId": "xq_05c9988af3efad721c1b96da426ed535",
+        "settlementPreference": "public",
+        "toAmount": "24282467550000000",
+        "toToken": "0x4200000000000000000000000000000000000006"
+      },
+      "domain": {
+        "name": "Xochi",
+        "version": "3",
+        "chainId": 42161,
+        "salt": "0x2a80e1ef1d7842f27f2e6be0972bb708b9a135c38860dbe73c27c3486c34f4de"
+      },
+      "types": {
+        "EIP712Domain": [
+          {
+            "name": "name",
+            "type": "string"
+          },
+          {
+            "name": "version",
+            "type": "string"
+          },
+          {
+            "name": "chainId",
+            "type": "uint256"
+          },
+          {
+            "name": "salt",
+            "type": "bytes32"
+          }
+        ],
+        "XochiIntent": [
+          {
+            "name": "intentId",
+            "type": "string"
+          },
+          {
+            "name": "quoteId",
+            "type": "string"
+          },
+          {
+            "name": "wallet",
+            "type": "address"
+          },
+          {
+            "name": "recipient",
+            "type": "string"
+          },
+          {
+            "name": "fromChainId",
+            "type": "uint256"
+          },
+          {
+            "name": "toChainId",
+            "type": "uint256"
+          },
+          {
+            "name": "fromToken",
+            "type": "string"
+          },
+          {
+            "name": "toToken",
+            "type": "string"
+          },
+          {
+            "name": "fromAmount",
+            "type": "uint256"
+          },
+          {
+            "name": "toAmount",
+            "type": "uint256"
+          },
+          {
+            "name": "settlementPreference",
+            "type": "string"
+          },
+          {
+            "name": "deadline",
+            "type": "uint256"
+          }
+        ]
+      },
+      "primaryType": "XochiIntent"
+    },
+    "estimated_gas_cost": "2415000000000",
+    "estimated_gas_cost_usd": 0.0342620712,
+    "payment_method": "permit2",
+    "pull_authorization": {
+      "message": {
+        "deadline": 1798410268,
+        "nonce": "28221949736487000312418043995865774930821051903269763497579001925439402135296",
+        "spender": "0x3333333333333333333333333333333333333333",
+        "witness": {
+          "orderId": "0xe4e21a1dbeaffaf0687c28d1c8f88af63a63d5d523102826ea1de6af2545f37e"
+        },
+        "permitted": {
+          "token": "0x539bde0d7dbd336b79148aa742883198bbf60342",
+          "amount": "990000000000000000000"
+        }
+      },
+      "domain": {
+        "name": "Permit2",
+        "chainId": 42161,
+        "verifyingContract": "0x000000000022d473030f116ddee9f6b43ac78ba3"
+      },
+      "types": {
+        "EIP712Domain": [
+          {
+            "name": "name",
+            "type": "string"
+          },
+          {
+            "name": "chainId",
+            "type": "uint256"
+          },
+          {
+            "name": "verifyingContract",
+            "type": "address"
+          }
+        ],
+        "OriginPullWitness": [
+          {
+            "name": "orderId",
+            "type": "bytes32"
+          }
+        ],
+        "PermitWitnessTransferFrom": [
+          {
+            "name": "permitted",
+            "type": "TokenPermissions"
+          },
+          {
+            "name": "spender",
+            "type": "address"
+          },
+          {
+            "name": "nonce",
+            "type": "uint256"
+          },
+          {
+            "name": "deadline",
+            "type": "uint256"
+          },
+          {
+            "name": "witness",
+            "type": "OriginPullWitness"
+          }
+        ],
+        "TokenPermissions": [
+          {
+            "name": "token",
+            "type": "address"
+          },
+          {
+            "name": "amount",
+            "type": "uint256"
+          }
+        ]
+      },
+      "primaryType": "PermitWitnessTransferFrom"
+    },
+    "execution_order": "atomic_sale",
+    "min_sale_proceeds": {
+      "decimals": 18,
+      "amount": "24379987500000000",
+      "chain_id": 42161,
+      "asset_id": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1"
+    },
+    "expiry_basis": "riddler_ttl",
+    "expected_to_amount": "24282467550000000",
+    "market_impact": {
+      "status": "ok",
+      "bps": 50,
+      "prices_observed_at": 1798409908
+    },
+    "quote_kind": "firm",
+    "route_cost": {
+      "status": "ok",
+      "bps": 189,
+      "prices_observed_at": 1798409908
+    }
+  }
+}

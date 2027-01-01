@@ -9,6 +9,7 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Protocols.Xochi.LongTail
   alias Raxol.Payments.Test.{ExecuteXochiIntentCase, XochiIntentFixture}
+  alias Raxol.Payments.Test.ExecuteXochiIntentCase.SpyWallet
   alias Raxol.Payments.Xochi.Schemas.QuoteResponse
 
   # Independent SDK conformance fixture, also used by NegotiatedCapabilitiesTest.
@@ -483,7 +484,12 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     config: config
   } do
     pid = self()
-    plug = fn _ -> send(pid, :transport_called) && raise "unexpected transport" end
+
+    plug = fn _ ->
+      send(pid, :transport_called)
+      raise "unexpected transport"
+    end
+
     untrusted = config |> Map.delete(:long_tail_service) |> Map.put(:req_options, plug: plug)
     refusal = {:error, {:authorization_mismatch, :pull_spender}}
 
@@ -911,6 +917,134 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       assert_received {:quoted, "1000000000000000000000"}
       refute_received :submitted
     end
+  end
+
+  describe "captured producer quote in the Worker envelope" do
+    setup %{config: config} do
+      request =
+        request(SpyWallet.address(),
+          from_chain_id: 42_161,
+          to_chain_id: 8453,
+          from_token: @magic,
+          to_token: "0x4200000000000000000000000000000000000006",
+          from_amount: "990000000000000000000"
+        )
+
+      %{request: request, served: served(captured()), config: config}
+    end
+
+    test "the ISO expiry beside the integer expires_at does not refuse an honest quote", %{
+      request: request,
+      served: served,
+      config: config
+    } do
+      assert is_binary(served["expiry"]) and is_integer(served["expires_at"])
+      quote = QuoteResponse.from_json(served)
+
+      assert :ok = Xochi.validate_pull(quote, request, SpyWallet, config)
+      assert {:ok, _} = Xochi.sign_intent(quote, SpyWallet, request, config)
+      assert_received :wallet_signed
+      assert_received :wallet_signed
+
+      without = QuoteResponse.from_json(Map.delete(served, "expiry"))
+      assert :ok = Xochi.validate_pull(without, request, SpyWallet, config)
+    end
+
+    test "an expiry that disagrees with expires_at refuses before signing", %{
+      request: request,
+      served: served,
+      config: config
+    } do
+      at = served["expires_at"]
+      iso = fn unix -> unix |> DateTime.from_unix!() |> DateTime.to_iso8601() end
+
+      for expiry <- [
+            iso.(at + 1),
+            iso.(at - 1),
+            String.replace(iso.(at), "Z", ".500Z"),
+            at + 1,
+            Integer.to_string(at),
+            "soon",
+            "",
+            %{}
+          ] do
+        quote = QuoteResponse.from_json(Map.put(served, "expiry", expiry))
+
+        assert {:error, {:authorization_mismatch, :long_tail_terms}} =
+                 Xochi.validate_pull(quote, request, SpyWallet, config)
+
+        assert {:error, {:authorization_mismatch, :long_tail_terms}} =
+                 Xochi.sign_intent(quote, SpyWallet, request, config)
+      end
+
+      for expires_at <- [nil, Integer.to_string(at), iso.(at), at + 0.0] do
+        quote = QuoteResponse.from_json(Map.put(served, "expires_at", expires_at))
+        assert {:error, _} = Xochi.validate_pull(quote, request, SpyWallet, config)
+      end
+
+      refute_received :wallet_signed
+    end
+
+    test "quotes that are not sales keep reading expiry before expires_at" do
+      assert QuoteResponse.from_json(%{"expiry" => "a", "expires_at" => 1}).expiry == "a"
+      assert QuoteResponse.from_json(%{"expires_at" => 1}).expiry == 1
+    end
+  end
+
+  @capture Path.expand("../../../fixtures/xochi/firm_magic_base_weth.json", __DIR__)
+  @external_resource @capture
+
+  defp captured, do: @capture |> File.read!() |> Jason.decode!() |> Map.fetch!("quote")
+
+  # The producer reply as the Worker's quote handler forwards it: its payout and
+  # sale terms verbatim inside the Worker's own envelope. The capture names a
+  # test seller and a past clock, so the pull is rebound to the pinned seller
+  # and every time moves by one offset. Amounts and fees stay as captured.
+  defp served(quote, now \\ System.system_time(:second)) do
+    shift = now + 120 - quote["expires_at"]
+    fee = quote["fee_breakdown"]
+
+    quote
+    |> Map.take(~w(intent_id quote_id can_solve quote_kind expected_to_amount
+                   guaranteed_to_amount delivery expiry_basis route_cost market_impact
+                   execution_order min_sale_proceeds from_amount to_amount min_to_amount
+                   fee_breakdown estimated_gas_cost payment_method route eip712
+                   pull_authorization recipient_address settlement_options))
+    |> Map.merge(%{
+      "success" => true,
+      "xochi_fee" => fee["total_fee"],
+      "xochi_fee_rate" => "0.40%",
+      "cost_bps" => fee["total_bps"],
+      "fee_denomination" => "origin",
+      "gasless" => false,
+      "stream_topic" => "topic",
+      "expires_at" => quote["expires_at"] + shift,
+      "expiry" => DateTime.to_iso8601(DateTime.from_unix!(quote["expires_at"] + shift))
+    })
+    |> update_in(["eip712", "message", "deadline"], &(&1 + shift))
+    |> update_in(["pull_authorization", "message", "deadline"], &(&1 + shift))
+    |> put_in(["pull_authorization", "message", "spender"], @seller)
+    |> put_in(
+      ["pull_authorization", "message", "witness", "orderId"],
+      order_id(quote["intent_id"], quote["min_sale_proceeds"])
+    )
+  end
+
+  defp order_id(intent_id, %{"asset_id" => "0x" <> token, "amount" => amount}) do
+    "0x" <> seller = @seller
+    address = fn hex -> <<0::96, Base.decode16!(hex, case: :mixed)::binary>> end
+
+    [
+      ExKeccak.hash_256("riddler.atomic-seller.order.v1"),
+      <<42_161::256>>,
+      address.(seller),
+      ExKeccak.hash_256(intent_id),
+      address.(token),
+      <<String.to_integer(amount)::256, 0::512>>
+    ]
+    |> IO.iodata_to_binary()
+    |> ExKeccak.hash_256()
+    |> then(&("0x" <> Base.encode16(&1, case: :lower)))
   end
 
   defmodule Human do

@@ -50,7 +50,7 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
 
   @spec wallet_address(module()) :: {:ok, String.t()} | {:error, {:invalid_wallet, :address}}
   def wallet_address(wallet) do
-    address = lookup_address(wallet)
+    address = unchecked_address(wallet)
 
     if Schemas.validate_eth_address(address) == :ok,
       do: {:ok, address},
@@ -59,8 +59,9 @@ defmodule Raxol.Payments.Protocols.Xochi.IntentValidation do
 
   # Wallets can raise, exit or throw on a failed synchronous lookup. Keep
   # callback failures private and leave validation outside this boundary.
-  @spec lookup_address(module()) :: term()
-  def lookup_address(wallet) do
+  # Whatever the wallet returned, unvalidated: use wallet_address/1 for an owner.
+  @spec unchecked_address(module()) :: term()
+  def unchecked_address(wallet) do
     wallet.address()
   catch
     _kind, _reason -> nil

@@ -107,7 +107,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   defp terms(
          %QuoteResponse{
            can_solve: true,
-           expiry: expiry,
+           expiry: served_expiry,
            sale: %{
              "quote_kind" => "firm",
              "expires_at" => expiry,
@@ -127,7 +127,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
          %QuoteRequest{to_chain_id: @base, swap_kind: "exact_input", settlement_preference: mode} =
            request
        )
-       when mode in ["public", "stealth"] do
+       when mode in ["public", "stealth"] and is_integer(expiry) do
     minimum = proceeds_amount(amount)
     payout = Served.uint(guarantee)
 
@@ -135,7 +135,7 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
          canonical_magic?(request) and Assets.symbol_for(@base, request.to_token) == "WETH" and
          Assets.symbol_for(@arb, asset) == "WETH" and
          Map.get(route, "settlement", "liquidate_then_pay") == "liquidate_then_pay" and
-         bound?(quote, request, minimum, payout) do
+         same_instant?(served_expiry, expiry) and bound?(quote, request, minimum, payout) do
       {:ok, minimum}
     else
       {:error, {:authorization_mismatch, :long_tail_terms}}
@@ -167,8 +167,21 @@ defmodule Raxol.Payments.Protocols.Xochi.LongTail do
   defp id?(<<_, _::binary>> = id, id), do: true
   defp id?(_, _), do: false
 
+  # The Worker serves the integer `expires_at` and repeats it as an ISO 8601
+  # `expiry`. The integer is the term; the repeat may only agree with it.
+  defp same_instant?(expiry, expiry), do: true
+
+  defp same_instant?(iso, expiry) when is_binary(iso) do
+    case DateTime.from_iso8601(iso) do
+      {:ok, %DateTime{microsecond: {0, _}} = at, _offset} -> DateTime.to_unix(at) == expiry
+      _ -> false
+    end
+  end
+
+  defp same_instant?(_, _), do: false
+
   defp expiry(quote, request, now, deadline) do
-    expiry = quote.expiry
+    expiry = quote.sale["expires_at"]
 
     if is_integer(expiry) and expiry > now and
          Served.uint(quote.eip712_data["message"]["deadline"]) == expiry and
