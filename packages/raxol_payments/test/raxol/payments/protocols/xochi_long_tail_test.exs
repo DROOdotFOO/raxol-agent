@@ -5,6 +5,7 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
 
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent
   alias Raxol.Payments.{Assets, Checkpoint, Failure, Ledger, Mandate}
+  alias Raxol.Payments.Prices.Static
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Protocols.Xochi.LongTail
   alias Raxol.Payments.Test.{ExecuteXochiIntentCase, XochiIntentFixture}
@@ -847,6 +848,48 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
       refute_received {:request, _}
       assert :error = Checkpoint.fetch(store, key)
       assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy).lifetime, Decimal.new("0"))
+    end
+
+    test "a spending policy refuses the unregistered origin as unpriced before signing", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      ledger = start_supervised!({Ledger, [name: nil]})
+      limit = Decimal.new("100000")
+
+      policy =
+        ExecuteXochiIntentCase.policy(%{
+          approved_domains: ["api.xochi.fi"],
+          per_request_max: limit,
+          session_max: limit,
+          lifetime_max: limit
+        })
+
+      for prices <- [%{}, %{"MAGIC" => "0.075", "WETH" => "3000"}] do
+        ctx =
+          c
+          |> action_context(w)
+          |> Map.merge(%{
+            wallet: RecordingWallet,
+            ledger: ledger,
+            policy: policy,
+            agent_id: "a1",
+            price_fn: Static.price_fn(prices)
+          })
+
+        assert {:error,
+                %Failure{
+                  reason: :invalid_request,
+                  detail: {:unpriced_asset, %{side: :source, reason: :no_price}}
+                }} = ExecuteXochiIntent.run(action_params(req), ctx)
+
+        assert_received {:quoted, "1000000000000000000000"}
+      end
+
+      refute_received {:sign, _}
+      refute_received :submitted
+      assert Ledger.get_history(ledger, "a1") == []
     end
 
     test "ordinary action carries trusted policy to the signing boundary", %{
