@@ -84,6 +84,21 @@ defmodule Raxol.Payments.Mandate.StoreTest do
     end
   end
 
+  describe "put/2 with a mandate from an earlier release" do
+    test "completes the missing route field and hides its signature" do
+      m = signed_mandate()
+
+      earlier = m |> Map.delete(:route) |> :erlang.term_to_binary() |> :erlang.binary_to_term()
+
+      assert :ok = Store.put(earlier)
+      assert {:ok, ^m} = Store.get(m.envelope_hash)
+
+      shown = inspect(Store.list_for_agent(m.agent_wallet))
+      assert shown =~ m.agent_wallet
+      refute shown =~ m.signature
+    end
+  end
+
   describe "get/1" do
     test "returns :error for unknown hash" do
       assert :error = Store.get(:crypto.strong_rand_bytes(32))

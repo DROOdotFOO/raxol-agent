@@ -120,7 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the Store replays its DETS file.** It is skipped without a log line and is
   absent from `get/2` and both wallet indices. A record written by an earlier
   release with a valid signature is replayed, completed with the fields this
-  release adds.
+  release adds, and `put/2` completes one the same way.
 - **Breaking: `Mandate.from_envelope/1` decodes a legacy envelope strictly.**
   The envelope must be an object with exactly `message` and `signature`, the
   message must hold exactly the seven legacy fields, and no key may repeat.
