@@ -7,19 +7,25 @@ defmodule Raxol.Payments.Xochi.Capabilities.Cache do
   ## Stale copies
 
   A copy held for a default request has no maximum stale age. Once its TTL
-  has passed, every read outside a parked failure window tries a refresh,
-  and for as long as those refreshes keep failing the copy is served again,
-  without its routes. Only a successful refresh, an eviction or
-  `Raxol.Payments.Xochi.Capabilities.reset/0` ends that. The cache this
-  replaces behaved the same way: it returned the last document it held on
-  any refresh error, with no check on the document's age. A negotiated
+  has passed, a read outside a parked failure window is answered from a
+  fresh shared entry when the request has one, which also retires the copy,
+  and otherwise tries a refresh. For as long as those refreshes keep failing
+  the copy is served again, without its routes. Only a successful refresh,
+  a newer shared entry, an eviction or
+  `Raxol.Payments.Xochi.Capabilities.reset/0` ends that, or the exit of the
+  process that owns the table: the caller that finds no table creates it,
+  and everything held goes with that process. The cache this replaces
+  behaved the same way on a failure: it returned the last document it held
+  on any refresh error, with no check on the document's age. A negotiated
   request is never served a stale document.
 
   ## What counts as a failed refresh
 
   Anything other than a 200 whose body parses: a transport error, any other
   status including a 401, and a 200 whose body is not a capability document.
-  None is treated as a sign that the held copy is wrong.
+  For a default request that includes a document whose `spec_version` is
+  `0.15.0` and one that lists no usable chain. None is treated as a sign
+  that the held copy is wrong.
 
   A failure keeps a copy in use only where that copy may still be held. A
   private copy is served through any of these failures. A shared entry is
