@@ -184,12 +184,12 @@ defmodule Raxol.Payments.Req.AutoPay do
           |> add_payment_headers(payment_headers)
           |> remove_auto_pay_step()
 
-        case Req.Request.run(retry_request) do
-          {_req, %Req.Response{} = paid_or_failed} ->
-            {request, paid_or_failed}
+        case Req.Request.run_request(retry_request) do
+          {paid_request, %Req.Response{} = paid_response} ->
+            Req.Request.halt(paid_request, paid_response)
 
-          {:error, reason} ->
-            {request, payment_retry_error(response, reason)}
+          {paid_request, exception} ->
+            Req.Request.halt(paid_request, payment_retry_error(response, exception))
         end
 
       {:error, _} = error ->
@@ -214,7 +214,9 @@ defmodule Raxol.Payments.Req.AutoPay do
   end
 
   defp payment_retry_error(response, reason) do
-    %{response | body: %{error: :payment_retry_failed, reason: sanitize_error(reason)}}
+    response
+    |> Map.put(:body, %{error: :payment_retry_failed, reason: sanitize_error(reason)})
+    |> Req.Response.put_private(:raxol_payment_retry_failed, true)
   end
 
   defp handle_failure({:error, :no_matching_protocol}, request, response),

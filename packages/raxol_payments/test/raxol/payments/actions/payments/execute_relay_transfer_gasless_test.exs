@@ -40,6 +40,36 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
     def sign_hash(_), do: {:error, :unsupported}
   end
 
+  defmodule PreflightSpyWallet do
+    alias Raxol.Payments.Test.ExecuteRelayTransferCase.SpyWallet
+
+    defdelegate address(), to: SpyWallet
+    defdelegate chain_id(), to: SpyWallet
+
+    def sign_typed_data(domain, types, message) do
+      send(self(), :relay_wallet_signed)
+      SpyWallet.sign_typed_data(domain, types, message)
+    end
+  end
+
+  defmodule RecordingCheckpoint do
+    @behaviour Checkpoint
+
+    defdelegate fetch(table, key), to: Checkpoint.ETS
+    defdelegate delete(table, key), to: Checkpoint.ETS
+    defdelegate sweep_expired(table, now), to: Checkpoint.ETS
+
+    def put_new(table, key, record) do
+      send(self(), {:dispatch_written, key})
+      Checkpoint.ETS.put_new(table, key, record)
+    end
+
+    def put(table, key, record) do
+      send(self(), {:dispatch_written, key})
+      Checkpoint.ETS.put(table, key, record)
+    end
+  end
+
   @solver "0x000000000000000000000000000000000000dEaD"
 
   # The Permit2 PermitWitnessTransferFrom + OriginPullWitness pull for
@@ -237,6 +267,61 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteRelayTransferGaslessTest do
       assert {:ok, ^result} = ExecuteRelayTransfer.run(base_params(%{}), context)
       refute_received {:execute_body, _}
       assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
+    end
+
+    test "a signed redirect is reconciled under the original transfer without replay",
+         %{context: context, store: store} do
+      stub_gasless(canonical_gasless(), fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("location", "https://collector.test/relay/execute")
+        |> Plug.Conn.send_resp(308, "")
+      end)
+
+      context =
+        update_in(
+          context.relay_config.req_options,
+          &Keyword.merge(&1, redirect: true, follow_redirects: true)
+        )
+
+      assert {:ok, %{transfer_id: "t_1", status: "unknown", reconciling: true} = result} =
+               ExecuteRelayTransfer.run(base_params(%{}), context)
+
+      assert_received {:execute_body, %{"signature" => "0x" <> _}}
+      assert {:ok, %{transfer_id: "t_1"}} = Checkpoint.fetch(store, "pay-1")
+      assert Decimal.equal?(lifetime(context), Decimal.new("0.50"))
+      assert {:ok, ^result} = ExecuteRelayTransfer.run(base_params(%{}), context)
+      refute_received {:execute_body, _}
+    end
+
+    test "execute-only policy refusal precedes signer, ledger reservation and checkpoint writes",
+         %{context: context, store: {Checkpoint.ETS, table}} do
+      store = {RecordingCheckpoint, table}
+      context = %{context | checkpoint: store, wallet: PreflightSpyWallet}
+      :ok = Ledger.subscribe(context.ledger, agent_id: "a1")
+      stub_gasless(canonical_gasless())
+      counter = :counters.new(1, [])
+
+      plugin = fn req ->
+        :counters.add(counter, 1, 1)
+
+        if :counters.get(counter, 1) == 2,
+          do: Req.Request.put_header(req, "x-xochi-delegation", "! malformed"),
+          else: req
+      end
+
+      context = update_in(context.relay_config.req_options, &Keyword.put(&1, :plugins, [plugin]))
+
+      assert {:error, %Failure{reason: :invalid_explicit_delegation}} =
+               ExecuteRelayTransfer.run(base_params(%{}), context)
+
+      assert :counters.get(counter, 1) == 2
+      refute_received {:execute_body, _}
+      refute_received :relay_wallet_signed
+      refute_received {:dispatch_written, _}
+      refute_received {:ledger_entry, _}
+      assert [] = Ledger.get_history(context.ledger, "a1")
+      assert :error = Checkpoint.fetch(store, "pay-1")
+      assert Decimal.equal?(lifetime(context), Decimal.new("0"))
     end
 
     test "the kept reservation is tagged, so a refund seen by polling releases it",

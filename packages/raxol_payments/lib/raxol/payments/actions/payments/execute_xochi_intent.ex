@@ -136,6 +136,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   def run(params, context) do
     with {:ok, wallet} <- fetch(context, :wallet),
          {:ok, config} <- fetch(context, :xochi_config),
+         :ok <- Client.validate_route_transport(config, :execute),
          :ok <- Client.validate_config(config),
          {:ok, request, amount} <- build_request(params, wallet),
          {:ok, store} <- resolve_checkpoint(context, request) do

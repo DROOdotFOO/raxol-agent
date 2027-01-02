@@ -241,6 +241,24 @@ defmodule Raxol.Payments.Xochi.CapabilitiesTest do
       assert Capabilities.chain_ids(caps) == [8453, 42_161]
     end
 
+    test "policy refusal bypasses cached success and leaves no shared outage" do
+      valid = %{
+        base_url: "https://api.xochi.fi",
+        req_options: [plug: json_plug(%{"source" => "live", "capabilities" => @wire_evm})]
+      }
+
+      blocked =
+        put_in(valid.req_options,
+          adapter: fn _req -> flunk("policy refused request") end,
+          plugins: [fn req -> Req.Request.put_header(req, "x-xochi-delegation", "!") end]
+        )
+
+      assert Capabilities.get(blocked).source == :fallback
+      assert Capabilities.get(valid).source == :live
+      assert Capabilities.get(blocked).source == :fallback
+      assert Capabilities.get(valid).source == :live
+    end
+
     test "fetch surfaces HTTP and parse failures as errors" do
       bad = %{base_url: "https://api.xochi.fi", req_options: [plug: json_plug(%{}, 503)]}
       assert {:error, {:http, 503, _}} = Capabilities.fetch(bad)

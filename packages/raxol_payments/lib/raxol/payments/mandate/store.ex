@@ -65,6 +65,17 @@ defmodule Raxol.Payments.Mandate.Store do
 
   def put(%Mandate{} = m, server), do: GenServer.call(server, {:put, m})
 
+  defp validate_record(mandate, hash) do
+    with :ok <- Mandate.verify(mandate),
+         true <-
+           hash === mandate.envelope_hash and hash === Mandate.compute_envelope_hash(mandate) do
+      :ok
+    else
+      false -> {:error, :invalid_envelope_hash}
+      {:error, _} = error -> error
+    end
+  end
+
   @doc "Look up a Mandate by its envelope_hash. Direct ETS read."
   @spec get(<<_::256>>, atom()) :: {:ok, Mandate.t()} | :error
   def get(envelope_hash, server \\ __MODULE__) when is_binary(envelope_hash) do
@@ -162,16 +173,17 @@ defmodule Raxol.Payments.Mandate.Store do
   end
 
   @impl Raxol.Core.Behaviours.BaseManager
-  def handle_manager_call({:put, %Mandate{} = m}, _from, state) do
-    # If there's a prior entry, scrub its secondary indices first to
-    # avoid stale (wallet, hash) pairs from accumulating across re-puts.
-    drop_secondary_indices(state.tables, m.envelope_hash)
+  def handle_manager_call({:put, %Mandate{} = given}, _from, state) do
+    m = complete(given)
 
-    :ets.insert(state.tables.primary, {m.envelope_hash, m})
-    :ets.insert(state.tables.by_agent, {m.agent_wallet, m.envelope_hash})
-    :ets.insert(state.tables.by_member, {m.human_wallet, m.envelope_hash})
-    Dets.put(state.dets, m.envelope_hash, m)
-    {:reply, :ok, state}
+    case validate_record(m, m.envelope_hash) do
+      :ok ->
+        put_record(state, m)
+        {:reply, :ok, state}
+
+      {:error, _} = error ->
+        {:reply, error, state}
+    end
   end
 
   def handle_manager_call({:delete, hash}, _from, state) do
@@ -209,6 +221,18 @@ defmodule Raxol.Payments.Mandate.Store do
   @impl GenServer
   def terminate(_reason, state), do: Dets.close(state.dets)
 
+  defp put_record(state, mandate) do
+    hash = mandate.envelope_hash
+    drop_secondary_indices(state.tables, hash)
+    :ets.insert(state.tables.primary, {hash, mandate})
+    :ets.insert(state.tables.by_agent, {mandate.agent_wallet, hash})
+    :ets.insert(state.tables.by_member, {mandate.human_wallet, hash})
+    Dets.put(state.dets, hash, mandate)
+  end
+
+  # A mandate built by an earlier release lacks the fields added since.
+  defp complete(%Mandate{} = mandate), do: struct(Mandate, Map.from_struct(mandate))
+
   # Private: secondary index maintenance
 
   defp drop_secondary_indices(tables, hash) do
@@ -227,9 +251,13 @@ defmodule Raxol.Payments.Mandate.Store do
   # Re-insert a record read back from disk into all three live ETS
   # tables, rebuilding the secondary indices. Passed to
   # `Raxol.Core.Stores.Dets.open!/3` as the per-record replay closure.
-  defp replay_record(tables, {hash, %Mandate{} = m}) do
-    :ets.insert(tables.primary, {hash, m})
-    :ets.insert(tables.by_agent, {m.agent_wallet, hash})
-    :ets.insert(tables.by_member, {m.human_wallet, hash})
+  defp replay_record(tables, {hash, %Mandate{} = persisted}) do
+    m = complete(persisted)
+
+    if validate_record(m, hash) === :ok do
+      :ets.insert(tables.primary, {hash, m})
+      :ets.insert(tables.by_agent, {m.agent_wallet, hash})
+      :ets.insert(tables.by_member, {m.human_wallet, hash})
+    end
   end
 end

@@ -88,14 +88,35 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   behavior use `get/1` or `fallback/0` instead of handling the error.
   """
   @spec fetch(map(), keyword()) :: {:ok, t()} | {:error, term()}
-  def fetch(%{base_url: base_url} = config, opts \\ []) do
-    req_options = Map.get(config, :req_options, []) ++ Keyword.get(opts, :req_options, [])
+  def fetch(%{base_url: _} = config, opts \\ []) do
+    with {:ok, req} <- prepare_fetch(config, opts), do: get_capabilities(req)
+  end
 
-    req =
-      [url: base_url <> "/api/capabilities", retry: false]
-      |> Keyword.merge(req_options)
-      |> Req.new()
+  defp prepare_fetch(config, opts) do
+    alias Raxol.Payments.Req.Mandate
+    alias Raxol.Payments.Xochi.Client
 
+    with :ok <- Client.validate_route_mode(config, :read),
+         req <- build_fetch_request(config, opts),
+         {:ok, req} <- Client.prepare_initial(req, config.base_url, :read, true),
+         :ok <- Mandate.validate_preflight_steps(req) do
+      {:ok, Mandate.omit_header(req)}
+    end
+  rescue
+    _exception -> {:error, :request_preparation_failed}
+  end
+
+  defp build_fetch_request(config, opts) do
+    req_options =
+      Keyword.merge(Map.get(config, :req_options, []), Keyword.get(opts, :req_options, []))
+
+    [base_url: config.base_url, retry: false]
+    |> Keyword.merge(req_options)
+    |> Req.new()
+    |> Req.merge(url: "/api/capabilities")
+  end
+
+  defp get_capabilities(req) do
     case Req.get(req) do
       {:ok, %Req.Response{status: 200, body: body}} ->
         case parse(body) do
@@ -194,6 +215,15 @@ defmodule Raxol.Payments.Xochi.Capabilities do
   def get(nil, _opts), do: fallback()
 
   def get(%{base_url: _} = config, opts) do
+    case prepare_fetch(config, opts) do
+      {:ok, req} -> cached_or_fetch(req, opts)
+      {:error, _} -> fallback()
+    end
+  end
+
+  def get(_config, _opts), do: fallback()
+
+  defp cached_or_fetch(req, opts) do
     ttl = Keyword.get(opts, :ttl_ms, @default_ttl_ms)
     failure_ttl = Keyword.get(opts, :failure_ttl_ms, @default_failure_ttl_ms)
     now = System.monotonic_time(:millisecond)
@@ -203,20 +233,21 @@ defmodule Raxol.Payments.Xochi.Capabilities do
         caps
 
       stale ->
-        refresh_or_degrade(config, opts, stale, now, failure_ttl)
+        refresh_or_degrade(req, stale, now, failure_ttl)
     end
   end
 
-  def get(_config, _opts), do: fallback()
-
-  defp refresh_or_degrade(config, opts, stale, now, failure_ttl) do
+  defp refresh_or_degrade(req, stale, now, failure_ttl) do
     if recently_failed?(now, failure_ttl) do
       degrade(stale)
     else
-      case fetch(config, opts) do
+      case get_capabilities(req) do
         {:ok, caps} ->
           store(caps, now)
           caps
+
+        {:error, %Raxol.Payments.Req.Mandate.Refusal{}} ->
+          fallback()
 
         {:error, _reason} ->
           store_failure(now)

@@ -48,7 +48,10 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
           type: :string,
           description: "Base64url-encoded envelope for X-Xochi-Delegation"
         ],
-        envelope_hash: [type: :string, description: "0x-prefixed keccak256(envelope)"],
+        envelope_hash: [
+          type: :string,
+          description: "0x-prefixed v1 envelope hash"
+        ],
         human_wallet: [type: :string],
         agent_wallet: [type: :string],
         expires_at: [type: :integer]
@@ -58,14 +61,23 @@ defmodule Raxol.Payments.Actions.Payments.CreateMandate do
   alias Raxol.Payments.Mandate
   alias Raxol.Payments.Mandate.Store
 
+  @legacy_input_keys ~w(agent_wallet scopes max_amount_usd max_calls expires_at nonce)a
+
   @spec run(map(), map()) :: {:ok, map()} | {:error, term()}
   @impl true
   def run(params, context) do
-    with {:ok, signed} <- issue_mandate(params, context),
+    with :ok <- validate_legacy_input(params),
+         {:ok, signed} <- issue_mandate(params, context),
          :ok <- Store.put(signed),
          {:ok, envelope} <- Mandate.to_envelope(signed) do
       {:ok, summary(signed, envelope)}
     end
+  end
+
+  defp validate_legacy_input(params) do
+    if Map.keys(params) -- @legacy_input_keys == [],
+      do: :ok,
+      else: {:error, :route_mandate_requires_local_issuer}
   end
 
   defp issue_mandate(params, context) do

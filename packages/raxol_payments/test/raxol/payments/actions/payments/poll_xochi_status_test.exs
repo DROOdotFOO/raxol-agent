@@ -66,6 +66,49 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatusTest do
 
   defp stub_status(body), do: Req.Test.stub(__MODULE__, &Req.Test.json(&1, body))
 
+  test "refused polling leaves terminal and token state available to legacy reconciliation" do
+    store = Checkpoint.ETS.new()
+    base = config()
+    id = "refused-poll"
+    token = String.duplicate("a", 43)
+    terminal = %{status: :completed}
+    :ok = SettlementState.commit_terminal(store, base.base_url, @principal, id, terminal, @now)
+    seed_token(store, base.base_url, id, token)
+    key = SettlementState.terminal_key(base.base_url, @principal, id)
+    snapshot = Checkpoint.fetch(store, key)
+
+    Req.Test.stub(__MODULE__, fn _conn ->
+      flunk("terminal checkpoint should serve legacy polling")
+    end)
+
+    invalid =
+      Map.update!(base, :req_options, &Keyword.put(&1, :headers, [{"x-xochi-delegation", "!"}]))
+
+    v2 =
+      Map.put(
+        base,
+        :auth,
+        {:route_mandate, %{"dest_network" => "eip155:8453", "recipient_mode" => 0}}
+      )
+
+    for {config, reason} <- [
+          {invalid, :invalid_explicit_delegation},
+          {v2, :route_mandate_transport_unavailable}
+        ] do
+      assert {:error, %Failure{reason: ^reason}} =
+               PollXochiStatus.call(
+                 %{intent_id: id},
+                 owner_context(store, %{xochi_config: config})
+               )
+
+      assert Checkpoint.fetch(store, key) == snapshot
+      assert ReadTokenStore.fetch(store, base.base_url, @principal, id, @now) == token
+    end
+
+    assert {:ok, %{status: "completed"}} =
+             PollXochiStatus.call(%{intent_id: id}, owner_context(store))
+  end
+
   describe "terminal statuses" do
     test "a completed status passes the output schema with its settlement fields" do
       stub_status(%{

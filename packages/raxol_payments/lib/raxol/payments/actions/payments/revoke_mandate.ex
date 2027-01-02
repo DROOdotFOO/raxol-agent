@@ -31,13 +31,15 @@ defmodule Raxol.Payments.Actions.Payments.RevokeMandate do
       ]
     ]
 
+  alias Raxol.Payments.Mandate
   alias Raxol.Payments.Mandate.Store
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, term()}
   @impl true
   def run(%{envelope_hash: hex}, _context) do
     with {:ok, hash} <- decode_hash(hex),
-         {:ok, _mandate} <- Store.get(hash) do
+         {:ok, mandate} <- Store.get(hash),
+         nil <- Mandate.route(mandate) do
       :ok = Store.delete(hash)
 
       {:ok,
@@ -47,6 +49,7 @@ defmodule Raxol.Payments.Actions.Payments.RevokeMandate do
            "Xochi server still honors the envelope nonce until expires_at; no server revoke endpoint in v1"
        }}
     else
+      route when is_map(route) -> {:error, :not_found}
       :error -> {:error, :not_found}
       err -> err
     end

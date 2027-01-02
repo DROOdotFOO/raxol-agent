@@ -91,15 +91,21 @@ defmodule Raxol.Payments.Actions.Payments.PollXochiStatus do
   alias Raxol.Payments.Actions.SpendGate
   alias Raxol.Payments.{Checkpoint, Failure, Ledger, Poll}
   alias Raxol.Payments.Protocols.Xochi
-  alias Raxol.Payments.Xochi.{ReadTokenStore, SettlementState, SwapAnnouncer}
+  alias Raxol.Payments.Xochi.{Client, ReadTokenStore, SettlementState, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.IntentStatus
 
   @spec run(map(), map()) :: {:ok, map()} | {:error, Failure.t()}
   @impl true
   def run(%{intent_id: intent_id} = params, context) do
     case Map.fetch(context, :xochi_config) do
-      {:ok, config} -> run_authorized(params, context, config, intent_id)
-      :error -> {:error, Failure.from({:missing_context, :xochi_config})}
+      {:ok, config} ->
+        case Client.validate_route_transport(config, :read) do
+          :ok -> run_authorized(params, context, config, intent_id)
+          {:error, reason} -> {:error, Failure.from(reason)}
+        end
+
+      :error ->
+        {:error, Failure.from({:missing_context, :xochi_config})}
     end
   end
 

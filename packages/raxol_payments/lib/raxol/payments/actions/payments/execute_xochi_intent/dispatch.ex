@@ -56,7 +56,14 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   """
   @spec execute(t(), QuoteResponse.t()) :: result()
   def execute(payment, %QuoteResponse{} = quote) do
-    case submit(payment, quote) do
+    case Client.prepare_execution(payment.config) do
+      {:ok, req} -> execute_allowed(payment, quote, req)
+      {:error, reason} -> refuse_before_dispatch(payment, reason)
+    end
+  end
+
+  defp execute_allowed(payment, quote, req) do
+    case submit(payment, quote, req) do
       {:ok, _exec, _quote} = dispatched ->
         dispatched
 
@@ -65,31 +72,49 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
         {:error, reason}
 
       {:error, reason} ->
-        if quote_expired?(reason), do: retry(payment), else: release_and_clear(payment, reason)
+        if quote_expired?(reason), do: retry(payment), else: release_failed(payment, reason)
     end
   end
+
+  defp refuse_before_dispatch(payment, reason) do
+    if owns_reservation?(payment), do: release(payment, :dispatch_refused)
+    {:error, reason}
+  end
+
+  defp owns_reservation?(%{context: %{composition_attempt_ref: ref}} = payment)
+       when is_binary(ref) do
+    case Checkpoint.fetch(payment.store, payment.key) do
+      :error -> true
+      {:ok, %{composition: {owner, _, _}}} -> owner !== ref
+      {:ok, _record} -> false
+    end
+  end
+
+  defp owns_reservation?(_payment), do: true
 
   # The re-quote is held to the same method and floor checks. A refusal
   # releases the reservation and reports itself, not as an execute failure.
   defp retry(payment) do
-    with {:ok, quote} <- solvable_quote(payment.config, payment.request),
+    with {:ok, req} <- Client.prepare_execution(payment.config),
+         {:ok, quote} <- solvable_quote(payment.config, payment.request),
          :ok <-
            quote
            |> Floor.assert_quote(payment.request, payment.floor)
            |> refuse_retry(payment),
-         {:ok, _exec, _quote} = dispatched <- submit(payment, quote) do
+         {:ok, _exec, _quote} = dispatched <- submit(payment, quote, req) do
       dispatched
     else
       {:refused, reason} -> {:error, reason}
-      {:error, reason} -> release_and_clear(payment, reason)
+      {:error, reason} -> release_failed(payment, reason)
     end
   end
 
-  defp submit(payment, quote) do
+  defp submit(payment, quote, req) do
     with {:ok, bundle} <- safe_sign(quote, payment.wallet, payment.request) do
       dispatch = %{
         payment: payment,
         bundle: bundle,
+        req: req,
         now: now(payment.context),
         principal: SettlementState.principal(payment.context, payment.wallet),
         quote: quote
@@ -173,7 +198,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
     intent_id = dispatch.quote.intent_id
 
     result =
-      payment.config
+      dispatch.req
       |> safe_execute(dispatch.bundle, intent_id)
       |> Xochi.as_dispatched(intent_id)
 
@@ -196,9 +221,15 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
 
         {:ok, exec, dispatch.quote}
 
-      {:error, _reason} = error ->
+      {:error, reason} ->
         clear_owned(payment, dispatch.principal, intent_id)
-        error
+
+        if quote_expired?(reason) do
+          {:error, reason}
+        else
+          :ok = release(payment, :execute_failed)
+          {:refused, {:execute_failed, reason}}
+        end
     end
   end
 
@@ -256,16 +287,14 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent.Dispatch do
   defp refuse_retry({:error, reason}, payment) do
     :ok = release(payment, :requote_refused)
 
-    Checkpoint.delete(payment.store, payment.key)
     {:refused, reason}
   end
 
   # A proven local failure or clean server rejection means nothing dispatched:
   # release the reservation and let a later retry start clean.
-  defp release_and_clear(payment, reason) do
+  defp release_failed(payment, reason) do
     :ok = release(payment, :execute_failed)
 
-    Checkpoint.delete(payment.store, payment.key)
     {:error, {:execute_failed, reason}}
   end
 
