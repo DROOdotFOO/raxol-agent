@@ -38,26 +38,41 @@ defmodule RaxolBroker.MixProject do
       # surfaces it mounts on.
       runtime_dep(:raxol, "~> 2.8", "."),
       # Floor: below 3.1.2, `Decimal.round/3` allocates in proportion to
-      # `places` (CVE-2026-97853).
-      {:decimal, "~> 3.1 and >= 3.1.2"},
+      # `places` (CVE-2026-97853). Not 3.2.0: CVE-2026-137152
+      # (`Decimal.parse/1` on a long run of fraction zeros) is in that release
+      # only, fixed in 3.2.1.
+      {:decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1"},
       # The daily cap resets at midnight America/New_York; Elixir ships no
       # time zone database. Passed explicitly, never set as the VM default.
       {:tz, "~> 0.28.4"},
       # The Robinhood MCP endpoint is remote: `Raxol.MCP.Client.Transport.Http`
       # compiles only with mint, and the OAuth discovery, registration and
-      # token calls default to Req. Both are optional upstream.
-      {:mint, "~> 1.8"},
+      # token calls default to Req. Both are optional upstream. Floor:
+      # CVE-2026-144982 (partial_chain skips the hostname check),
+      # CVE-2026-140329 (HTTP/2 CONTINUATION memory) and five medium
+      # advisories, fixed in 1.12.0; CVE-2026-155482 (unbounded
+      # content-length), fixed in 1.12.2.
+      {:mint, "~> 1.12 and >= 1.12.2"},
       {:castore, "~> 1.0"},
       {:req, "~> 0.5"},
       {:jason, "~> 1.4"},
       # `Raxol.Broker.MCP.Fake` is built on raxol_mcp's reference server,
       # which compiles only with plug (optional upstream). Floor: CVE-2026-120287
-      # (multipart framing not charged to :length), fixed in 1.20.4.
-      {:plug, "~> 1.20 and >= 1.20.4"},
-      # Require the fix for live_session hook bypass EEF-CVE-2026-126334.
-      {:phoenix_live_view, "~> 1.2.14"},
-      # Phoenix 1.8.17 fixes broadcast/Presence DoS advisories published 2026-11-21.
-      {:phoenix, "~> 1.8.17"},
+      # (multipart framing not charged to :length), fixed in 1.20.4;
+      # CVE-2026-130409 (nested parameter keys, JSON decoding heap) and
+      # CVE-2026-135639 (unlimited multipart part headers), fixed in 1.20.5;
+      # CVE-2026-155471 (world-readable Plug.Upload directory), fixed in 1.21.0.
+      {:plug, "~> 1.21"},
+      # Floor: CVE-2026-126334 (join without "url" skips on_mount), fixed in
+      # 1.2.14; CVE-2026-144442 (dynamic_tag/1 tag name XSS), fixed in 1.2.16;
+      # CVE-2026-134907 (quadratic upload entry registration), CVE-2026-147458
+      # (swapped session and static tokens skip on_mount) and CVE-2026-144882
+      # (sticky join parameter skips shutdown), fixed in 1.2.17.
+      {:phoenix_live_view, "~> 1.2.17"},
+      # Floor: the broadcast and Presence crashes fixed in 1.8.17
+      # (CVE-2026-128361, CVE-2026-129344); CVE-2026-121807 (memory use when
+      # decoding socket messages), fixed in 1.8.18.
+      {:phoenix, "~> 1.8.18"},
       {:stream_data, "~> 1.0", only: [:dev, :test]},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},

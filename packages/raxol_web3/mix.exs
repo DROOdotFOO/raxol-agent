@@ -60,13 +60,23 @@ defmodule RaxolWeb3.MixProject do
       # runtime dependencies are `raxol_core` and `jason`, so it costs one
       # package.
       runtime_dep(:raxol_mcp, "~> 2.9 and >= 2.9.2", "packages/raxol_mcp"),
-      {:mint, "~> 1.8"},
+      # Floor: CVE-2026-144982 (partial_chain skips the hostname check),
+      # CVE-2026-140329 (HTTP/2 CONTINUATION memory) and five medium
+      # advisories, fixed in 1.12.0; CVE-2026-155482 (unbounded
+      # content-length), fixed in 1.12.2.
+      {:mint, "~> 1.12 and >= 1.12.2"},
+      # Only mint pulls hpax in; optional so the entry bounds the version
+      # without adding a dependency. Floor: CVE-2026-129527, CVE-2026-139970
+      # and CVE-2026-144493 (HPACK table handling), fixed in 1.1.1.
+      {:hpax, "~> 1.1 and >= 1.1.1", optional: true},
       {:castore, "~> 1.0"},
       # ADR-0040 decision 3: FX figures are parsed with `floats: :decimals`, so
       # a float never reaches a money path. Declared rather than inherited
       # through jason, where it is optional.
-      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2.
-      {:decimal, "~> 3.1 and >= 3.1.2"},
+      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2. Not 3.2.0:
+      # CVE-2026-137152 (`Decimal.parse/1` on a long run of fraction zeros) is
+      # in that release only, fixed in 3.2.1.
+      {:decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1"},
 
       # Dev/test only
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},

@@ -53,8 +53,10 @@ defmodule RaxolPayments.MixProject do
       {:ex_secp256k1, "~> 0.8"},
       {:ex_keccak, "~> 0.7"},
       {:jason, "~> 1.4"},
-      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2.
-      {:decimal, "~> 3.1 and >= 3.1.2"},
+      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2. Not 3.2.0:
+      # CVE-2026-137152 (`Decimal.parse/1` on a long run of fraction zeros) is
+      # in that release only, fixed in 3.2.1.
+      {:decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1"},
 
       # Dev/test only
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
@@ -63,10 +65,13 @@ defmodule RaxolPayments.MixProject do
       {:stream_data, "~> 1.0", only: [:dev, :test]},
       # Optional: only needed when running EchoServer (`mix raxol_payments.echo`).
       # Floors: plug CVE-2026-54892 (quadratic parameter decoding), fixed in
-      # 1.19.3, and CVE-2026-120287 (multipart framing not charged to
-      # :length), fixed in 1.20.4; plug_cowboy CVE-2026-32688 (HTTP/2 atom
-      # exhaustion), fixed in 2.8.1.
-      {:plug, "~> 1.20 and >= 1.20.4", optional: true},
+      # 1.19.3, CVE-2026-120287 (multipart framing not charged to :length),
+      # fixed in 1.20.4, CVE-2026-130409 (nested parameter keys, JSON decoding
+      # heap) and CVE-2026-135639 (unlimited multipart part headers), fixed in
+      # 1.20.5, and CVE-2026-155471 (world-readable Plug.Upload directory),
+      # fixed in 1.21.0; plug_cowboy CVE-2026-32688 (HTTP/2 atom exhaustion),
+      # fixed in 2.8.1.
+      {:plug, "~> 1.21", optional: true},
       {:plug_cowboy, "~> 2.8 and >= 2.8.1", optional: true}
     ] ++ web3_dep()
   end
