@@ -22,6 +22,7 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
     :deposit_attestation,
     :deposit_deadline,
     :payment_method,
+    :sale,
     :error,
     can_solve: false,
     gasless: false,
@@ -46,6 +47,7 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
           deposit_address: String.t() | nil,
           deposit_attestation: String.t() | nil,
           deposit_deadline: integer() | nil,
+          sale: map() | nil,
           payment_method: String.t() | nil,
           settlement_options: [map()],
           error: String.t() | nil
@@ -82,9 +84,26 @@ defmodule Raxol.Payments.Xochi.Schemas.QuoteResponse do
       deposit_address: pick(json, ["deposit_address", "depositAddress"]),
       deposit_attestation: pick(json, ["deposit_attestation", "depositAttestation"]),
       deposit_deadline: pick(json, ["deposit_deadline", "depositDeadline"]),
+      sale: sale(json),
       payment_method: pick(json, ["payment_method", "paymentMethod"]),
       settlement_options: pick(json, ["settlement_options", "settlementOptions"]) || [],
       error: pick(json, ["error", "reason"])
     }
+  end
+
+  # Preserve the presence of sale markers, even null or malformed ones.
+  # Only the producer's canonical shape can pass long-tail validation.
+  defp sale(json) do
+    route = json["route"]
+    markers = ~w(execution_order executionOrder min_sale_proceeds minSaleProceeds)
+
+    if Enum.any?(markers, &Map.has_key?(json, &1)) or
+         json["settlement"] == "liquidate_then_pay" or
+         (is_map(route) and route["settlement"] == "liquidate_then_pay") do
+      Map.take(
+        json,
+        ~w(quote_kind execution_order min_sale_proceeds guaranteed_to_amount route expires_at settlement)
+      )
+    end
   end
 end

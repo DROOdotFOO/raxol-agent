@@ -33,7 +33,19 @@ defmodule Raxol.Payments.Protocols.Xochi do
   | Premium        | 75-99 | 0.12%  | 0.25%    |
   | Institutional  | 100+  | 0.10%  | 0.22%    |
 
-  ## Origin-pull solver allowlist
+  ## Firm long-tail quotes
+
+  For the Arbitrum MAGIC to Base WETH atomic sale, set
+  `long_tail_service: {:riddler, "https://riddler.axol.io"}` in the trusted
+  client config alongside `base_url: "https://api.xochi.fi"`. The former
+  identifies the upstream deployment. All requests still target the Worker.
+  Pass that config as the fourth argument to `validate_pull/4` or
+  `sign_intent/4` for offline use. The three-argument forms refuse this sale.
+  The wallet module must identify the request owner via `address/0`.
+  The seller window is pinned independently of discovery and the legacy solver
+  list. This checks the Permit2 authorization, not settlement or deployed code.
+
+  ## Legacy origin-pull solver allowlist
 
   The origin pull authorizes the solver to collect funds from the agent wallet.
   The pull recipient/spender is the solver's collection address; by default it is
@@ -60,6 +72,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
   alias Raxol.Payments.Protocols.Xochi.{
     DepositSignerPin,
     IntentValidation,
+    LongTail,
     PullAuthorization,
     SignedRequest,
     SolverPin
@@ -382,7 +395,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
           | {:error, term()}
   def execute(config, %QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
     with {:ok, req} <- Client.prepare_execution(config),
-         {:ok, bundle} <- sign_intent(quote_resp, wallet, request) do
+         {:ok, bundle} <- sign_intent(quote_resp, wallet, request, config) do
       execute_signed(req, bundle)
     end
   end
@@ -399,10 +412,16 @@ defmodule Raxol.Payments.Protocols.Xochi do
   """
   @spec sign_intent(QuoteResponse.t(), module(), QuoteRequest.t()) ::
           {:ok, signed_intent()} | {:error, term()}
-  def sign_intent(%QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
-    with :ok <- validate_quote(quote_resp),
+  def sign_intent(quote, wallet, request), do: sign_intent(quote, wallet, request, nil)
+
+  @doc "Sign with the trusted client configuration used for the quote."
+  @spec sign_intent(QuoteResponse.t(), module(), QuoteRequest.t(), Client.config() | nil) ::
+          {:ok, signed_intent()} | {:error, term()}
+  def sign_intent(%QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request, config) do
+    with :ok <- Client.validate_route_mode(config || %{}, :execute),
+         :ok <- validate_quote(quote_resp),
          :ok <- IntentValidation.validate(quote_resp, request),
-         :ok <- PullAuthorization.validate(quote_resp, request, wallet),
+         :ok <- PullAuthorization.validate(quote_resp, request, wallet, config),
          {:ok, signature} <- IntentValidation.sign(quote_resp, wallet),
          {:ok, pull_signature} <- PullAuthorization.sign(quote_resp, wallet) do
       {:ok, SignedRequest.build(quote_resp, signature, pull_signature)}
@@ -424,8 +443,10 @@ defmodule Raxol.Payments.Protocols.Xochi do
   @spec quote_and_sign(Client.config(), QuoteRequest.t(), module()) ::
           {:ok, signed_intent()} | {:error, term()}
   def quote_and_sign(config, %QuoteRequest{} = request, wallet) do
-    with {:ok, quote_resp} <- get_quote(config, request) do
-      sign_intent(quote_resp, wallet, request)
+    with :ok <- Client.validate_route_mode(config, :quote),
+         :ok <- LongTail.preflight(config, request),
+         {:ok, quote_resp} <- get_quote(config, request) do
+      sign_intent(quote_resp, wallet, request, config)
     end
   end
 
@@ -631,12 +652,18 @@ defmodule Raxol.Payments.Protocols.Xochi do
   Returns `:ok` when the quote's `pull_authorization` binds to `request` (signer,
   token, chain, value, envelope type, expiry) and its `to`/`spender` satisfies the
   configured solver pin, or `{:error, {:authorization_mismatch, field}}` otherwise.
-  A quote with no pull authorization is `:ok` -- there is nothing to pull. Lets a
-  preflight reject a forged or rotated-solver quote before any funded run.
+  A legacy quote with no pull authorization returns `:ok`. A long-tail sale
+  requires a Permit2 pull and the trusted service context of `validate_pull/4`.
   """
   @spec validate_pull(QuoteResponse.t(), QuoteRequest.t(), module()) :: :ok | {:error, term()}
   def validate_pull(%QuoteResponse{} = quote_resp, %QuoteRequest{} = request, wallet),
     do: PullAuthorization.validate(quote_resp, request, wallet)
+
+  @doc "Preflight the origin pull with the trusted client configuration, without signing."
+  @spec validate_pull(QuoteResponse.t(), QuoteRequest.t(), module(), Client.config()) ::
+          :ok | {:error, term()}
+  def validate_pull(%QuoteResponse{} = quote, %QuoteRequest{} = request, wallet, config),
+    do: PullAuthorization.validate(quote, request, wallet, config)
 
   @doc """
   True when the origin-pull solver pin would let an unverified recipient through:

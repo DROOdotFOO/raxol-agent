@@ -128,6 +128,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
   alias Raxol.Payments.{Assets, Checkpoint, Failure, Router}
   alias Raxol.Payments.Deployment
   alias Raxol.Payments.Protocols.Xochi
+  alias Raxol.Payments.Protocols.Xochi.{IntentValidation, LongTail}
   alias Raxol.Payments.Xochi.{Client, SettlementState, Stealth, SwapAnnouncer}
   alias Raxol.Payments.Xochi.Schemas.QuoteRequest
 
@@ -161,6 +162,7 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
 
   defp settle(config, wallet, request, amount, params, context, store, key) do
     with :ok <- assert_xochi_route(params),
+         :ok <- LongTail.preflight(config, request),
          {:ok, floor} <- Floor.delivery_floor(request, params),
          {:ok, quote} <- Dispatch.solvable_quote(config, request),
          :ok <- Floor.assert_quote(quote, request, floor),
@@ -321,13 +323,14 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     with {:ok, decimals} <- registered_legs(params),
          :ok <- Floor.validate_min_to_amount(params),
          {:ok, spending_key, viewing_key} <- stealth_keys(settlement, params),
-         {:ok, amounts} <- swap_amounts(params, Assets.to_atomic(amount, decimals)) do
+         {:ok, amounts} <- swap_amounts(params, Assets.to_atomic(amount, decimals)),
+         {:ok, owner} <- IntentValidation.wallet_address(wallet) do
       fields =
         params
         |> route_fields()
         |> Map.merge(amounts)
         |> Map.merge(%{
-          wallet: wallet.address(),
+          wallet: owner,
           settlement_preference: settlement,
           stealth_spending_pub_key: spending_key,
           stealth_viewing_pub_key: viewing_key
@@ -377,7 +380,13 @@ defmodule Raxol.Payments.Actions.Payments.ExecuteXochiIntent do
     from_chain = Map.fetch!(params, :from_chain_id)
     from_token = Map.fetch!(params, :from_token)
 
-    with {:ok, decimals} <- registered_asset(from_chain, from_token, :source),
+    source =
+      case LongTail.source_decimals(params) do
+        :error -> registered_asset(from_chain, from_token, :source)
+        decimals -> decimals
+      end
+
+    with {:ok, decimals} <- source,
          {:ok, _} <-
            registered_asset(
              Map.fetch!(params, :to_chain_id),
