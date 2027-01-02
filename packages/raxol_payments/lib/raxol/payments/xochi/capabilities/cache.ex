@@ -3,6 +3,31 @@ defmodule Raxol.Payments.Xochi.Capabilities.Cache do
   Cache policy for `Raxol.Payments.Xochi.Capabilities.get/2`: which answers
   are shared between callers, which are held for one request alone, how a
   failed refresh is parked and when an entry is evicted.
+
+  ## Stale copies
+
+  A copy held for a default request has no maximum stale age. Once its TTL
+  has passed, every read outside a parked failure window tries a refresh,
+  and for as long as those refreshes keep failing the copy is served again,
+  without its routes. Only a successful refresh, an eviction or
+  `Raxol.Payments.Xochi.Capabilities.reset/0` ends that. The cache this
+  replaces behaved the same way: it returned the last document it held on
+  any refresh error, with no check on the document's age. A negotiated
+  request is never served a stale document.
+
+  ## What counts as a failed refresh
+
+  Anything other than a 200 whose body parses: a transport error, any other
+  status including a 401, and a 200 whose body is not a capability document.
+  None is treated as a sign that the held copy is wrong.
+
+  A failure keeps a copy in use only where that copy may still be held. A
+  private copy is served through any of these failures. A shared entry is
+  served stale only when the failing response could itself be shared; a
+  failure marked `private`, `no-cache` or `no-store`, one that sets a cookie
+  or varies on another header, a redirect, or a response cut off before it
+  completes evicts the entry and yields the static registry. A request
+  refused before it is sent also yields the static registry.
   """
 
   alias Raxol.Payments.Xochi.Capabilities
