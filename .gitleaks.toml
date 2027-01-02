@@ -66,6 +66,17 @@ regexes = [
 
 [[allowlists]]
 description = """
+The MAGIC token contract on Arbitrum One, the origin of the long-tail sale
+checks and of the producer quote fixture in the payments tests. A published
+contract address, not a secret.
+"""
+targetRules = ["generic-api-key"]
+regexes = [
+  '''(?i)0x539bde0d7dbd336b79148aa742883198bbf60342''',
+]
+
+[[allowlists]]
+description = """
 Unsigned fake JWTs in the raxol_broker auth fixtures. The header is exactly
 `{"alg":"none","typ":"JWT"}`, the payload starts `{"fake":true`, and the
 signature segment is a literal `FAKE-...` marker. The pattern requires all

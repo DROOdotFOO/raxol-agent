@@ -135,6 +135,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Xochi.Client.execute/2` does not follow a redirect. A 3xx answer to a
   signed execute is reported as in doubt and reconciled by status, never sent
   again.
+- **`Xochi.Capabilities.get/2` caches by endpoint and by who may read the
+  answer.** It kept one entry for every caller. A response is now shared
+  between callers only when the request is anonymous and unmodified and the
+  response says `Cache-Control: public` with no `Set-Cookie` and no `Vary`
+  beyond `authorization`, `x-api-key` and `x-xochi-spec`. Any other response
+  to a default (0.14) request is kept as a private copy that only an
+  identical request reads: another base URL, credential, header or Req option
+  gets its own. Both last five minutes (`:ttl_ms`). While a refresh fails, a
+  private copy is served without its routes and the failure parks for
+  `:failure_ttl_ms`. A shared entry is served stale only when the failing
+  response could itself be shared; an error marked `private` or `no-store`,
+  or one cut off mid-response, evicts it and yields the static registry. A
+  default request that fails with nothing held parks for `:failure_ttl_ms`,
+  shared when the failure could be and otherwise for that request alone. A
+  request served from the shared entry drops its older private copy.
+- `Xochi.Capabilities.parse/1`, and `get/2` and `fetch/2` without
+  `spec_version: "0.15"`, refuse a document whose `spec_version` is
+  `"0.15.0"` (`:error`, `:unparseable_capabilities`, the static registry from
+  `get/2`). Its chains and tokens were read before.
+- `Xochi.Capabilities.t()` gains `spec_version` and `routes`. A caller that
+  builds the map by hand must supply both.
 
 ### Added
 
@@ -174,6 +195,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `auth: {:route_mandate, route}` is refused before any request with
   `{:route_mandate_transport_unavailable, operation}`, and a v2 envelope in
   `x-xochi-delegation` is refused the same way. No option enables it.
+- Xochi 0.15 route discovery, opt-in. `Xochi.Capabilities.fetch/2`, `get/2`
+  and `parse/2` take `spec_version: "0.15"`, sent as a query parameter or,
+  with `negotiation: :header`, as `x-xochi-spec`. Without it the request is
+  the 0.14 one sent before. `route_eligibility/4` answers, for an exact origin
+  asset, destination asset and privacy mode, whether a live document
+  advertises a preview quote, a firm quote or execution
+  (`t:Raxol.Payments.Xochi.Capabilities.route_outcome/0`). A 0.14 document
+  yields the routes that version implies. Two asset ids for one chain and
+  symbol disqualify every row that uses the pair. Discovery performs no quote
+  or execute request and enables none. Negotiated answers are cached only in
+  the shared form above, per negotiation form, and never as a private copy.
 
 ### Changed
 
