@@ -45,6 +45,48 @@ defmodule Raxol.Payments.Protocols.Xochi do
   The seller window is pinned independently of discovery and the legacy solver
   list. This checks the Permit2 authorization, not settlement or deployed code.
 
+  For the standard, non-gasless, exact-input stealth route only, opt in with
+  `long_tail_payout: :standard_stealth` in the same trusted config (the action's
+  `:xochi_config`), together with `long_tail_max_fee_bps`, the largest total
+  fee you accept in basis points of the origin amount (an integer from 0 to
+  10000, no default):
+
+      %{long_tail_payout: :standard_stealth, long_tail_max_fee_bps: 40}
+
+  A missing or malformed maximum refuses with
+  `{:authorization_mismatch, :long_tail_max_fee}` before any quote is fetched,
+  and a quote whose total fee exceeds it refuses with the same reason before
+  any signature. The fee and the maximum are compared as integers in origin
+  units, so a fee one unit over is refused. The comparison is on the origin
+  side: the fee is the breakdown's `total_fee` against `from_amount`. The
+  guaranteed amount is separately held to the witnessed minimum times
+  `from_amount` less that same `total_fee`, over `from_amount`, rounded down,
+  so a quote cannot state a fee under the maximum while paying out as if a
+  larger one applied. That rounding can leave the payout up to one unit of
+  the destination token below the maximum's exact share.
+
+  The profile also requires the Worker's exact delivery and a served
+  `fee_breakdown` in origin units on the Standard tier: the solver, venue and
+  routing rates must be exactly 18, 10 and 12 bps, price impact at most 150 bps,
+  each layer the floored share of the origin amount at its rate, and the total
+  those layers, or the stated gas floor when that is larger. The guaranteed
+  amount must then equal the witnessed sale minimum scaled by what the fee
+  leaves of the origin amount, rounded down. A breakdown for another tier or
+  with a promo discount is refused.
+
+  The Standard schedule alone is 40 bps, so a lower maximum refuses every
+  quote. The gas floor is the solver's own figure and is not independently
+  verified: only `long_tail_max_fee_bps` limits it, and a small sale whose gas
+  floor exceeds the layered fee needs a higher maximum to pass. `xochi_fee`,
+  `xochi_fee_rate`, `cost_bps` and `min_to_amount` are not checked. This
+  cannot prove execution enforcement or actual delivery.
+
+  Use `long_tail_payout: {:standard_stealth, mandate}` to also require a
+  host-selected human v2 mandate for this agent and recipient. The mandate is
+  verified locally and never sent. This does not reserve a call, authorize
+  delegation or change transport. Use `execute/4` for local execution. A
+  relay-only submission using this policy lacks the required quote and fails.
+
   ## Legacy origin-pull solver allowlist
 
   The origin pull authorizes the solver to collect funds from the agent wallet.
@@ -394,7 +436,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
           {:ok, Raxol.Payments.Xochi.Schemas.ExecuteResponse.t()}
           | {:error, term()}
   def execute(config, %QuoteResponse{} = quote_resp, wallet, %QuoteRequest{} = request) do
-    with {:ok, req} <- Client.prepare_execution(config),
+    with {:ok, req} <- Client.prepare_local_execution(config),
          {:ok, bundle} <- sign_intent(quote_resp, wallet, request, config) do
       execute_signed(req, bundle)
     end
@@ -432,6 +474,7 @@ defmodule Raxol.Payments.Protocols.Xochi do
     do: {:error, {:cannot_solve, err || "no solver available"}}
 
   defp validate_quote(%QuoteResponse{can_solve: true}), do: :ok
+  defp validate_quote(%QuoteResponse{}), do: {:error, {:cannot_solve, "invalid quote"}}
 
   @doc """
   Buyer-side one-shot: `get_quote/2` then `sign_intent/3`.

@@ -4,7 +4,8 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
   import Raxol.Payments.Test.XochiProtocolFixture
 
   alias Raxol.Payments.Actions.Payments.ExecuteXochiIntent
-  alias Raxol.Payments.{Assets, Failure}
+  alias Raxol.Payments.{Assets, Checkpoint, Failure, Ledger, Mandate}
+  alias Raxol.Payments.Prices.Static
   alias Raxol.Payments.Protocols.Xochi
   alias Raxol.Payments.Protocols.Xochi.LongTail
   alias Raxol.Payments.Test.{ExecuteXochiIntentCase, XochiIntentFixture}
@@ -282,7 +283,7 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
             |> put_in(["route", "settlement_type"], "stealth")
             |> Map.put(
               "eip712",
-              XochiIntentFixture.eip712(body, @output,
+              XochiIntentFixture.eip712(body, wire["to_amount"],
                 message: %{"deadline" => wire["expires_at"]}
               )
             )
@@ -532,6 +533,641 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
              Xochi.execute(config, QuoteResponse.from_json(wire), NoSigning, req)
   end
 
+  describe "opt-in standard stealth payout" do
+    # Public SDK MAGIC and synthetic int_1. Witnesses independently encoded
+    # with viem for minimum proceeds M and M+1, no captured credentials.
+    @minimum "24450000000000000"
+    @net "24352200000000000"
+    @witness "0x8411f5c7c925451125180b9e8b8b4f8e8c32e010be00601038b95b2c1c48ca65"
+    @dust "0x784478e77fb8dd01880898ddce64ca41a9ddd307852ecde746a19be2278da07f"
+
+    setup %{request: request, wire: wire, config: config} do
+      "st:eth:0x" <> <<spend::binary-size(66), view::binary-size(66)>> =
+        ExecuteXochiIntentCase.recipient_meta()
+
+      req = %{
+        request
+        | settlement_preference: "stealth",
+          stealth_spending_pub_key: "0x" <> spend,
+          stealth_viewing_pub_key: "0x" <> view
+      }
+
+      w =
+        wire
+        |> put_in(["route", "settlement_type"], "stealth")
+        |> put_in(["min_sale_proceeds", "amount"], @minimum)
+        |> put_in(["pull_authorization", "message", "witness", "orderId"], @witness)
+        |> Map.merge(%{
+          "delivery" => "exact",
+          "gasless" => false,
+          "from_amount" => req.from_amount,
+          "recipient_address" => req.wallet,
+          "fee_breakdown" => fees(req.from_amount),
+          "fee_denomination" => "origin",
+          "eip712" =>
+            XochiIntentFixture.eip712(req, @net, message: %{"deadline" => wire["expires_at"]})
+        })
+        |> priced(@net)
+
+      strict =
+        Map.merge(config, %{long_tail_payout: :standard_stealth, long_tail_max_fee_bps: 40})
+
+      %{req: req, w: w, strict: strict}
+    end
+
+    test "exact net agrees before both signatures and bare relay lacks proof", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      q = QuoteResponse.from_json(w)
+
+      assert %{
+               "expected_to_amount" => @net,
+               "guaranteed_to_amount" => @net,
+               "delivery" => "exact"
+             } = q.sale
+
+      assert :ok = Xochi.validate_pull(q, req, NoSigning, c)
+      assert {:ok, signed} = Xochi.sign_intent(q, RecordingWallet, req, c)
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Xochi.execute_signed(c, signed)
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Raxol.Payments.Xochi.Client.prepare_execution(c)
+
+      local = %{c | req_options: [plug: echo_plug(self())]}
+      assert {:ok, _} = Xochi.execute(local, q, RecordingWallet, req)
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+      assert_received {:req, "POST", "/api/intent/execute", _, _}
+    end
+
+    test "no fallback on missing, conflicting or noncanonical payout evidence", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      for field <-
+            ~w(expected_to_amount guaranteed_to_amount to_amount delivery from_amount gasless
+                       min_sale_proceeds recipient_address execution_order) do
+        refuse(Map.delete(w, field), req, c)
+      end
+
+      for bad <- [
+            priced(w, "24352199999999999"),
+            priced(w, "24279149512500000"),
+            priced(w, "0" <> @net),
+            priced(w, String.to_integer(@net)),
+            Map.put(w, "expected_to_amount", "24352200000000001"),
+            Map.put(w, "guaranteed_to_amount", "24352199999999999"),
+            put_in(w, ["eip712", "message", "toAmount"], "24352199999999999"),
+            put_in(w, ["eip712", "message", "fromAmount"], "0" <> req.from_amount),
+            put_in(
+              w,
+              ["pull_authorization", "message", "permitted", "amount"],
+              "0" <> req.from_amount
+            ),
+            put_in(w, ["pull_authorization", "message", "spender"], permit2_spender()),
+            put_in(w, ["min_sale_proceeds", "decimals"], 6),
+            put_in(w, ["min_sale_proceeds", "amount"], "24450000000000001"),
+            Map.put(w, "delivery", "at_least"),
+            Map.put(w, "success", false),
+            Map.put(w, "can_solve", "true"),
+            put_in(w, ["route", "fee"], "1"),
+            put_in(w, ["min_sale_proceeds", "fee"], "1"),
+            Map.put(w, "gasless", true),
+            Map.put(w, "payout_fees", [%{"amount" => "1"}]),
+            Map.put(w, "guaranteedToAmount", "1")
+          ],
+          do: refuse(bad, req, c)
+    end
+
+    test "the guarantee is the witnessed minimum scaled by what the fee leaves, rounded down",
+         %{req: req, w: w, strict: c} do
+      # One more wei of proceeds does not reach the next unit of payout.
+      dust =
+        w
+        |> put_in(["min_sale_proceeds", "amount"], "24450000000000001")
+        |> put_in(["pull_authorization", "message", "witness", "orderId"], @dust)
+
+      assert :ok = Xochi.validate_pull(QuoteResponse.from_json(dust), req, NoSigning, c)
+      refuse(priced(dust, "24352200000000001"), req, c)
+
+      # Each layer floors on its own: 1001 pays 1 + 1 + 1, not floor(1001 * 40 / 10000) = 4.
+      input = "1001"
+
+      changed =
+        w
+        |> Map.merge(%{
+          "from_amount" => input,
+          "fee_breakdown" => fees(input, %{"gas_floor" => "0"})
+        })
+        |> put_in(["pull_authorization", "message", "permitted", "amount"], input)
+        |> put_in(["eip712", "message", "fromAmount"], input)
+
+      req = %{req | from_amount: input}
+      assert %{"total_fee" => "3"} = changed["fee_breakdown"]
+      exact = Integer.to_string(div(24_450_000_000_000_000 * 998, 1001))
+
+      assert :ok =
+               Xochi.validate_pull(
+                 priced(changed, exact) |> QuoteResponse.from_json(),
+                 req,
+                 NoSigning,
+                 c
+               )
+
+      refuse(changed, req, c)
+      refuse(priced(changed, Integer.to_string(div(24_450_000_000_000_000 * 997, 1001))), req, c)
+
+      # Below 556 units the solver layer floors to zero and nothing is charged.
+      free = "555"
+
+      unpriced =
+        w
+        |> Map.merge(%{
+          "from_amount" => free,
+          "fee_breakdown" => fees(free, %{"gas_floor" => "0"})
+        })
+        |> put_in(["pull_authorization", "message", "permitted", "amount"], free)
+        |> put_in(["eip712", "message", "fromAmount"], free)
+
+      assert %{"total_fee" => "0"} = unpriced["fee_breakdown"]
+      refuse(priced(unpriced, @minimum), %{req | from_amount: free}, c)
+    end
+
+    test "the fee is the served breakdown, held to the Standard schedule and its own sums", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      gross = String.to_integer(req.from_amount)
+      fee = w["fee_breakdown"]
+      assert fee["total_fee"] == Integer.to_string(div(gross * 40, 10_000))
+
+      repriced = &with_fee(w, req, &1)
+      c = %{c | long_tail_max_fee_bps: 10_000}
+
+      assert :ok = Xochi.validate_pull(QuoteResponse.from_json(repriced.(fee)), req, NoSigning, c)
+
+      # A gas floor above the layers is the fee; price impact is a layer of its own.
+      floored = fees(req.from_amount, %{"gas_floor" => "7046000000000001024"})
+      assert floored["total_fee"] == "7046000000000001024"
+
+      assert :ok =
+               Xochi.validate_pull(QuoteResponse.from_json(repriced.(floored)), req, NoSigning, c)
+
+      for {bps, total} <- [{7, 47}, {150, 190}] do
+        impact = fees(req.from_amount, %{"price_impact_bps" => bps})
+        assert impact["total_bps"] == total
+
+        assert :ok =
+                 Xochi.validate_pull(
+                   QuoteResponse.from_json(repriced.(impact)),
+                   req,
+                   NoSigning,
+                   c
+                 )
+      end
+
+      for breakdown <- [
+            fees(req.from_amount, %{
+              "tier" => "trusted",
+              "venue_fee_bps" => 8,
+              "routing_fee_bps" => 9
+            }),
+            fees(req.from_amount, %{"venue_fee_bps" => 8, "routing_fee_bps" => 9}),
+            fees(req.from_amount, %{"venue_fee_bps" => 11}),
+            fees(req.from_amount, %{"venue_fee_bps" => 12, "routing_fee_bps" => 10}),
+            fees(req.from_amount, %{"venue_fee_bps" => 0, "routing_fee_bps" => 22}),
+            fees(req.from_amount, %{"price_impact_bps" => 151}),
+            fees(req.from_amount, %{"price_impact_bps" => 9000}),
+            fees(req.from_amount, %{"price_impact_bps" => -1}),
+            fees(req.from_amount, %{"solver_fee_bps" => 17, "venue_fee_bps" => 11}),
+            fees(req.from_amount, %{"routing_fee_bps" => 0}),
+            fees(req.from_amount, %{"asset_class" => "stable"}),
+            Map.put(fee, "total_fee", "3999999999999999999"),
+            Map.put(fee, "total_fee", "4000000000000000001"),
+            Map.put(fee, "total_fee", "04000000000000000000"),
+            Map.put(fee, "total_fee", 4_000_000_000_000_000_000),
+            Map.put(fee, "total_bps", 39),
+            Map.put(fee, "total_bps", 40.0),
+            Map.put(fee, "solver_fee", "1"),
+            Map.put(fee, "price_impact", "1"),
+            Map.put(fee, "gas_floor", %{"amount" => "4000000000000000001", "usd" => "1"}),
+            Map.put(fee, "gas_floor", %{"amount" => "-1", "usd" => "1"}),
+            Map.put(fee, "gas_floor", %{"amount" => "1"}),
+            Map.put(floored, "total_fee", fee["total_fee"]),
+            Map.put(fee, "discount", %{"source" => "promo", "bps" => 5, "amount" => "1"}),
+            Map.put(fee, "surcharge", "1"),
+            Map.delete(fee, "surplus_share_pct"),
+            fees(req.from_amount, %{"gas_floor" => req.from_amount}),
+            nil,
+            "40"
+          ] do
+        refuse(repriced.(breakdown), req, c)
+      end
+
+      for denomination <- ["destination", nil, "ORIGIN"] do
+        refuse(Map.put(w, "fee_denomination", denomination), req, c)
+      end
+
+      refuse(Map.delete(w, "fee_denomination"), req, c)
+      refuse(Map.delete(w, "fee_breakdown"), req, c)
+
+      flat = div(24_450_000_000_000_000 * 9965, 10_000)
+      refuse(priced(w, Integer.to_string(flat)), req, c)
+    end
+
+    test "the caller's maximum total fee is required and caps the whole fee", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      over = {:error, {:authorization_mismatch, :long_tail_max_fee}}
+      quote = QuoteResponse.from_json(w)
+      echo = [plug: echo_plug(self())]
+
+      unset = Map.delete(c, :long_tail_max_fee_bps)
+
+      for config <- [
+            unset
+            | Enum.map(
+                [nil, -1, 10_001, 40.0, "40", :none],
+                &Map.put(c, :long_tail_max_fee_bps, &1)
+              )
+          ] do
+        assert LongTail.preflight(config, req) == over
+
+        assert Xochi.quote_and_sign(Map.put(config, :req_options, echo), req, RecordingWallet) ==
+                 over
+
+        assert Xochi.validate_pull(quote, req, RecordingWallet, config) == over
+        assert Xochi.sign_intent(quote, RecordingWallet, req, config) == over
+      end
+
+      refute_received {:req, _, _, _, _}
+
+      verdict = fn breakdown, cap ->
+        q = QuoteResponse.from_json(with_fee(w, req, breakdown))
+        config = %{c | long_tail_max_fee_bps: cap}
+        verdict = Xochi.validate_pull(q, req, RecordingWallet, config)
+
+        if verdict != :ok,
+          do: assert({:error, _} = Xochi.execute(config, q, RecordingWallet, req))
+
+        verdict
+      end
+
+      standard = w["fee_breakdown"]
+      assert verdict.(standard, 40) == :ok
+      assert verdict.(standard, 39) == over
+      assert verdict.(standard, 0) == over
+
+      at_fifty = fees(req.from_amount, %{"gas_floor" => "5000000000000000000"})
+      assert verdict.(at_fifty, 50) == :ok
+      one_wei_over = fees(req.from_amount, %{"gas_floor" => "5000000000000000001"})
+      assert verdict.(one_wei_over, 50) == over
+      assert verdict.(one_wei_over, 51) == :ok
+
+      most_of_it = fees(req.from_amount, %{"gas_floor" => "900000000000000000000"})
+      assert verdict.(most_of_it, 40) == over
+      assert verdict.(most_of_it, 8999) == over
+      assert verdict.(most_of_it, 9000) == :ok
+
+      honest = with_fee(w, req, standard)
+      roomy = %{c | long_tail_max_fee_bps: 9000}
+
+      for larger <- [one_wei_over, most_of_it] do
+        short = with_fee(w, req, larger)["to_amount"]
+        assert String.to_integer(short) < String.to_integer(honest["to_amount"])
+        understated = QuoteResponse.from_json(priced(honest, short))
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.validate_pull(understated, req, RecordingWallet, roomy)
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.sign_intent(understated, RecordingWallet, req, roomy)
+      end
+
+      impact = fees(req.from_amount, %{"price_impact_bps" => 9000})
+
+      for cap <- [40, 10_000] do
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} = verdict.(impact, cap)
+      end
+
+      refute_received {:sign, _}
+    end
+
+    test "the captured producer quote passes in the stealth profile and its edits refuse", %{
+      req: req,
+      strict: c
+    } do
+      request = %{req | wallet: SpyWallet.address(), from_amount: "990000000000000000000"}
+
+      served =
+        captured()
+        |> served()
+        |> put_in(["route", "settlement_type"], "stealth")
+        |> put_in(["eip712", "message", "settlementPreference"], "stealth")
+
+      assert %{"tier" => "standard", "total_bps" => 40, "total_fee" => "3960000000000000000"} =
+               served["fee_breakdown"]
+
+      quote = QuoteResponse.from_json(served)
+      assert :ok = Xochi.validate_pull(quote, request, SpyWallet, c)
+      assert {:ok, _} = Xochi.sign_intent(quote, SpyWallet, request, c)
+      assert_received :wallet_signed
+      assert_received :wallet_signed
+
+      local = %{c | req_options: [plug: echo_plug(self())]}
+      assert {:ok, _} = Xochi.execute(local, quote, SpyWallet, request)
+      assert_received {:req, "POST", "/api/intent/execute", _, _}
+      assert_received :wallet_signed
+      assert_received :wallet_signed
+
+      below = %{c | long_tail_max_fee_bps: 39}
+
+      assert {:error, {:authorization_mismatch, :long_tail_max_fee}} =
+               Xochi.validate_pull(quote, request, SpyWallet, below)
+
+      assert {:error, {:authorization_mismatch, :long_tail_max_fee}} =
+               Xochi.sign_intent(quote, SpyWallet, request, below)
+
+      for bad <- [
+            priced(served, "24282467550000001"),
+            priced(served, "24282467549999999"),
+            put_in(served, ["fee_breakdown", "total_fee"], "3950000000000000000"),
+            put_in(served, ["fee_breakdown", "routing_fee"], "1178000000000000000"),
+            put_in(served, ["fee_breakdown", "tier"], "trusted"),
+            put_in(served, ["min_sale_proceeds", "amount"], "24379987500000001"),
+            Map.put(served, "fee_denomination", "destination"),
+            Map.put(served, "fee_bps", 40),
+            Map.put(served, "expiry", "2001-01-01T00:00:00Z")
+          ] do
+        q = QuoteResponse.from_json(bad)
+        assert {:error, _} = Xochi.validate_pull(q, request, SpyWallet, c)
+        assert {:error, _} = Xochi.sign_intent(q, SpyWallet, request, c)
+        assert {:error, _} = Xochi.execute(c, q, SpyWallet, request)
+      end
+
+      refute_received :wallet_signed
+    end
+
+    test "local mandate verifies identity, scope, keys, expiry, floor and requested cap", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      m = signed_route(req, %{})
+      config = %{c | long_tail_payout: {:standard_stealth, m}}
+      assert :ok = Xochi.validate_pull(QuoteResponse.from_json(w), req, NoSigning, config)
+
+      for change <- [
+            %{"min_net_out" => "24352200000000001"},
+            %{"max_slippage_bps" => "49"},
+            %{"origin_amount" => "1"},
+            %{"dest_asset" => "native"},
+            %{"dest_network" => "eip155:1"},
+            %{"agent_wallet" => OtherWallet.address()},
+            %{"scopes" => ["quote"]},
+            %{"expires_at" => Integer.to_string(w["expires_at"])}
+          ] do
+        refuse(w, req, %{c | long_tail_payout: {:standard_stealth, signed_route(req, change)}})
+      end
+
+      refuse(
+        w,
+        %{
+          req
+          | stealth_viewing_pub_key: req.stealth_spending_pub_key,
+            stealth_spending_pub_key: req.stealth_viewing_pub_key
+        },
+        config
+      )
+
+      refuse(w, req, %{c | long_tail_payout: {:standard_stealth, %{m | signature: nil}}})
+      tampered = %{m | route: Map.put(m.route, "min_net_out", 1)}
+      refuse(w, req, %{c | long_tail_payout: {:standard_stealth, tampered}})
+    end
+
+    test "strict selection cannot fall through to legacy or a different profile", %{
+      req: req,
+      w: w,
+      strict: c,
+      config: config,
+      request: public,
+      wire: old
+    } do
+      assert :ok = Xochi.validate_pull(QuoteResponse.from_json(old), public, NoSigning, config)
+      refuse(old, public, c)
+      refuse(w, %{req | gasless: true}, c)
+      refuse(w, %{req | trust_score: 80}, c)
+      refuse(w, req, %{c | long_tail_payout: nil})
+
+      assert {:error, _} =
+               Xochi.validate_pull(
+                 QuoteResponse.from_json(%{}),
+                 request(anvil_addr()),
+                 NoSigning,
+                 c
+               )
+
+      disabled = %{
+        c
+        | auth: {:route_mandate, %{"dest_network" => "eip155:8453", "recipient_mode" => 1}}
+      }
+
+      assert {:error, {:route_mandate_transport_unavailable, :quote}} =
+               Xochi.quote_and_sign(disabled, req, NoSigning)
+
+      assert {:error, {:route_mandate_transport_unavailable, :execute}} =
+               Xochi.execute(disabled, QuoteResponse.from_json(w), NoSigning, req)
+    end
+
+    test "exclusive mandate expiry must outlast the inclusive pull deadline", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      deadline = w["pull_authorization"]["message"]["deadline"]
+      q = QuoteResponse.from_json(w)
+      at = signed_route(req, %{"expires_at" => Integer.to_string(deadline)})
+
+      config = %{
+        c
+        | long_tail_payout: {:standard_stealth, at},
+          req_options: [plug: echo_plug(self())]
+      }
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Xochi.sign_intent(q, RecordingWallet, req, config)
+
+      assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+               Xochi.execute(config, q, RecordingWallet, req)
+
+      refute_received {:sign, _}
+      refute_received {:req, _, _, _, _}
+
+      after_pull = signed_route(req, %{"expires_at" => Integer.to_string(deadline + 1)})
+
+      assert {:ok, _} =
+               Xochi.sign_intent(q, RecordingWallet, req, %{
+                 config
+                 | long_tail_payout: {:standard_stealth, after_pull}
+               })
+
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+    end
+
+    test "legacy fee fallback reads maps only and keeps direct fee precedence" do
+      nested = %{"fee" => %{"fee_amount" => "2"}}
+      assert QuoteResponse.from_json(nested).xochi_fee == "2"
+
+      for field <- ["xochi_fee", "xochiFee"] do
+        assert QuoteResponse.from_json(Map.put(nested, field, "3")).xochi_fee == "3"
+      end
+
+      for bad <- [false, 1, "invalid", [], nil] do
+        assert is_nil(QuoteResponse.from_json(%{"fee" => bad}).xochi_fee)
+      end
+    end
+
+    test "malformed fee on a strict HTTP quote refuses before signing or execution", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      for bad <- ["invalid", 1, false, []] do
+        ctx = action_context(c, Map.put(w, "fee", bad))
+
+        assert {:error, {:authorization_mismatch, :long_tail_payout}} =
+                 Xochi.quote_and_sign(ctx.xochi_config, req, RecordingWallet)
+
+        assert_received {:quoted, _}
+      end
+
+      refute_received {:sign, _}
+      refute_received :submitted
+    end
+
+    test "malformed fee on re-quote releases the reservation without another signature or submission",
+         %{req: req, w: w, strict: c} do
+      # Dispatch receives an already reserved spend from the action.
+      ledger = start_supervised!({Ledger, [name: nil]})
+      policy = ExecuteXochiIntentCase.policy()
+      amount = Decimal.new("0.50")
+      assert :ok = Ledger.try_spend(ledger, "a1", amount, policy)
+      store = Checkpoint.ETS.new()
+      key = Checkpoint.derive_key([:requote])
+      pid = self()
+
+      plug = fn conn ->
+        send(pid, {:request, conn.request_path})
+
+        case conn.request_path do
+          "/api/intent/execute" ->
+            conn
+            |> Plug.Conn.put_resp_content_type("application/json")
+            |> Plug.Conn.send_resp(409, Jason.encode!(%{"error" => "quote_expired"}))
+
+          "/api/intent/quote" ->
+            Req.Test.json(conn, Map.put(w, "fee", "invalid"))
+        end
+      end
+
+      payment = %{
+        amount: amount,
+        config: %{c | req_options: [plug: plug]},
+        request: req,
+        wallet: RecordingWallet,
+        context: %{ledger: ledger, agent_id: "a1"},
+        key: key,
+        store: store,
+        floor: :none
+      }
+
+      assert {:error, {:execute_failed, {:authorization_mismatch, :long_tail_payout}}} =
+               ExecuteXochiIntent.Dispatch.execute(payment, QuoteResponse.from_json(w))
+
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+      refute_received {:sign, _}
+      assert_received {:request, "/api/intent/execute"}
+      assert_received {:request, "/api/intent/quote"}
+      refute_received {:request, _}
+      assert :error = Checkpoint.fetch(store, key)
+      assert Decimal.equal?(Ledger.get_totals(ledger, "a1", policy).lifetime, Decimal.new("0"))
+    end
+
+    test "a spending policy refuses the unregistered origin as unpriced before signing", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      ledger = start_supervised!({Ledger, [name: nil]})
+      limit = Decimal.new("100000")
+
+      policy =
+        ExecuteXochiIntentCase.policy(%{
+          approved_domains: ["api.xochi.fi"],
+          per_request_max: limit,
+          session_max: limit,
+          lifetime_max: limit
+        })
+
+      for prices <- [%{}, %{"MAGIC" => "0.075", "WETH" => "3000"}] do
+        ctx =
+          c
+          |> action_context(w)
+          |> Map.merge(%{
+            wallet: RecordingWallet,
+            ledger: ledger,
+            policy: policy,
+            agent_id: "a1",
+            price_fn: Static.price_fn(prices)
+          })
+
+        assert {:error,
+                %Failure{
+                  reason: :invalid_request,
+                  detail: {:unpriced_asset, %{side: :source, reason: :no_price}}
+                }} = ExecuteXochiIntent.run(action_params(req), ctx)
+
+        assert_received {:quoted, "1000000000000000000000"}
+      end
+
+      refute_received {:sign, _}
+      refute_received :submitted
+      assert Ledger.get_history(ledger, "a1") == []
+    end
+
+    test "ordinary action carries trusted policy to the signing boundary", %{
+      req: req,
+      w: w,
+      strict: c
+    } do
+      %{xochi_config: client} = action_context(c, w)
+      assert {:ok, _} = Xochi.quote_and_sign(client, req, RecordingWallet)
+      assert_received {:quoted, "1000000000000000000000"}
+      assert_received {:sign, "Xochi"}
+      assert_received {:sign, "Permit2"}
+
+      ctx = action_context(c, Map.delete(w, "delivery"))
+
+      assert {:error, %Failure{detail: {:authorization_mismatch, :long_tail_payout}}} =
+               ExecuteXochiIntent.run(action_params(req), ctx)
+
+      assert_received {:quoted, "1000000000000000000000"}
+      refute_received :submitted
+    end
+  end
+
   describe "captured producer quote in the Worker envelope" do
     setup %{config: config} do
       request =
@@ -659,5 +1295,102 @@ defmodule Raxol.Payments.Protocols.XochiLongTailTest do
     |> IO.iodata_to_binary()
     |> ExKeccak.hash_256()
     |> then(&("0x" <> Base.encode16(&1, case: :lower)))
+  end
+
+  defmodule Human do
+    def sign_hash(digest) do
+      {:ok, signature} = ExSecp256k1.sign(digest, <<1::256>>)
+      {:ok, Raxol.Payments.EIP712.pack_signature(signature)}
+    end
+  end
+
+  defp signed_route(req, change) do
+    "0x" <> view = req.stealth_viewing_pub_key
+
+    message = %{
+      "human_wallet" => "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
+      "agent_wallet" => req.wallet,
+      "scopes" => ["quote", "execute"],
+      "max_amount_usd" => "0",
+      "max_calls" => "1",
+      "expires_at" => Integer.to_string(System.system_time(:second) + 500),
+      "nonce" => "0x" <> String.duplicate("12", 32),
+      "origin_chain_id" => "42161",
+      "origin_token" => String.downcase(req.from_token),
+      "origin_amount" => req.from_amount,
+      "dest_network" => "eip155:8453",
+      "dest_asset" => "erc20:" <> req.to_token,
+      "recipient_mode" => "1",
+      "recipient" => req.stealth_spending_pub_key <> view,
+      "max_slippage_bps" => "50",
+      "min_net_out" => "24352200000000000"
+    }
+
+    {:ok, m} = Mandate.build_route(Map.merge(message, change))
+    {:ok, signed} = Mandate.sign(m, Human)
+    signed
+  end
+
+  defp refuse(w, req, config) do
+    q = QuoteResponse.from_json(w)
+    assert {:error, _} = Xochi.validate_pull(q, req, RecordingWallet, config)
+    assert {:error, _} = Xochi.sign_intent(q, RecordingWallet, req, config)
+    assert {:error, _} = Xochi.execute(config, q, RecordingWallet, req)
+    refute_received {:sign, _}
+  end
+
+  # The producer's layered breakdown for a Standard-tier volatile origin.
+  defp fees(gross, change \\ %{}) do
+    gross = String.to_integer(gross)
+    {floor, change} = Map.pop(change, "gas_floor", "593875900800000128")
+
+    rates =
+      Map.merge(
+        %{
+          "solver_fee_bps" => 18,
+          "venue_fee_bps" => 10,
+          "routing_fee_bps" => 12,
+          "price_impact_bps" => 0
+        },
+        Map.take(change, ~w(solver_fee_bps venue_fee_bps routing_fee_bps price_impact_bps))
+      )
+
+    layer = fn rate -> div(gross * rate, 10_000) end
+    sum = rates |> Map.values() |> Enum.map(layer) |> Enum.sum()
+
+    %{
+      "tier" => "standard",
+      "asset_class" => "volatile",
+      "gas_floor" => %{"amount" => floor, "usd" => "0.044541"},
+      "solver_fee" => Integer.to_string(layer.(rates["solver_fee_bps"])),
+      "venue_fee" => Integer.to_string(layer.(rates["venue_fee_bps"])),
+      "routing_fee" => Integer.to_string(layer.(rates["routing_fee_bps"])),
+      "price_impact" => Integer.to_string(layer.(rates["price_impact_bps"])),
+      "total_bps" => rates |> Map.values() |> Enum.sum(),
+      "total_fee" => Integer.to_string(max(sum, String.to_integer(floor))),
+      "total_usd" => "0.297000",
+      "surplus_share_pct" => 15
+    }
+    |> Map.merge(rates)
+    |> Map.merge(Map.take(change, ~w(tier asset_class)))
+  end
+
+  defp with_fee(w, req, breakdown) do
+    gross = String.to_integer(req.from_amount)
+
+    total =
+      case breakdown do
+        %{"total_fee" => <<_, _::binary>> = total} -> String.to_integer(total)
+        _ -> div(gross * 40, 10_000)
+      end
+
+    net = div(24_450_000_000_000_000 * (gross - total), gross)
+    w |> Map.put("fee_breakdown", breakdown) |> priced(Integer.to_string(net))
+  end
+
+  defp priced(w, n) do
+    w
+    |> Map.merge(%{"expected_to_amount" => n, "guaranteed_to_amount" => n, "to_amount" => n})
+    |> put_in(["eip712", "message", "toAmount"], n)
   end
 end
