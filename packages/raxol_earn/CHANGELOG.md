@@ -155,6 +155,10 @@ package formerly named `raxol_acp`; neither name has been on Hex before, so
 
 ### Security
 
+- Requires `decimal ~> 3.1.2 or ~> 3.2 and >= 3.2.1` (was `~> 3.1 and >=
+  3.1.2`): the same range without 3.2.0, the one release with CVE-2026-137152
+  (`Decimal.parse/1` raises `SystemLimitError` and burns CPU on a long run of
+  fraction zeros).
 - Requires `decimal >= 3.1.2` (was `~> 3.0`) for CVE-2026-97853: below 3.1.2,
   `Decimal.round/3` allocates in proportion to its `places` argument.
 - Requires `decimal ~> 3.0` (was `~> 2.0`) for EEF-CVE-2026-32686 (unbounded

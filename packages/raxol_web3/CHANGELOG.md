@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Requires `mint ~> 1.12 and >= 1.12.2` (was `~> 1.8`) for CVE-2026-144982
+  (the default `partial_chain` handler skips the hostname check),
+  CVE-2026-140329 (HTTP/2 CONTINUATION memory exhaustion), CVE-2026-134902,
+  CVE-2026-142018, CVE-2026-143856, CVE-2026-144881 and CVE-2026-155482, and,
+  when present, `hpax ~> 1.1 and >= 1.1.1` for CVE-2026-129527,
+  CVE-2026-139970 and CVE-2026-144493. hpax arrives through mint; the
+  optional entry only bounds the version a consumer resolves.
+- Requires `decimal ~> 3.1.2 or ~> 3.2 and >= 3.2.1` (was `~> 3.1 and >=
+  3.1.2`): the same range without 3.2.0, the one release with CVE-2026-137152
+  (`Decimal.parse/1` raises `SystemLimitError` and burns CPU on a long run of
+  fraction zeros).
 - **Visible to MCP clients: an error result's text is the JSON alone; the
   `Error: ` prefix is gone.** `Raxol.Web3.MCP.Error` implements
   `Raxol.MCP.ErrorText` instead of `Inspect`, so `Raxol.MCP.Server` sends

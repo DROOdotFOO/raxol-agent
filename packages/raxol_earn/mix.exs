@@ -82,8 +82,10 @@ defmodule RaxolEarn.MixProject do
       {:req, "~> 0.5"},
       {:ex_keccak, "~> 0.7"},
       {:jason, "~> 1.4"},
-      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2.
-      {:decimal, "~> 3.1 and >= 3.1.2"},
+      # Floor: CVE-2026-97853 (`Decimal.round/3`), fixed in 3.1.2. Not 3.2.0:
+      # CVE-2026-137152 (`Decimal.parse/1` on a long run of fraction zeros) is
+      # in that release only, fixed in 3.2.1.
+      {:decimal, "~> 3.1.2 or ~> 3.2 and >= 3.2.1"},
       {:mint_web_socket, "~> 1.0"},
       {:cowboy, "~> 2.10"},
       {:stream_data, "~> 1.0", only: :test},

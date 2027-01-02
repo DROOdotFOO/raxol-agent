@@ -46,18 +46,37 @@ defmodule RaxolAgent.MixProject do
       runtime_dep(:raxol_journal, "~> 2.8", "packages/raxol_journal"),
       {:circular_buffer, "~> 1.0"},
       {:jason, "~> 1.4"},
-      {:yaml_elixir, "~> 2.12"},
+      # Floor: CVE-2026-140436 (exponential alias expansion), fixed in 2.13.0.
+      {:yaml_elixir, "~> 2.13"},
       # Floor: CVE-2026-49755 (unbounded decompression), fixed in 0.6.1.
       {:req, "~> 0.6 and >= 0.6.1", optional: true},
-      # Floors for deps that only raxol and raxol_mcp pull in, optional so they
-      # bound the version without adding a dependency: phoenix CVE-2026-128361
-      # (presence key crash) and CVE-2026-129344 (V1 serializer broadcast
-      # crash), fixed in 1.8.17; phoenix_live_view CVE-2026-126334 (join
-      # without "url" skips on_mount), fixed in 1.2.14; plug CVE-2026-120287
-      # (multipart framing not charged to :length), fixed in 1.20.4.
-      {:phoenix, "~> 1.8 and >= 1.8.17", optional: true},
-      {:phoenix_live_view, "~> 1.2 and >= 1.2.15", optional: true},
-      {:plug, "~> 1.20 and >= 1.20.4", optional: true},
+      # Floors for deps that only raxol, raxol_mcp and req pull in, optional so
+      # they bound the version without adding a dependency.
+      # phoenix: CVE-2026-128361 (presence key crash) and CVE-2026-129344 (V1
+      # serializer broadcast crash), fixed in 1.8.17; CVE-2026-121807 (memory
+      # use when decoding socket messages), fixed in 1.8.18.
+      {:phoenix, "~> 1.8 and >= 1.8.18", optional: true},
+      # phoenix_live_view: CVE-2026-126334 (join without "url" skips on_mount),
+      # fixed in 1.2.14; CVE-2026-144442 (dynamic_tag/1 tag name XSS), fixed in
+      # 1.2.16; CVE-2026-134907 (quadratic upload entry registration),
+      # CVE-2026-147458 (swapped session and static tokens skip on_mount) and
+      # CVE-2026-144882 (sticky join parameter skips shutdown), fixed in 1.2.17.
+      {:phoenix_live_view, "~> 1.2 and >= 1.2.17", optional: true},
+      # plug: CVE-2026-120287 (multipart framing not charged to :length), fixed
+      # in 1.20.4; CVE-2026-130409 (nested parameter keys, JSON decoding heap)
+      # and CVE-2026-135639 (unlimited multipart part headers), fixed in
+      # 1.20.5; CVE-2026-155471 (world-readable Plug.Upload directory), fixed
+      # in 1.21.0.
+      {:plug, "~> 1.21", optional: true},
+      # mint: CVE-2026-144982 (partial_chain skips the hostname check),
+      # CVE-2026-140329 (HTTP/2 CONTINUATION memory), CVE-2026-134902,
+      # CVE-2026-142018, CVE-2026-143856 and CVE-2026-144881, fixed in 1.12.0;
+      # CVE-2026-155482 (unbounded content-length), fixed in 1.12.2.
+      {:mint, "~> 1.12 and >= 1.12.2", optional: true},
+      # hpax: CVE-2026-129527 (:never_store headers indexed), CVE-2026-139970
+      # (peer-chosen encoder table size) and CVE-2026-144493 (table entries
+      # keep socket reads alive), fixed in 1.1.1.
+      {:hpax, "~> 1.1 and >= 1.1.1", optional: true},
       {:ex_doc, "~> 0.31", only: :dev, runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
