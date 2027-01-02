@@ -33,11 +33,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The lock moves `raxol`, `raxol_core`, `raxol_mcp` and `raxol_terminal` to
   2.9.2, and `raxol_liveview`, `raxol_plugin` and `raxol_sensor` to 2.9.0,
   which `raxol` 2.9.2 requires.
-- Requires, when present, `phoenix ~> 1.8 and >= 1.8.17` for CVE-2026-128361
-  and CVE-2026-129344, `phoenix_live_view ~> 1.2 and >= 1.2.15` for
-  CVE-2026-126334, and `plug ~> 1.20 and >= 1.20.4` for CVE-2026-120287. All
-  three arrive through `raxol` and `raxol_mcp`; the optional entries only bound
-  the version a consumer resolves.
+- Requires `yaml_elixir ~> 2.13` (was `~> 2.12`) for CVE-2026-140436
+  (exponential alias expansion in `YamlElixir.Mapper`).
+- Requires, when present, `phoenix ~> 1.8 and >= 1.8.18` for CVE-2026-128361,
+  CVE-2026-129344 and CVE-2026-121807 (memory use when decoding socket
+  messages); `phoenix_live_view ~> 1.2 and >= 1.2.17` for CVE-2026-126334,
+  CVE-2026-144442, CVE-2026-134907, CVE-2026-147458 and CVE-2026-144882;
+  `plug ~> 1.21` for CVE-2026-120287, CVE-2026-130409, CVE-2026-135639 and
+  CVE-2026-155471; `mint ~> 1.12 and >= 1.12.2` for CVE-2026-144982 (the
+  default `partial_chain` handler skips the hostname check), CVE-2026-140329,
+  CVE-2026-134902, CVE-2026-142018, CVE-2026-143856, CVE-2026-144881 and
+  CVE-2026-155482; and `hpax ~> 1.1 and >= 1.1.1` for CVE-2026-129527,
+  CVE-2026-139970 and CVE-2026-144493. All five arrive through `raxol`,
+  `raxol_mcp` and `req`; the optional entries only bound the version a
+  consumer resolves.
+  plug 1.21.0 changes parser defaults incompatibly: `Plug.Parsers.JSON`'s
+  default `:length` drops from 8 MB to 1 MB, and `Plug.Parsers.MULTIPART`'s
+  `:length` (default now 1 MB) covers only the parts kept in memory, with
+  uploaded files bounded by the new `:file_length` (8 MB, or `:length` when
+  only that is given, with a warning). Since 1.20.5 JSON decoding also runs
+  under `:max_parse_heap_size` (4_000_000 words, 32 MB), so a dense JSON body
+  can raise `Plug.Parsers.RequestTooLargeError` while under `:length`.
+  `raxol_mcp`'s SSE transport and `Raxol.Endpoint` pass their own `:length`,
+  so the new defaults do not move their limits; the heap cap does apply to
+  them.
+- Known open advisory: postgrex 0.22.4, CVE-2026-139965 (low: CPU exhaustion
+  via a large decimal exponent in numeric encoding), fixed in 0.23.1. postgrex
+  is a test-only dependency here (`ThreadLog.Postgrex` leaves the driver to
+  the host app), and `raxol` 2.9.2 requires `postgrex ~> 0.22.0`, so the lock
+  cannot take the fix until a `raxol` release allows it. A host app that
+  supplies postgrex should use 0.23.1 or later where its other dependencies
+  allow.
 
 - **Breaking: no silent `Backend.Mock` fallback.** `Raxol.Agent.Stream.run/2`
   and `react/2` with neither an `:executor` nor a `:backend` (including an

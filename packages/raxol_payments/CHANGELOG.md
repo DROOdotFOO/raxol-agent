@@ -21,8 +21,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   testnet (see the module doc). A network with no signable USDC stops with a
   message naming `--asset`.
 
-- Requires, when present, `plug ~> 1.20 and >= 1.20.4` (was `~> 1.19 and >=
-  1.19.3`) for CVE-2026-120287 (multipart framing not charged to `:length`).
+- Requires, when present, `plug ~> 1.21` (was `~> 1.19 and >= 1.19.3`) for
+  CVE-2026-120287 (multipart framing not charged to `:length`),
+  CVE-2026-130409 (nested parameter keys, JSON decoding heap),
+  CVE-2026-135639 (unlimited multipart part headers) and CVE-2026-155471
+  (world-readable `Plug.Upload` directory).
+  plug 1.21.0 changes parser defaults incompatibly: `Plug.Parsers.JSON`'s
+  default `:length` drops from 8 MB to 1 MB, and `Plug.Parsers.MULTIPART`'s
+  `:length` (default now 1 MB) covers only the parts kept in memory, with
+  uploaded files bounded by the new `:file_length` (8 MB, or `:length` when
+  only that is given, with a warning). Since 1.20.5 JSON decoding also runs
+  under `:max_parse_heap_size` (4_000_000 words, 32 MB), so a dense JSON body
+  can raise `Plug.Parsers.RequestTooLargeError` while under `:length`.
+  `Raxol.Payments.EchoServer` does not use `Plug.Parsers`, so this reaches
+  only a host app's own parsers.
+- Requires `decimal ~> 3.1.2 or ~> 3.2 and >= 3.2.1` (was `~> 3.1 and >=
+  3.1.2`): the same range without 3.2.0, the one release with CVE-2026-137152
+  (`Decimal.parse/1` raises `SystemLimitError` and burns CPU on a long run of
+  fraction zeros).
 
 - **Breaking: deposit-route attestations are verified as
   `xochi-deposit-attestation:v3`; v1 is refused.** Riddler has issued only v3
